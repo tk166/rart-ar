@@ -510,20 +510,23 @@ fn profile_cr4_192k_line_array_cpu_budget() {
     }
 
     // 实测新方案：48 kHz 内部 4 路 VTX A8+B18 线阵引擎 + 零分配 16 抽头末端升采样 → 192 kHz 512-frame 回调
-    let eng_48 = MultiSourceEngine::new_with_cache_and_dsp(
-        &bundle, &cache, &scene, &hrtf, 48_000.0, 128, &dirs, &dsp,
+    // 包含：① 稳态移动；② 漫游热切换（ContinuousSameLayout）；③ 2 路↔4 路跨声源切音箱（SharedFdnLayoutChange）
+    let q_init = RartQuat::from_ypr_deg(180.0, 0.0, 0.0);
+    let eng_48 = MultiSourceEngine::new_with_cache_dsp_and_pose(
+        &bundle, &cache, &scene, &hrtf, 48_000.0, 128, &dirs, &dsp, q_init,
     )
     .unwrap();
     let (mut pose_tx, pose_rx) = pose_channel(128);
+    let (swap_tx, swap_rx) = rart_spatial::engine_swap_channel();
     let stats = RealtimeStats::new();
     let controls = RealtimeControls::new(1.0, true);
     let trk = vec![0.1f32; 48_000];
     let mut cb = RealtimeCallback::new_live_with_output_fs(
         AudioEngine::Multi(eng_48),
         pose_rx,
-        vec![trk.clone(), trk.clone(), trk.clone(), trk],
+        vec![trk.clone(), trk.clone(), trk.clone(), trk.clone()],
         RealtimeConfig {
-            initial_pose: RartQuat::from_ypr_deg(180.0, 0.0, 0.0),
+            initial_pose: q_init,
             gain: 1.0,
             looping: true,
             tail_drain_s: 0.5,
@@ -531,7 +534,7 @@ fn profile_cr4_192k_line_array_cpu_budget() {
         },
         Arc::clone(&stats),
         Arc::clone(&controls),
-        None,
+        Some(swap_rx),
         192_000.0,
     );
     let mut out_192 = vec![0.0f32; 512 * 2]; // 512 frames @ 192 kHz = 2667 µs budget
@@ -539,25 +542,66 @@ fn profile_cr4_192k_line_array_cpu_budget() {
         cb.fill_interleaved(&mut out_192, 2);
     }
     stats.reset_perf_peaks();
-    let n_cb = 40;
+    let n_cb = 30;
     for i in 0..n_cb {
+        let qi = RartQuat::from_ypr_deg(180.0 + (i as f64) * 0.4, 0.0, 0.0);
         let _ = pose_tx.try_push(PoseStamp {
             t_us: (i as u64 + 1) * 2667,
-            q: RartQuat::from_ypr_deg(180.0 + (i as f64) * 0.6, 0.0, 0.0),
+            q: qi,
         });
         controls.set_listener_pos([8.5 - (i as f64) * 0.01, 0.0, 1.011]);
+        // 第 5 帧触发一次 4 路漫游热切换（已按实时头姿预对齐 HRIR）
+        if i == 5 {
+            let mut sc2 = scene.clone();
+            sc2.listener = [8.2, 0.0, 1.011];
+            let eng_walk = MultiSourceEngine::new_with_cache_dsp_and_pose(
+                &bundle, &cache, &sc2, &hrtf, 48_000.0, 128, &dirs, &dsp, qi,
+            )
+            .unwrap();
+            swap_tx.publish(Box::new(rart_spatial::HotSwapPayload {
+                engine: AudioEngine::Multi(eng_walk),
+                tracks: None,
+                crossfade_s: 0.080,
+            }));
+        }
+        // 第 20 帧回收旧引擎，并触发一次 4 路线阵 → 2 路 L100 跨声源切换（共享 FDN 不双跑）
+        if i == 20 {
+            swap_tx.reclaim_garbage();
+            let sc_2ch = Scene {
+                listener: [8.2, 0.0, 1.011],
+                sources: scene.sources[..2].to_vec(),
+            };
+            let eng_2ch = MultiSourceEngine::new_with_cache_dsp_and_pose(
+                &bundle,
+                &cache,
+                &sc_2ch,
+                &hrtf,
+                48_000.0,
+                128,
+                &dirs[..2],
+                &[],
+                qi,
+            )
+            .unwrap();
+            swap_tx.publish(Box::new(rart_spatial::HotSwapPayload {
+                engine: AudioEngine::Multi(eng_2ch),
+                tracks: Some(vec![trk.clone(), trk.clone()]),
+                crossfade_s: 0.080,
+            }));
+        }
         cb.fill_interleaved(&mut out_192, 2);
     }
+    swap_tx.reclaim_garbage();
     let avg_us = stats.avg_callback_us();
     let max_us = stats.max_callback_us.load(std::sync::atomic::Ordering::Relaxed);
     let cpu_pct = stats.avg_cpu_load_pct();
     let xruns = stats.xruns.load(std::sync::atomic::Ordering::Relaxed);
     println!(
-        "[PROFILE NEW] DSP=48kHz -> DAC=192kHz (512 frames, budget=2667 µs) | avg={avg_us} µs, max={max_us} µs ({cpu_pct:.1}% RT CPU) | xruns={xruns}"
+        "[PROFILE NEW + SWAPS] DSP=48kHz -> DAC=192kHz (512 frames, budget=2667 µs) | avg={avg_us} µs, max={max_us} µs ({cpu_pct:.1}% RT CPU) | xruns={xruns}"
     );
     assert!(
         cpu_pct < 45.0,
-        "48k->192k 架构下 4 路 VTX 线阵平均 RT CPU 应 <45%，实测 {cpu_pct:.1}%"
+        "48k->192k 架构下 4 路 VTX 线阵含热切换平均 RT CPU 应 <45%，实测 {cpu_pct:.1}%"
     );
-    assert_eq!(xruns, 0, "稳态+移动不应产生任何 Xrun，实测 {xruns}");
+    assert_eq!(xruns, 0, "含漫游与切音箱热切换不应产生任何 Xrun，实测 {xruns}");
 }
