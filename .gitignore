@@ -1,0 +1,11 @@
+/target
+/Cargo.lock.bak
+.DS_Store
+*.wav
+*.mp3
+*.flac
+*.sabundle
+*.glb
+*.spz
+*.ply
+!rooms/**/room_pack.json

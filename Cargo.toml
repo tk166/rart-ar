@@ -1,0 +1,58 @@
+[package]
+name = "rart-ar"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tk166/rart-ar"
+description = "RART AR — Cross-platform Bevy 3D spatial audio room walker, head-tracking & AR SBS renderer"
+readme = "README.md"
+publish = false
+
+[dependencies]
+# Core RART acoustics + real-time lock-free spatial audio session
+rart-core = { path = "../261211-rart-core", default-features = false, features = ["render", "hrtf", "pose", "runtime"] }
+rart-spatial = { path = "../261211-rart-spatial", features = ["realtime"] }
+
+# Locked Bevy 0.20 ecosystem (wgpu 30) — audio/gilrs/sprite disabled to stay lightweight and keep cpal RT audio isolated
+bevy = { version = "0.20", default-features = false, features = [
+  "bevy_asset",
+  "bevy_core_pipeline",
+  "bevy_gizmos",
+  "bevy_gltf",
+  "bevy_pbr",
+  "bevy_picking",
+  "bevy_render",
+  "bevy_scene",
+  "bevy_state",
+  "bevy_window",
+  "bevy_winit",
+  "jpeg",
+  "ktx2",
+  "multi_threaded",
+  "png",
+  "tonemapping_luts",
+  "x11",
+  "zstd_rust",
+] }
+bevy_egui = "0.43"
+avian3d = "0.8"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+# Fast incremental compilation during development
+dev-dyn = ["bevy/dynamic_linking"]
+
+# Keep dev builds smooth (60-120 fps + glitch-free RT audio) while keeping our crate quick to recompile
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
