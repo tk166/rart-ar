@@ -100,12 +100,13 @@ impl AudioBridge {
         }
     }
 
-    pub fn force_scene_refresh(&mut self, listener_rart: [f64; 3]) {
+    pub fn force_scene_refresh(&mut self, listener_rart: [f64; 3], crossfade_s: f64) {
         self.scene.listener = listener_rart;
         self.last_committed_listener = listener_rart;
         self.pending_move = false;
+        self.last_move_at = Instant::now();
         if let Some(s) = &self.session {
-            let _ = s.request_scene_update(self.scene.clone(), None);
+            let _ = s.request_scene_update_with_crossfade(self.scene.clone(), None, crossfade_s);
         }
     }
 }
@@ -149,6 +150,7 @@ fn start_session_inner(
         driver: PoseDriver::External,
     })?;
     session.set_external_pose(init_q);
+    session.set_listener_position(scene.listener);
     Ok((session, label))
 }
 
@@ -230,7 +232,10 @@ fn synth_test_arpeggio(fs: f64, dur_s: f64) -> Vec<f32> {
     out
 }
 
-/// 每帧将 Bevy 相机朝向同步至双耳引擎，并在落座或位移 > 0.25 m（150 ms 防抖）时热更新声学场景。
+/// 三段式连续漫游音频同步（`PLAN25 Phase 1.5`）：
+/// - Layer 1（每帧）：零锁写入相机四元数与精确听者坐标，音频线程每 2.67 ms 连续平滑直达声；
+/// - Layer 2（常驻）：共享 FDN 延迟线与混响尾在热切换间无缝移交、永不抽空；
+/// - Layer 3（滑窗 0.18 m / 80 ms 或按 `F` 落座）：后台快速重算早期反射与模态并执行 120 ms 预热长淡化。
 pub fn sync_audio_system(
     keys: Res<ButtonInput<KeyCode>>,
     player: Res<PlayerState>,
@@ -243,20 +248,24 @@ pub fn sync_audio_system(
 
     if let Some(session) = &audio.session {
         session.set_external_pose(player.head_quat_rart);
+        session.set_listener_position(player.eye_pos_rart);
     }
 
     if player.seat_just_changed {
-        audio.force_scene_refresh(player.eye_pos_rart);
+        audio.force_scene_refresh(player.eye_pos_rart, 0.100);
         return;
     }
 
     let d = dist3(player.eye_pos_rart, audio.last_committed_listener);
-    if d > 0.25 {
+    if d > 0.18 {
         if !audio.pending_move {
             audio.pending_move = true;
-            audio.last_move_at = Instant::now();
-        } else if audio.last_move_at.elapsed() >= Duration::from_millis(150) {
-            audio.force_scene_refresh(player.eye_pos_rart);
+            // 距上次提交已满 80 ms 则立即刷新，实现边走边丝滑跟进早反
+            if audio.last_move_at.elapsed() >= Duration::from_millis(80) {
+                audio.force_scene_refresh(player.eye_pos_rart, 0.120);
+            }
+        } else if audio.last_move_at.elapsed() >= Duration::from_millis(80) {
+            audio.force_scene_refresh(player.eye_pos_rart, 0.120);
         }
     } else {
         audio.pending_move = false;
