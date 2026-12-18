@@ -177,6 +177,41 @@ pub fn hud_ui_system(
                 "Head YPR: yaw {:+.1}°  pitch {:+.1}°  roll {:+.1}°",
                 y, p, r
             ));
+            if let Some(src0) = player.pack.default_sources.first() {
+                let q_audio = audio
+                    .session
+                    .as_ref()
+                    .map(|s| s.latest_pose().q)
+                    .unwrap_or(player.head_quat_rart);
+                let dx = src0.pos_rart[0] - player.eye_pos_rart[0];
+                let dy = src0.pos_rart[1] - player.eye_pos_rart[1];
+                let dz = src0.pos_rart[2] - player.eye_pos_rart[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist > 1e-6 {
+                    let w_dir = [dx / dist, dy / dist, dz / dist];
+                    let d_head = q_audio.rotate_inv(w_dir);
+                    let az = d_head[1].atan2(d_head[0]).to_degrees();
+                    let el = d_head[2].clamp(-1.0, 1.0).asin().to_degrees();
+                    let fb = if d_head[0] >= 0.15 {
+                        "前 Front"
+                    } else if d_head[0] <= -0.15 {
+                        "后 Back"
+                    } else {
+                        "侧 Side"
+                    };
+                    let lr = if d_head[1] >= 0.15 {
+                        "左 L"
+                    } else if d_head[1] <= -0.15 {
+                        "右 R"
+                    } else {
+                        "中 C"
+                    };
+                    ui.label(format!(
+                        "Source (Head): az {:+.1}° el {:+.1}° [{fb}·{lr}] ({dist:.1} m)",
+                        az, el
+                    ));
+                }
+            }
 
             // 快捷座位切换
             if !player.pack.seats.is_empty() {
@@ -252,6 +287,34 @@ pub fn hud_ui_system(
                 ));
                 if let Some(err) = rebuild_err {
                     ui.colored_label(egui::Color32::from_rgb(251, 191, 36), err);
+                }
+            }
+
+            if !audio.speaker_catalog.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Speaker Directivity (实测音箱指向性):").strong());
+                let mut picked_speaker: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, spk) in audio.speaker_catalog.iter().enumerate() {
+                        let active = idx == audio.active_speaker_idx;
+                        if ui.selectable_label(active, &spk.label).clicked() {
+                            picked_speaker = Some(idx);
+                        }
+                    }
+                });
+                if let Some(idx) = picked_speaker {
+                    audio.select_speaker(idx);
+                }
+                if let Some(spk) = audio.active_speaker() {
+                    let di = spk.di_db;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "DI (125–4k): {:.1} / {:.1} / {:.1} / {:.1} / {:.1} / {:.1} dB",
+                            di[0], di[1], di[2], di[3], di[4], di[5],
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(160, 210, 255)),
+                    );
                 }
             }
 

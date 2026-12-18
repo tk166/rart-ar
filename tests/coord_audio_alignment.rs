@@ -1,0 +1,343 @@
+//! 声画坐标系严格对齐回归测试：
+//! 1. 验证 `rart-ar`（`MultiSourceEngine` + `bevy_to_rart_quat` + `RealtimeCallback`）与
+//!    `play_cr4.sh`（`BinauralEngine` + `StaticPose`）在直达+早期反射波形上逐位一致（`corr > 0.9999`）；
+//! 2. 验证面向舞台（`180°`）、左转（`ArrowLeft` → `210°`）、右转（`ArrowRight` → `150°`）、背对舞台（`0°`）
+//!    时视觉屏幕方位、头系到达方向、耳间电平差（ILD）、耳间时间差（ITD）与前后耳廓高频线索完全自洽；
+//! 3. 验证 `rooms/cr4_auditorium/room_pack.json` 全部席位（含左/右侧席）左右坐标与朝向角严格匹配舞台。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bevy::math::{Quat as BevyQuat, Vec3 as BevyVec3};
+use rart_core::bundle::Bundle;
+use rart_core::hrtf::Map;
+use rart_core::pose::math::Quat as RartQuat;
+use rart_core::runtime::{pose_channel, PoseStamp};
+use rart_spatial::{
+    AudioEngine, BinauralEngine, MultiSourceEngine, RealtimeCallback, RealtimeConfig,
+    RealtimeControls, RealtimeStats, Scene, Source,
+};
+
+fn rart_to_bevy_vec3(p: [f64; 3]) -> BevyVec3 {
+    BevyVec3::new(-p[1] as f32, p[2] as f32, -p[0] as f32)
+}
+
+fn bevy_to_rart_quat(q: BevyQuat) -> RartQuat {
+    let qn = q.normalize();
+    RartQuat {
+        w: qn.w as f64,
+        x: -qn.z as f64,
+        y: -qn.x as f64,
+        z: qn.y as f64,
+    }
+    .normalize()
+}
+
+fn corr(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let (mut sa, mut sb, mut sab) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (x, y) = (a[i] as f64, b[i] as f64);
+        sa += x * x;
+        sb += y * y;
+        sab += x * y;
+    }
+    sab / ((sa * sb).sqrt().max(1e-30))
+}
+
+fn measure_ild_and_itd_us(l: &[f32], r: &[f32], fs: f64) -> (f64, f64) {
+    let el: f64 = l.iter().map(|&v| (v as f64).powi(2)).sum();
+    let er: f64 = r.iter().map(|&v| (v as f64).powi(2)).sum();
+    let ild_db = 10.0 * ((el + 1e-30) / (er + 1e-30)).log10();
+    let win = ((0.020 * fs) as usize).min(l.len()).min(r.len());
+    let max_lag = ((0.0012 * fs) as isize).max(4);
+    let mut best_lag = 0isize;
+    let mut best_cc = f64::NEG_INFINITY;
+    for lag in -max_lag..=max_lag {
+        let mut cc = 0.0f64;
+        for i in 0..win {
+            let j = i as isize - lag;
+            if j >= 0 && (j as usize) < win {
+                // lag > 0 表示左耳滞后于右耳（声源在右）
+                cc += l[i] as f64 * r[j as usize] as f64;
+            }
+        }
+        if cc > best_cc {
+            best_cc = cc;
+            best_lag = lag;
+        }
+    }
+    (ild_db, best_lag as f64 / fs * 1e6)
+}
+
+fn band_energy_db(x: &[f32], fs: f64, f_lo: f64, f_hi: f64) -> f64 {
+    let n = x.len();
+    let mut e = 0.0f64;
+    let mut cnt = 0usize;
+    let k_lo = ((f_lo * n as f64 / fs).ceil() as usize).max(1);
+    let k_hi = ((f_hi * n as f64 / fs).floor() as usize).min(n / 2);
+    for k in k_lo..=k_hi {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let w = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        for (i, &v) in x.iter().enumerate() {
+            let ang = w * i as f64;
+            re += v as f64 * ang.cos();
+            im -= v as f64 * ang.sin();
+        }
+        e += re * re + im * im;
+        cnt += 1;
+    }
+    10.0 * (e / cnt.max(1) as f64 + 1e-30).log10()
+}
+
+#[test]
+fn cr4_visual_and_binaural_audio_coordinates_are_strictly_aligned() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bundle_path = manifest_dir.join("../261204-space-audio/assets/cr4_v2.sabundle");
+    let hrtf_path =
+        manifest_dir.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
+    let scene_path = manifest_dir.join("../261204-space-audio/assets/cr4_scene.json");
+    if !bundle_path.exists() || !hrtf_path.exists() || !scene_path.exists() {
+        return;
+    }
+
+    let bundle = Bundle::read(&bundle_path).unwrap();
+    let hrtf = Map::from_file(&hrtf_path).unwrap();
+    let scene = Scene::from_json_file(&scene_path).unwrap();
+    let same_scene = Scene {
+        listener: scene.listener,
+        sources: vec![scene.sources[0].clone()],
+    };
+
+    for &fs in &[48_000.0f64, 192_000.0f64] {
+        let block = 128usize;
+        let hrtf_fs = hrtf.resample_to(fs as f32);
+        let n_samp = ((0.05 * fs) as usize / block) * block;
+        let mut imp = vec![0.0f32; n_samp];
+        imp[0] = 1.0;
+
+        let render_ar = |yaw_deg: f64| -> (Vec<f32>, Vec<f32>) {
+            let q_ar = bevy_to_rart_quat(BevyQuat::from_rotation_y(yaw_deg.to_radians() as f32));
+            let eng = MultiSourceEngine::new(&bundle, &same_scene, &hrtf_fs, fs, block).unwrap();
+            let (mut pose_tx, pose_rx) = pose_channel(64);
+            let stats = RealtimeStats::new();
+            let controls = RealtimeControls::new(1.0, false);
+            controls.set_listener_pos(same_scene.listener);
+            let mut cb = RealtimeCallback::new_live(
+                AudioEngine::Multi(eng),
+                pose_rx,
+                vec![imp.clone()],
+                RealtimeConfig {
+                    pose_buffer_us: 3000,
+                    max_turn_dps: 800.0,
+                    initial_pose: q_ar,
+                    gain: 1.0,
+                    looping: false,
+                    tail_drain_s: 0.5,
+                },
+                Arc::clone(&stats),
+                Arc::clone(&controls),
+                None,
+            );
+            pose_tx.try_push(PoseStamp { t_us: 0, q: q_ar });
+            let mut out = vec![0.0f32; n_samp * 2];
+            cb.fill_interleaved(&mut out, 2);
+            let mut l = Vec::with_capacity(n_samp);
+            let mut r = Vec::with_capacity(n_samp);
+            for ch in out.chunks_exact(2) {
+                l.push(ch[0]);
+                r.push(ch[1]);
+            }
+            (l, r)
+        };
+
+        // 1. 与 play_cr4.sh (BinauralEngine) 0..6ms 纯直达窗逐位一致（6.5ms 后 BinauralEngine
+        //    无预延迟 FDN 开始泄漏，而 MultiSourceEngine 已启用 τ_mfp=17.3ms 物理预延迟）
+        let q_ref = RartQuat::from_ypr_deg(180.5, 0.0, 0.0);
+        let mut play_eng =
+            BinauralEngine::new(&bundle, &same_scene, &hrtf_fs, 0, fs, block).unwrap();
+        let (mut play_l, mut play_r) = (Vec::with_capacity(n_samp), Vec::with_capacity(n_samp));
+        let (mut bl, mut br) = (vec![0.0f32; block], vec![0.0f32; block]);
+        for ch in imp.chunks(block) {
+            play_eng.render_block_into(ch, q_ref, &mut bl, &mut br);
+            play_l.extend_from_slice(&bl);
+            play_r.extend_from_slice(&br);
+        }
+        let (ar_l_ref, ar_r_ref) = render_ar(180.5);
+        let w6 = ((0.006 * fs) as usize).min(n_samp);
+        let cl = corr(&play_l[..w6], &ar_l_ref[..w6]);
+        let cr = corr(&play_r[..w6], &ar_r_ref[..w6]);
+        assert!(
+            cl > 0.9999 && cr > 0.9999,
+            "FS={fs}: rart-ar 与 play_cr4.sh 直达声窗应逐位一致: cl={cl:.6}, cr={cr:.6}"
+        );
+
+        // 2. 面向舞台（180°）前后耳廓 4–10 kHz 应比背对舞台（0°）更亮（正面耳廓收集效应）
+        let (ar_l180, _) = render_ar(180.0);
+        let (ar_l0, _) = render_ar(0.0);
+        let w10 = ((0.010 * fs) as usize).min(n_samp);
+        let hf_front = band_energy_db(&ar_l180[..w10], fs, 4000.0, 10000.0);
+        let hf_back = band_energy_db(&ar_l0[..w10], fs, 4000.0, 10000.0);
+        assert!(
+            hf_front > hf_back + 0.8,
+            "FS={fs}: 正对舞台(180°)高频应高于背对舞台(0°): front={hf_front:.2} dB vs back={hf_back:.2} dB"
+        );
+
+        // 3. 左转 (ArrowLeft → 210°) 声像必落向右耳 (ILD < -4 dB, ITD > +150 µs)；
+        //    右转 (ArrowRight → 150°) 声像必落向左耳 (ILD > +4 dB, ITD < -150 µs)
+        let (l_left_turn, r_left_turn) = render_ar(210.0);
+        let (ild_lt, itd_lt) = measure_ild_and_itd_us(&l_left_turn, &r_left_turn, fs);
+        assert!(
+            ild_lt < -4.0 && itd_lt > 150.0,
+            "FS={fs}: 头左转至 210° 时声源在右耳，应满足 ILD<-4dB & ITD>+150µs，实得 ILD={ild_lt:.2} ITD={itd_lt:.0}µs"
+        );
+
+        let (l_right_turn, r_right_turn) = render_ar(150.0);
+        let (ild_rt, itd_rt) = measure_ild_and_itd_us(&l_right_turn, &r_right_turn, fs);
+        assert!(
+            ild_rt > 4.0 && itd_rt < -150.0,
+            "FS={fs}: 头右转至 150° 时声源在左耳，应满足 ILD>+4dB & ITD<-150µs，实得 ILD={ild_rt:.2} ITD={itd_rt:.0}µs"
+        );
+    }
+}
+
+#[test]
+fn cr4_room_pack_seats_match_stage_left_and_right_semantics() {
+    let pack_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack_path).unwrap()).unwrap();
+    let src = v["default_sources"][0]["pos_rart"].as_array().unwrap();
+    let src_rart = [
+        src[0].as_f64().unwrap(),
+        src[1].as_f64().unwrap(),
+        src[2].as_f64().unwrap(),
+    ];
+    let mp1_bevy = rart_to_bevy_vec3([8.5, 0.0, 0.0]);
+    let cam_q180 = BevyQuat::from_rotation_y(std::f32::consts::PI);
+    let cam_right = cam_q180 * BevyVec3::X; // 面向舞台时的相机右侧方向
+
+    for seat in v["seats"].as_array().unwrap() {
+        let id = seat["id"].as_str().unwrap();
+        let pos = seat["pos_rart"].as_array().unwrap();
+        let p_rart = [
+            pos[0].as_f64().unwrap(),
+            pos[1].as_f64().unwrap(),
+            pos[2].as_f64().unwrap(),
+        ];
+        let yaw_deg = seat["facing_yaw_deg"].as_f64().unwrap();
+        let want_yaw = (src_rart[1] - p_rart[1])
+            .atan2(src_rart[0] - p_rart[0])
+            .to_degrees();
+        let mut diff = (yaw_deg - want_yaw) % 360.0;
+        if diff > 180.0 {
+            diff -= 360.0;
+        }
+        if diff < -180.0 {
+            diff += 360.0;
+        }
+        assert!(
+            diff.abs() < 1.5,
+            "席位 {id} 的 facing_yaw_deg={yaw_deg:.1}° 未对准主声源（期望 {want_yaw:.1}°）"
+        );
+
+        let p_bevy = rart_to_bevy_vec3(p_rart);
+        let side = (p_bevy - mp1_bevy).dot(cam_right);
+        if id == "seat_left" {
+            assert!(side < -2.0, "seat_left 应位于面向舞台时的左侧，实得 side={side:.2}");
+        } else if id == "seat_right" {
+            assert!(side > 2.0, "seat_right 应位于面向舞台时的右侧，实得 side={side:.2}");
+        }
+    }
+}
+
+/// 验证真实 Klippel NFS 实测音箱（JBL L100 Classic MKII / JBL 4367）可被 `Directivity::from_path`
+/// 正确解析，并在 CR4 大礼堂前排中座（Row 2, 5.2 m）显著提升轴上直达混响比 DRR。
+#[test]
+fn real_jbl_speakers_load_and_raise_cr4_row2_drr() {
+    use rart_core::render::directivity::Directivity;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let l100_path = manifest.join("assets/speakers/jbl_l100_classic_mkii");
+    let j4367_path = manifest.join("assets/speakers/jbl_4367");
+    let l100 = Directivity::from_path(&l100_path).expect("load JBL L100 Classic MKII");
+    let j4367 = Directivity::from_path(&j4367_path).expect("load JBL 4367");
+    let omni = Directivity::omni();
+
+    let di_l100 = l100.directivity_index_db();
+    let di_4367 = j4367.directivity_index_db();
+    println!("JBL L100 Classic MKII DI (125-4k): {di_l100:?}");
+    println!("JBL 4367              DI (125-4k): {di_4367:?}");
+    assert!(di_l100[5] > 5.0 && di_l100[2] > 4.0, "L100 DI 异常: {di_l100:?}");
+    assert!(di_4367[3] > 6.5 && di_4367[5] > 7.5, "4367 DI 异常: {di_4367:?}");
+
+    let bundle_path = manifest.join("../261204-space-audio/assets/cr4_v2.sabundle");
+    let hrtf_path = manifest.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
+    if !bundle_path.exists() || !hrtf_path.exists() {
+        return;
+    }
+
+    let bundle = Bundle::read(&bundle_path).expect("read cr4_v2");
+    let hrtf = Map::parse(&std::fs::read(&hrtf_path).expect("read hrtf")).expect("parse hrtf");
+    let scene = Scene {
+        listener: [5.2, 0.0, 0.677], // Row 2 坐姿眼高 (-0.473 + 1.15)
+        sources: vec![Source {
+            name: "stage_center".into(),
+            pos: [0.0, 0.0, 1.38],
+            gain_db: 0.0,
+        }],
+    };
+    let aim = [1.0, 0.0, 0.0];
+    let q_face = RartQuat::from_ypr_deg(180.0, 0.0, 0.0);
+    let (fs, block) = (48_000.0, 128);
+
+    let eval_drr = |dir: &Directivity| -> f64 {
+        let mut eng = MultiSourceEngine::new_with_sources(
+            &bundle,
+            &scene,
+            &hrtf,
+            fs,
+            block,
+            &[(dir, aim)],
+        )
+        .expect("engine");
+        let n_blocks = 750; // 2.0 s 覆盖 CR4 完整混响尾
+        let mut imp = vec![0.0f32; block * n_blocks];
+        imp[0] = 1.0;
+        let (mut l_all, mut r_all) = (Vec::with_capacity(imp.len()), Vec::with_capacity(imp.len()));
+        let (mut ol, mut or) = (vec![0.0f32; block], vec![0.0f32; block]);
+        for ch in imp.chunks(block) {
+            eng.render_block_into(&[ch], q_face, &mut ol, &mut or);
+            l_all.extend_from_slice(&ol);
+            r_all.extend_from_slice(&or);
+        }
+        let energy = |a: usize, z: usize| -> f64 {
+            (a..z)
+                .map(|i| (l_all[i] as f64).powi(2) + (r_all[i] as f64).powi(2))
+                .sum()
+        };
+        let e_direct = energy(0, 240); // 0..5 ms (含直达脉冲 + HRIR)
+        let e_reverb = energy(240, l_all.len()); // 5..2000 ms (早反 + 完整 FDN 晚期)
+        10.0 * (e_direct / e_reverb.max(1e-30)).log10()
+    };
+
+    let drr_omni = eval_drr(&omni);
+    let drr_l100 = eval_drr(&l100);
+    let drr_4367 = eval_drr(&j4367);
+    println!(
+        "CR4 Row 2 (5.2 m, 2.0 s full-tail) 实测双耳 DRR: Omni={drr_omni:+.2} dB | JBL L100 Classic MKII={drr_l100:+.2} dB (Δ={:+.2} dB) | JBL 4367={drr_4367:+.2} dB (Δ={:+.2} dB)",
+        drr_l100 - drr_omni,
+        drr_4367 - drr_omni
+    );
+    assert!(
+        drr_l100 - drr_omni > 2.2,
+        "JBL L100 Classic MKII 在 CR4 Row 2 应比 Omni 显著提升 DRR (>2.2 dB)，实测 {:+.2} dB",
+        drr_l100 - drr_omni
+    );
+    assert!(
+        drr_4367 - drr_l100 > 2.0,
+        "号角高指向性 JBL 4367 应比 JBL L100 进一步提升 DRR (>2.0 dB)，实测 {:+.2} dB",
+        drr_4367 - drr_l100
+    );
+}

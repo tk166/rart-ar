@@ -40,6 +40,7 @@ struct CliArgs {
     scene: Option<PathBuf>,
     hrtf: Option<PathBuf>,
     audio: Option<PathBuf>,
+    speaker: Option<PathBuf>,
     device: Option<String>,
     gain_db: f32,
     no_audio: bool,
@@ -58,6 +59,7 @@ impl Default for CliArgs {
             scene: None,
             hrtf: None,
             audio: None,
+            speaker: None,
             device: None,
             gain_db: -6.0,
             no_audio: false,
@@ -80,8 +82,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                     "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
                      Usage:\n\
                        rart-ar [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
-                               [--hrtf <x.sahrf>] [--audio <dry.wav>] [--device <name>]\n\
-                               [--gain-db -6.0] [--no-audio]\n\
+                               [--hrtf <x.sahrf>] [--audio <dry.wav>] [--speaker <dir|csv|omni>]\n\
+                               [--device <name>] [--gain-db -6.0] [--no-audio]\n\
                                [--sbs | --sbs-half] [--fullscreen] [--ipd 63.0] [--focus 3.5]\n\
                                [--quality low|balanced|high]\n"
                 );
@@ -97,6 +99,9 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--hrtf" => args.hrtf = Some(PathBuf::from(it.next().ok_or("--hrtf 缺少路径参数")?)),
             "--audio" => {
                 args.audio = Some(PathBuf::from(it.next().ok_or("--audio 缺少路径参数")?))
+            }
+            "--speaker" => {
+                args.speaker = Some(PathBuf::from(it.next().ok_or("--speaker 缺少路径或 omni")?))
             }
             "--device" => args.device = Some(it.next().ok_or("--device 缺少设备名称")?),
             "--gain-db" => {
@@ -168,6 +173,7 @@ fn main() {
         &loaded_room,
         cli.hrtf.as_deref(),
         cli.audio.as_deref(),
+        cli.speaker.as_deref(),
         cli.device.clone(),
         cli.gain_db,
         cli.no_audio,

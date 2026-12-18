@@ -11,12 +11,22 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use rart_core::hrtf::Map;
+use rart_core::render::directivity::Directivity;
 use rart_spatial::{
     PoseDriver, RealtimeConfig, Scene, SpatialSession, SpatialSessionConfig, TrackAudio,
 };
 
 use crate::player::PlayerState;
-use crate::room_pack::LoadedRoom;
+use crate::room_pack::{LoadedRoom, RoomPack};
+
+/// 可选实测音箱指向性条目（来自 `assets/speakers/` 自动发现或 `room_pack.json` / `--speaker`）。
+#[derive(Clone)]
+pub struct SpeakerEntry {
+    pub label: String,
+    pub canonical_key: Option<PathBuf>,
+    pub directivity: Directivity,
+    pub di_db: [f64; 6],
+}
 
 /// Bevy 侧实时空间音频桥接对象（持有 `!Send` 的 `cpal::Stream`，以 `NonSend` 方式驻留在主线程）。
 pub struct AudioBridge {
@@ -26,6 +36,9 @@ pub struct AudioBridge {
     pub master_gain_db: f32,
     pub playing: bool,
     pub audio_label: String,
+    pub speaker_catalog: Vec<SpeakerEntry>,
+    pub active_speaker_idx: usize,
+    source_directivities: Vec<(Directivity, [f64; 3])>,
     last_committed_listener: [f64; 3],
     last_move_at: Instant,
     pending_move: bool,
@@ -37,12 +50,16 @@ impl AudioBridge {
         room: &LoadedRoom,
         hrtf_path: Option<&Path>,
         audio_override: Option<&Path>,
+        speaker_override: Option<&Path>,
         device_name: Option<String>,
         gain_db: f32,
         no_audio: bool,
     ) -> Self {
         let scene = room.pack.initial_scene();
         let last_committed_listener = scene.listener;
+        let (speaker_catalog, active_speaker_idx, source_directivities) =
+            build_speaker_catalog_and_sources(room, speaker_override);
+
         if no_audio {
             return Self {
                 session: None,
@@ -51,13 +68,24 @@ impl AudioBridge {
                 master_gain_db: gain_db,
                 playing: false,
                 audio_label: "Muted (--no-audio)".into(),
+                speaker_catalog,
+                active_speaker_idx,
+                source_directivities,
                 last_committed_listener,
                 last_move_at: Instant::now(),
                 pending_move: false,
             };
         }
 
-        match start_session_inner(room, &scene, hrtf_path, audio_override, device_name, gain_db) {
+        match start_session_inner(
+            room,
+            &scene,
+            &source_directivities,
+            hrtf_path,
+            audio_override,
+            device_name,
+            gain_db,
+        ) {
             Ok((session, audio_label)) => Self {
                 session: Some(session),
                 init_error: None,
@@ -65,6 +93,9 @@ impl AudioBridge {
                 master_gain_db: gain_db,
                 playing: true,
                 audio_label,
+                speaker_catalog,
+                active_speaker_idx,
+                source_directivities,
                 last_committed_listener,
                 last_move_at: Instant::now(),
                 pending_move: false,
@@ -78,6 +109,9 @@ impl AudioBridge {
                     master_gain_db: gain_db,
                     playing: false,
                     audio_label: "Unavailable".into(),
+                    speaker_catalog,
+                    active_speaker_idx,
+                    source_directivities,
                     last_committed_listener,
                     last_move_at: Instant::now(),
                     pending_move: false,
@@ -100,20 +134,207 @@ impl AudioBridge {
         }
     }
 
+    pub fn active_speaker(&self) -> Option<&SpeakerEntry> {
+        self.speaker_catalog.get(self.active_speaker_idx)
+    }
+
+    /// 实时切换音箱实测指向性（触发后台重算与 100 ms 等功率无咔哒热切换，共享 FDN 平滑过渡扩散功率）。
+    pub fn select_speaker(&mut self, idx: usize) {
+        if idx >= self.speaker_catalog.len() || idx == self.active_speaker_idx {
+            return;
+        }
+        self.active_speaker_idx = idx;
+        let dir = self.speaker_catalog[idx].directivity.clone();
+        for (d, _) in &mut self.source_directivities {
+            *d = dir.clone();
+        }
+        if let Some(s) = &self.session {
+            let _ = s.request_scene_update_with_crossfade(
+                self.scene.clone(),
+                Some(self.source_directivities.clone()),
+                0.100,
+            );
+        }
+    }
+
     pub fn force_scene_refresh(&mut self, listener_rart: [f64; 3], crossfade_s: f64) {
         self.scene.listener = listener_rart;
         self.last_committed_listener = listener_rart;
         self.pending_move = false;
         self.last_move_at = Instant::now();
         if let Some(s) = &self.session {
-            let _ = s.request_scene_update_with_crossfade(self.scene.clone(), None, crossfade_s);
+            let _ = s.request_scene_update_with_crossfade(
+                self.scene.clone(),
+                Some(self.source_directivities.clone()),
+                crossfade_s,
+            );
         }
     }
+}
+
+fn format_speaker_label(raw_name: &str) -> String {
+    match raw_name.to_ascii_lowercase().as_str() {
+        "jbl_l100_classic_mkii" => "JBL L100 Classic MKII".into(),
+        "jbl_4367" => "JBL 4367 (15\"+D2)".into(),
+        _ => raw_name
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .map(|w| {
+                let mut ch = w.chars();
+                match ch.next() {
+                    Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+fn canonical_opt(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
+}
+
+fn resolve_directivity_spec(room: &LoadedRoom, raw: &str) -> Result<(Directivity, Option<PathBuf>, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("omni") {
+        return Ok((Directivity::omni(), None, "Omni (全向球 Q=1)".into()));
+    }
+    let rel_room = RoomPack::resolve_path(&room.base_dir, trimmed);
+    let manifest_speakers = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("assets/speakers")
+        .join(trimmed);
+    let cwd_path = PathBuf::from(trimmed);
+    let chosen = [rel_room, manifest_speakers, cwd_path]
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("未找到音箱指向性文件/目录: {trimmed}"))?;
+    let dir = Directivity::from_path(&chosen)?;
+    let label = chosen
+        .file_stem()
+        .or_else(|| chosen.file_name())
+        .and_then(|s| s.to_str())
+        .map(format_speaker_label)
+        .unwrap_or_else(|| dir.source.clone());
+    Ok((dir, canonical_opt(&chosen), label))
+}
+
+fn discover_speaker_dir(dir_path: &Path, catalog: &mut Vec<SpeakerEntry>) {
+    let Ok(rd) = std::fs::read_dir(dir_path) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for path in entries {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || fname.eq_ignore_ascii_case("README.md") || fname.eq_ignore_ascii_case("README.txt") {
+            continue;
+        }
+        let canon = canonical_opt(&path);
+        if canon.is_some() && catalog.iter().any(|e| e.canonical_key == canon) {
+            continue;
+        }
+        match Directivity::from_path(&path) {
+            Ok(dir) => {
+                let stem = path
+                    .file_stem()
+                    .or_else(|| path.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(fname);
+                let di_db = dir.directivity_index_db();
+                catalog.push(SpeakerEntry {
+                    label: format_speaker_label(stem),
+                    canonical_key: canon,
+                    directivity: dir,
+                    di_db,
+                });
+            }
+            Err(e) => {
+                eprintln!("[rart-ar speakers] 跳过 {}: {e}", path.display());
+            }
+        }
+    }
+}
+
+fn build_speaker_catalog_and_sources(
+    room: &LoadedRoom,
+    speaker_override: Option<&Path>,
+) -> (Vec<SpeakerEntry>, usize, Vec<(Directivity, [f64; 3])>) {
+    let omni = Directivity::omni();
+    let mut catalog = vec![SpeakerEntry {
+        label: "Omni (全向球 Q=1)".into(),
+        canonical_key: None,
+        di_db: omni.directivity_index_db(),
+        directivity: omni,
+    }];
+
+    // 自动扫描 assets/speakers/（兼容工作目录启动与 cargo manifest 路径启动）
+    let cwd_speakers = PathBuf::from("assets/speakers");
+    let manifest_speakers = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/speakers");
+    discover_speaker_dir(&cwd_speakers, &mut catalog);
+    discover_speaker_dir(&manifest_speakers, &mut catalog);
+
+    let mut active_idx = 0usize;
+    let mut source_dirs = Vec::with_capacity(room.pack.default_sources.len());
+
+    // 若命令行显式指定 --speaker，则覆盖所有声源指向性
+    let override_resolved = speaker_override.and_then(|p| {
+        let raw = p.to_string_lossy();
+        match resolve_directivity_spec(room, &raw) {
+            Ok(res) => Some(res),
+            Err(e) => {
+                eprintln!("[rart-ar speakers] --speaker 加载失败（回退到房间默认）: {e}");
+                None
+            }
+        }
+    });
+
+    for (si, src) in room.pack.default_sources.iter().enumerate() {
+        let (dir, canon, label) = if let Some((ref d, ref c, ref l)) = override_resolved {
+            (d.clone(), c.clone(), l.clone())
+        } else {
+            match resolve_directivity_spec(room, &src.directivity) {
+                Ok(res) => res,
+                Err(e) => {
+                    eprintln!(
+                        "[rart-ar speakers] 声源 {} 指向性 `{}` 加载失败（回退 omni）: {e}",
+                        src.id, src.directivity
+                    );
+                    (Directivity::omni(), None, "Omni (全向球 Q=1)".into())
+                }
+            }
+        };
+
+        if si == 0 {
+            if let Some(ref c) = canon {
+                if let Some(pos) = catalog.iter().position(|e| e.canonical_key.as_ref() == Some(c)) {
+                    active_idx = pos;
+                } else {
+                    let di_db = dir.directivity_index_db();
+                    active_idx = catalog.len();
+                    catalog.push(SpeakerEntry {
+                        label,
+                        canonical_key: canon,
+                        directivity: dir.clone(),
+                        di_db,
+                    });
+                }
+            } else {
+                active_idx = 0;
+            }
+        }
+        source_dirs.push((dir, src.aim_rart));
+    }
+
+    (catalog, active_idx, source_dirs)
 }
 
 fn start_session_inner(
     room: &LoadedRoom,
     scene: &Scene,
+    source_directivities: &[(Directivity, [f64; 3])],
     hrtf_path: Option<&Path>,
     audio_override: Option<&Path>,
     device_name: Option<String>,
@@ -136,7 +357,7 @@ fn start_session_inner(
         bundle: Arc::clone(&room.bundle),
         hrtf,
         initial_scene: scene.clone(),
-        source_directivities: Vec::new(),
+        source_directivities: source_directivities.to_vec(),
         tracks: vec![track],
         block: 128,
         realtime: RealtimeConfig {
