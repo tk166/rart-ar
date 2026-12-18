@@ -208,12 +208,24 @@ fn cr4_room_pack_seats_match_stage_left_and_right_semantics() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&pack_path).unwrap()).unwrap();
-    let src = v["default_sources"][0]["pos_rart"].as_array().unwrap();
-    let src_rart = [
-        src[0].as_f64().unwrap(),
-        src[1].as_f64().unwrap(),
-        src[2].as_f64().unwrap(),
-    ];
+    let srcs = v["default_sources"].as_array().unwrap();
+    assert_eq!(srcs.len(), 2, "CR4 默认应配置舞台左/右立体声双音箱");
+    let mut src_rart = [0.0f64; 3];
+    for s in srcs {
+        let p = s["pos_rart"].as_array().unwrap();
+        for k in 0..3 {
+            src_rart[k] += p[k].as_f64().unwrap() / srcs.len() as f64;
+        }
+    }
+    // 校验左/右音箱对称摆位与向内 Toe-in 朝向
+    let left_pos = srcs[0]["pos_rart"].as_array().unwrap();
+    let right_pos = srcs[1]["pos_rart"].as_array().unwrap();
+    let left_aim = srcs[0]["aim_rart"].as_array().unwrap();
+    let right_aim = srcs[1]["aim_rart"].as_array().unwrap();
+    assert!(left_pos[1].as_f64().unwrap() < -1.5, "左音箱应在观众左侧 (RART -Y)");
+    assert!(right_pos[1].as_f64().unwrap() > 1.5, "右音箱应在观众右侧 (RART +Y)");
+    assert!(left_aim[1].as_f64().unwrap() > 0.1, "左音箱应向右内拗 Toe-in (+Y)");
+    assert!(right_aim[1].as_f64().unwrap() < -0.1, "右音箱应向左内拗 Toe-in (-Y)");
     let mp1_bevy = rart_to_bevy_vec3([8.5, 0.0, 0.0]);
     let cam_q180 = BevyQuat::from_rotation_y(std::f32::consts::PI);
     let cam_right = cam_q180 * BevyVec3::X; // 面向舞台时的相机右侧方向
@@ -339,5 +351,70 @@ fn real_jbl_speakers_load_and_raise_cr4_row2_drr() {
         drr_4367 - drr_l100 > 2.0,
         "号角高指向性 JBL 4367 应比 JBL L100 进一步提升 DRR (>2.0 dB)，实测 {:+.2} dB",
         drr_4367 - drr_l100
+    );
+
+    // 立体声双箱左右分离回归：在 CR4 MP1 (8.5, 0, 1.01) 正对舞台，分别单独激励左箱 (y=-2.1, +15° Toe-in)
+    // 与右箱 (y=+2.1, -15° Toe-in)，验证直达声左耳明显强于右耳 / 右耳明显强于左耳（符号严格对应左右视野）。
+    let toe = 15.0f64.to_radians();
+    let stereo_scene = Scene {
+        listener: [8.5, 0.0, 1.011],
+        sources: vec![
+            Source {
+                name: "stage_left".into(),
+                pos: [0.0, -2.1, 0.76],
+                gain_db: 0.0,
+            },
+            Source {
+                name: "stage_right".into(),
+                pos: [0.0, 2.1, 0.76],
+                gain_db: 0.0,
+            },
+        ],
+    };
+    let aim_l = [toe.cos(), toe.sin(), 0.0];
+    let aim_r = [toe.cos(), -toe.sin(), 0.0];
+    let eval_stereo_ild = |excite_left: bool| -> f64 {
+        let mut eng = MultiSourceEngine::new_with_sources(
+            &bundle,
+            &stereo_scene,
+            &hrtf,
+            fs,
+            block,
+            &[(&l100, aim_l), (&l100, aim_r)],
+        )
+        .expect("stereo engine");
+        let n_samp = block * 8;
+        let mut imp = vec![0.0f32; n_samp];
+        imp[0] = 1.0;
+        let zero = vec![0.0f32; n_samp];
+        let (in_l, in_r): (&[f32], &[f32]) = if excite_left {
+            (&imp, &zero)
+        } else {
+            (&zero, &imp)
+        };
+        let (mut l_all, mut r_all) = (Vec::with_capacity(n_samp), Vec::with_capacity(n_samp));
+        let (mut ol, mut or) = (vec![0.0f32; block], vec![0.0f32; block]);
+        for (cl, cr) in in_l.chunks(block).zip(in_r.chunks(block)) {
+            eng.render_block_into(&[cl, cr], q_face, &mut ol, &mut or);
+            l_all.extend_from_slice(&ol);
+            r_all.extend_from_slice(&or);
+        }
+        let w = 240usize.min(n_samp);
+        let el: f64 = l_all[..w].iter().map(|&v| (v as f64).powi(2)).sum();
+        let er: f64 = r_all[..w].iter().map(|&v| (v as f64).powi(2)).sum();
+        10.0 * (el.max(1e-30) / er.max(1e-30)).log10()
+    };
+    let ild_left_spk = eval_stereo_ild(true);
+    let ild_right_spk = eval_stereo_ild(false);
+    println!(
+        "CR4 MP1 立体声双箱 JBL L100 左右分离 ILD (L/R dB): 左箱={ild_left_spk:+.2} dB, 右箱={ild_right_spk:+.2} dB"
+    );
+    assert!(
+        ild_left_spk > 1.5,
+        "左音箱直达声应左耳显著更强，实测 ILD={ild_left_spk:+.2} dB"
+    );
+    assert!(
+        ild_right_spk < -1.5,
+        "右音箱直达声应右耳显著更强，实测 ILD={ild_right_spk:+.2} dB"
     );
 }

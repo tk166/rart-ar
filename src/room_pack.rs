@@ -443,6 +443,93 @@ pub fn bundle_bbox_rart(bundle: &Bundle) -> ([f64; 3], [f64; 3]) {
     (lo, hi)
 }
 
+/// 在 RART 坐标系 `(x, y)` 处沿 `-Z` 向下做精确三角网格射线求交，返回 `z <= max_z + 0.05`
+/// 的最高近水平地面/舞台高度（确保不同摆位下的音箱支架与箱体精准贴地、不悬空不穿模）。
+pub fn floor_z_below(bundle: &Bundle, x: f64, y: f64, max_z: f64) -> Option<f64> {
+    let g = &bundle.geometry;
+    let n_tri = g.num_triangles();
+    let mut best_z = f64::NEG_INFINITY;
+    for t in 0..n_tri {
+        let i0 = g.triangles[t * 3] as usize;
+        let i1 = g.triangles[t * 3 + 1] as usize;
+        let i2 = g.triangles[t * 3 + 2] as usize;
+        if (i0 + 1) * 3 > g.vertices.len()
+            || (i1 + 1) * 3 > g.vertices.len()
+            || (i2 + 1) * 3 > g.vertices.len()
+        {
+            continue;
+        }
+        let v0 = [
+            g.vertices[i0 * 3] as f64,
+            g.vertices[i0 * 3 + 1] as f64,
+            g.vertices[i0 * 3 + 2] as f64,
+        ];
+        let v1 = [
+            g.vertices[i1 * 3] as f64,
+            g.vertices[i1 * 3 + 1] as f64,
+            g.vertices[i1 * 3 + 2] as f64,
+        ];
+        let v2 = [
+            g.vertices[i2 * 3] as f64,
+            g.vertices[i2 * 3 + 1] as f64,
+            g.vertices[i2 * 3 + 2] as f64,
+        ];
+        // 快速 XY 包围盒剔除
+        let min_x = v0[0].min(v1[0]).min(v2[0]);
+        let max_x = v0[0].max(v1[0]).max(v2[0]);
+        let min_y = v0[1].min(v1[1]).min(v2[1]);
+        let max_y = v0[1].max(v1[1]).max(v2[1]);
+        if x < min_x - 1e-6 || x > max_x + 1e-6 || y < min_y - 1e-6 || y > max_y + 1e-6 {
+            continue;
+        }
+        // 法向过滤：只采纳近水平地面/舞台面（|nz| > 0.35）
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if n_len < 1e-9 || (nz / n_len).abs() < 0.35 {
+            continue;
+        }
+        // 2D 重心坐标检验
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let dx = x - v0[0];
+        let dy = y - v0[1];
+        let u = (dx * e2[1] - dy * e2[0]) / det;
+        let v = (e1[0] * dy - e1[1] * dx) / det;
+        if u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 {
+            let z = v0[2] + u * e1[2] + v * e2[2];
+            if z <= max_z + 0.05 && z > best_z {
+                best_z = z;
+            }
+        }
+    }
+    if best_z.is_finite() {
+        Some(best_z)
+    } else {
+        None
+    }
+}
+
+/// 计算默认声源的几何中心（单声源时即声源位置，立体声双箱时为舞台声像中心）。
+pub fn sources_centroid_rart(sources: &[SourceSpec]) -> Option<[f64; 3]> {
+    if sources.is_empty() {
+        return None;
+    }
+    let n = sources.len() as f64;
+    let mut sum = [0.0f64; 3];
+    for s in sources {
+        sum[0] += s.pos_rart[0];
+        sum[1] += s.pos_rart[1];
+        sum[2] += s.pos_rart[2];
+    }
+    Some([sum[0] / n, sum[1] / n, sum[2] / n])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

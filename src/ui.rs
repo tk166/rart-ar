@@ -177,15 +177,15 @@ pub fn hud_ui_system(
                 "Head YPR: yaw {:+.1}°  pitch {:+.1}°  roll {:+.1}°",
                 y, p, r
             ));
-            if let Some(src0) = player.pack.default_sources.first() {
+            if let Some(target_pos) = crate::room_pack::sources_centroid_rart(&player.pack.default_sources) {
                 let q_audio = audio
                     .session
                     .as_ref()
                     .map(|s| s.latest_pose().q)
                     .unwrap_or(player.head_quat_rart);
-                let dx = src0.pos_rart[0] - player.eye_pos_rart[0];
-                let dy = src0.pos_rart[1] - player.eye_pos_rart[1];
-                let dz = src0.pos_rart[2] - player.eye_pos_rart[2];
+                let dx = target_pos[0] - player.eye_pos_rart[0];
+                let dy = target_pos[1] - player.eye_pos_rart[1];
+                let dz = target_pos[2] - player.eye_pos_rart[2];
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 if dist > 1e-6 {
                     let w_dir = [dx / dist, dy / dist, dz / dist];
@@ -207,7 +207,7 @@ pub fn hud_ui_system(
                         "中 C"
                     };
                     ui.label(format!(
-                        "Source (Head): az {:+.1}° el {:+.1}° [{fb}·{lr}] ({dist:.1} m)",
+                        "Stage (Head): az {:+.1}° el {:+.1}° [{fb}·{lr}] ({dist:.1} m)",
                         az, el
                     ));
                 }
@@ -262,10 +262,12 @@ pub fn hud_ui_system(
                         audio.set_playing(next);
                     }
                     if ui.button("Recenter (R)").clicked() {
-                        if let Some(src) = player.pack.default_sources.first() {
+                        if let Some(target) =
+                            crate::room_pack::sources_centroid_rart(&player.pack.default_sources)
+                        {
                             let yaw = crate::coords::rart_facing_yaw_deg(
                                 player.eye_pos_rart,
-                                src.pos_rart,
+                                target,
                             );
                             player.yaw_rad = yaw.to_radians() as f32;
                             player.pitch_rad = 0.0;
@@ -292,7 +294,9 @@ pub fn hud_ui_system(
 
             if !audio.speaker_catalog.is_empty() {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Speaker Directivity (实测音箱指向性):").strong());
+                ui.label(
+                    egui::RichText::new("Speakers & Directivity (实测音箱建模 + 指向性):").strong(),
+                );
                 let mut picked_speaker: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
                     for (idx, spk) in audio.speaker_catalog.iter().enumerate() {
@@ -307,6 +311,8 @@ pub fn hud_ui_system(
                 }
                 if let Some(spk) = audio.active_speaker() {
                     let di = spk.di_db;
+                    let is_l100 = spk.visual_kind == crate::speakers::SpeakerVisualKind::JblL100ClassicMkii
+                        && spk.model_glb.is_none();
                     ui.label(
                         egui::RichText::new(format!(
                             "DI (125–4k): {:.1} / {:.1} / {:.1} / {:.1} / {:.1} / {:.1} dB",
@@ -315,6 +321,52 @@ pub fn hud_ui_system(
                         .small()
                         .color(egui::Color32::from_rgb(160, 210, 255)),
                     );
+                    if is_l100 {
+                        let mut next_grille = audio.grille_style;
+                        ui.horizontal_wrapped(|ui| {
+                            for g in [
+                                crate::speakers::GrilleStyle::Exposed,
+                                crate::speakers::GrilleStyle::OrangeQuadrex,
+                                crate::speakers::GrilleStyle::BlackQuadrex,
+                            ] {
+                                if ui.selectable_label(next_grille == g, g.label()).clicked() {
+                                    next_grille = g;
+                                }
+                            }
+                        });
+                        if next_grille != audio.grille_style {
+                            audio.set_grille_style(next_grille);
+                        }
+                    }
+                }
+
+                let mut next_layout = audio.layout_mode;
+                ui.horizontal_wrapped(|ui| {
+                    for m in [
+                        crate::speakers::SpeakerLayoutMode::StereoPair,
+                        crate::speakers::SpeakerLayoutMode::MonoCenter,
+                    ] {
+                        if ui.selectable_label(next_layout == m, m.label()).clicked() {
+                            next_layout = m;
+                        }
+                    }
+                });
+                if next_layout != audio.layout_mode {
+                    audio.set_layout_mode(next_layout);
+                }
+
+                if audio.layout_mode == crate::speakers::SpeakerLayoutMode::StereoPair {
+                    let mut sp = audio.stereo_spacing_m;
+                    let mut ti = audio.toe_in_deg;
+                    let ch_sp = ui
+                        .add(egui::Slider::new(&mut sp, 1.8..=6.5).text("箱距 Spacing (m)"))
+                        .changed();
+                    let ch_ti = ui
+                        .add(egui::Slider::new(&mut ti, 0.0..=30.0).text("内拗 Toe-in (°)"))
+                        .changed();
+                    if ch_sp || ch_ti {
+                        audio.set_stereo_geometry(sp, ti);
+                    }
                 }
             }
 

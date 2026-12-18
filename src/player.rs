@@ -322,8 +322,8 @@ pub fn player_look_system(
         }
 
         if keys.just_pressed(KeyCode::KeyR) {
-            if let Some(src) = state.pack.default_sources.first() {
-                let yaw = rart_facing_yaw_deg(state.eye_pos_rart, src.pos_rart);
+            if let Some(target) = crate::room_pack::sources_centroid_rart(&state.pack.default_sources) {
+                let yaw = rart_facing_yaw_deg(state.eye_pos_rart, target);
                 state.yaw_rad = yaw.to_radians() as f32;
                 state.pitch_rad = 0.0;
             }

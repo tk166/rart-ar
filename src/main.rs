@@ -6,6 +6,7 @@ mod lighting;
 mod materials;
 mod player;
 mod room_pack;
+mod speakers;
 mod stereo;
 mod ui;
 
@@ -21,7 +22,7 @@ use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryE
 
 use crate::audio::{sync_audio_system, AudioBridge};
 use crate::coords::rart_to_bevy_vec3;
-use crate::lighting::{spawn_room_lighting, spawn_source_props, sync_quality_lights_system};
+use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
 use crate::materials::ProceduralMaterialLibrary;
 use crate::player::{
     player_look_system, player_move_and_seat_system, spawn_player, spawn_seat_markers, PlayerState,
@@ -29,6 +30,7 @@ use crate::player::{
 use crate::room_pack::{
     acoustic_meshes_by_material, bundle_bbox_rart, collision_trimesh, LoadedRoom,
 };
+use crate::speakers::{sync_speaker_props_system, SpeakerPropsSyncState};
 use crate::stereo::{
     sync_stereo_and_quality_system, QualityPreset, StereoConfig, StereoMode,
 };
@@ -204,6 +206,7 @@ fn main() {
         .insert_resource(stereo_cfg)
         .insert_non_send(audio_bridge)
         .insert_resource(hud_state)
+        .insert_resource(SpeakerPropsSyncState::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "RART AR — 3D Spatial Audio & SBS Stereo Listening Room".into(),
@@ -221,9 +224,10 @@ fn main() {
                 player_look_system,
                 player_move_and_seat_system.after(player_look_system),
                 sync_audio_system.after(player_move_and_seat_system),
+                sync_speaker_props_system.after(sync_audio_system),
                 sync_stereo_and_quality_system,
                 sync_quality_lights_system.after(sync_stereo_and_quality_system),
-                draw_gizmos_system.after(player_move_and_seat_system),
+                draw_gizmos_system.after(sync_speaker_props_system),
             ),
         )
         .add_systems(EguiPrimaryContextPass, hud_ui_system)
@@ -325,10 +329,7 @@ fn setup_scene_system(
     // 3. 分层音乐厅/建筑照明样板（舞台聚光灯 + 吊顶灯阵 + 侧墙洗墙灯 + 天窗方向光）
     spawn_room_lighting(&mut commands, &loaded.pack, lo, hi, &stereo);
 
-    // 4. 精制舞台声源支架道具
-    spawn_source_props(&mut commands, &mut meshes, &mut materials, &loaded.pack, lo[2]);
-
-    // 5. 座位地标与 Mono / SBS 3D 玩家胶囊体双目相机树
+    // 4. 座位地标与 Mono / SBS 3D 玩家胶囊体双目相机树（舞台音箱 3D 建模由 sync_speaker_props_system 动态同步）
     spawn_seat_markers(&mut commands, &mut meshes, &mut materials, &loaded.pack);
     spawn_player(&mut commands, &player, &stereo);
 }
@@ -337,17 +338,26 @@ fn draw_gizmos_system(
     mut gizmos: Gizmos,
     hud: Res<HudState>,
     player: Res<PlayerState>,
+    audio: NonSend<AudioBridge>,
 ) {
     if !hud.show_wireframe {
         return;
     }
     let eye_bevy = rart_to_bevy_vec3(player.eye_pos_rart);
-    for src in &player.pack.default_sources {
-        let p = rart_to_bevy_vec3(src.pos_rart);
+    for pl in &audio.placements {
+        let p = rart_to_bevy_vec3(pl.acoustic_pos_rart);
+        // 听者到每只音箱声学轴心的直达视线
         gizmos.line(
             eye_bevy - Vec3::Y * 0.25,
             p,
-            Color::srgba(0.98, 0.65, 0.25, 0.45),
+            Color::srgba(0.98, 0.65, 0.25, 0.40),
+        );
+        // 音箱实测发射主轴（清晰指示 Toe-in 内拗汇聚方向）
+        let aim_bevy = rart_to_bevy_vec3(pl.aim_rart).normalize_or(Vec3::NEG_Z);
+        gizmos.arrow(
+            p,
+            p + aim_bevy * 2.2,
+            Color::srgba(0.28, 0.88, 1.0, 0.80),
         );
     }
     for (idx, seat) in player.pack.seats.iter().enumerate() {
