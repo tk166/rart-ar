@@ -7,6 +7,7 @@
 //! - `R` 键：快速归零朝向主声源方向。
 
 use avian3d::prelude::*;
+use bevy::camera::CameraOutputMode;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
@@ -182,6 +183,10 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                         Camera {
                             order: 0,
                             is_active: is_sbs,
+                            output_mode: CameraOutputMode::Write {
+                                blend_state: None,
+                                clear_color: ClearColorConfig::Default,
+                            },
                             clear_color: ClearColorConfig::Default,
                             ..default()
                         },
@@ -198,7 +203,7 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                         msaa,
                     ));
 
-                    // 3. SBS 3D 右眼相机（右半视口，不重复清屏以免覆盖左眼图像）
+                    // 3. SBS 3D 右眼相机（右半视口：自身离屏缓冲正常清屏，向交换链输出时不清屏避免抹掉左眼画面）
                     head.spawn((
                         Name::new("RightEyeCamera"),
                         RightEyeCamera,
@@ -207,7 +212,11 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                         Camera {
                             order: 1,
                             is_active: is_sbs,
-                            clear_color: ClearColorConfig::None,
+                            output_mode: CameraOutputMode::Write {
+                                blend_state: None,
+                                clear_color: ClearColorConfig::None,
+                            },
+                            clear_color: ClearColorConfig::Default,
                             ..default()
                         },
                         Projection::custom(OffAxisProjection::new(

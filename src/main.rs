@@ -13,8 +13,10 @@ use std::path::PathBuf;
 
 use avian3d::prelude::*;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::CameraOutputMode;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
 use crate::audio::{sync_audio_system, AudioBridge};
@@ -234,16 +236,23 @@ fn setup_scene_system(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // 禁用自动绑定到首个 3D 相机，改由独立顶层 2D Overlay 相机统一承接 HUD（确保 Mono 与 SBS 双视口无缝叠加）
+    // 禁用自动绑定到首个 3D 相机，改由独立顶层 2D Overlay 相机统一承接 HUD（确保 Mono 与 SBS 双视口无缝叠加）。
+    // 关键：自身离屏缓冲清为透明 Color::NONE，向交换链输出时用 ALPHA_BLENDING 且不清屏（见 bevy_egui split_screen 示例），
+    // 避免 macOS Metal 离屏纹理未初始化导致整屏洋红覆盖 3D 画面。
     egui_settings.auto_create_primary_context = false;
     commands.spawn((
         Name::new("EguiOverlayCamera"),
         Camera2d,
         Camera {
             order: 10,
-            clear_color: ClearColorConfig::None,
+            output_mode: CameraOutputMode::Write {
+                blend_state: Some(BlendState::ALPHA_BLENDING),
+                clear_color: ClearColorConfig::None,
+            },
+            clear_color: ClearColorConfig::Custom(Color::NONE),
             ..default()
         },
+        Msaa::Off,
         PrimaryEguiContext,
     ));
 
