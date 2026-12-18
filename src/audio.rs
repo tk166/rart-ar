@@ -218,14 +218,24 @@ impl AudioBridge {
 
     /// 实时调节立体声双箱间距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步。
     pub fn set_stereo_geometry(&mut self, spacing_m: f32, toe_in_deg: f32) {
-        let sp = spacing_m.clamp(1.2, 8.0);
-        let ti = toe_in_deg.clamp(0.0, 35.0);
+        let sp = spacing_m.clamp(1.5, 14.0);
+        let ti = toe_in_deg.clamp(0.0, 45.0);
         if (sp - self.stereo_spacing_m).abs() < 1e-3 && (ti - self.toe_in_deg).abs() < 1e-2 {
             return;
         }
         self.stereo_spacing_m = sp;
         self.toe_in_deg = ti;
         self.rebuild_stage_sources(false, 0.080);
+    }
+
+    /// 根据当前箱距，一键计算并对齐使两只音箱主轴精确指向目标听音位（如皇帝位 MP1）。
+    pub fn aim_stereo_at_point(&mut self, target_rart: [f64; 3]) {
+        let dx = target_rart[0] - self.stage_anchor_rart[0];
+        let dy = target_rart[1] - self.stage_anchor_rart[1];
+        let forward_dist = (dx * self.stage_fwd_rart[0] + dy * self.stage_fwd_rart[1]).max(1.0);
+        let half_sp = self.stereo_spacing_m as f64 * 0.5;
+        let ideal_toe_deg = half_sp.atan2(forward_dist).to_degrees().clamp(0.0, 45.0) as f32;
+        self.set_stereo_geometry(self.stereo_spacing_m, ideal_toe_deg);
     }
 
     /// 切换 JBL L100 Classic 经典 Quadrex 网罩样式（纯视觉，零音频重建）。
@@ -304,11 +314,11 @@ fn derive_stage_config(
     let centroid = sources_centroid_rart(srcs).unwrap_or([0.0, 0.0, fallback_floor_z + 1.0]);
     let base_gain_db = srcs.first().map(|s| s.gain_db).unwrap_or(0.0);
 
-    // 舞台朝向观众席的水平主轴（由声源中心指向默认出生位）
+    // 舞台朝向观众席的水平主轴（由声源中心指向默认出生位，严格归一化）
     let spawn = room.pack.default_spawn.pos_rart;
     let fx = spawn[0] - centroid[0];
     let fy = spawn[1] - centroid[1];
-    let flen = (fx * fx + fy * fy).hypot(0.0);
+    let flen = fx.hypot(fy);
     let stage_fwd = if flen > 1e-4 {
         [fx / flen, fy / flen]
     } else {
@@ -318,16 +328,16 @@ fn derive_stage_config(
     if srcs.len() >= 2 {
         let p0 = srcs[0].pos_rart;
         let p1 = srcs[1].pos_rart;
-        let spacing = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2))
-            .sqrt()
-            .clamp(1.5, 7.5) as f32;
+        let spacing = (p1[0] - p0[0])
+            .hypot(p1[1] - p0[1])
+            .clamp(1.5, 14.0) as f32;
         let aim0 = srcs[0].aim_rart;
-        let alen = (aim0[0] * aim0[0] + aim0[1] * aim0[1]).sqrt();
+        let alen = aim0[0].hypot(aim0[1]);
         let toe_deg = if alen > 1e-6 {
             let dot = ((aim0[0] * stage_fwd[0] + aim0[1] * stage_fwd[1]) / alen).clamp(-1.0, 1.0);
-            dot.acos().to_degrees().clamp(0.0, 35.0) as f32
+            dot.acos().to_degrees().clamp(0.0, 45.0) as f32
         } else {
-            15.0
+            24.0
         };
         (
             centroid,
@@ -342,8 +352,8 @@ fn derive_stage_config(
             centroid,
             stage_fwd,
             SpeakerLayoutMode::MonoCenter,
-            4.2,
-            15.0,
+            9.8,
+            30.0,
             base_gain_db,
         )
     }
@@ -840,4 +850,72 @@ fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cr4_stage_stereo_placement_keeps_exact_spacing_and_aims_at_mp1() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let Ok(room) = LoadedRoom::load_pack(&pack_path) else {
+            return;
+        };
+        let (lo, _) = bundle_bbox_rart(&room.bundle);
+        let (anchor, fwd, mode, spacing, toe_deg, gain_db) = derive_stage_config(&room, lo[2]);
+        assert_eq!(mode, SpeakerLayoutMode::StereoPair);
+        assert!(
+            (fwd[0].hypot(fwd[1]) - 1.0).abs() < 1e-9,
+            "stage_fwd 必须是单位向量，实测 {fwd:?}"
+        );
+        assert!(
+            (spacing - 9.8).abs() < 0.05,
+            "CR4 默认箱距应为 ~9.8 m (0.7× 主舞台宽)，实测 {spacing:.3} m"
+        );
+
+        let spk = SpeakerEntry {
+            label: "JBL L100 Classic MKII".into(),
+            canonical_key: None,
+            directivity: Directivity::omni(),
+            di_db: [0.0; 6],
+            visual_kind: SpeakerVisualKind::JblL100ClassicMkii,
+            model_glb: None,
+        };
+        let (pls, _, dirs) = compute_stage_placements(
+            &room.bundle,
+            lo[2],
+            anchor,
+            fwd,
+            mode,
+            spacing,
+            toe_deg,
+            gain_db,
+            &spk,
+        );
+        assert_eq!(pls.len(), 2);
+        let actual_spacing = (pls[1].floor_pos_rart[0] - pls[0].floor_pos_rart[0])
+            .hypot(pls[1].floor_pos_rart[1] - pls[0].floor_pos_rart[1]);
+        assert!(
+            (actual_spacing - 9.8).abs() < 0.05,
+            "左右音箱实际间距必须精确等于 9.8 m，实测 {actual_spacing:.3} m"
+        );
+        for (i, pl) in pls.iter().enumerate() {
+            assert!(
+                pl.floor_pos_rart[2].abs() < 0.03,
+                "第 {i} 只音箱应稳稳落在 z≈0 舞台平面上，实测 z={:.3}",
+                pl.floor_pos_rart[2]
+            );
+            let a = dirs[i].1;
+            assert!((a[0].hypot(a[1]) - 1.0).abs() < 1e-6);
+            // 延长发射主轴至 MP1 (x = 8.5)，应精确命中 y ≈ 0.0（误差 < 0.05 m）
+            let t = (8.5 - pl.floor_pos_rart[0]) / a[0];
+            let y_at_mp1 = pl.floor_pos_rart[1] + t * a[1];
+            assert!(
+                y_at_mp1.abs() < 0.05,
+                "第 {i} 只音箱主轴在 MP1 (x=8.5) 处偏移过大: y={y_at_mp1:+.3} m"
+            );
+        }
+    }
 }

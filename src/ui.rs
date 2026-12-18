@@ -359,13 +359,22 @@ pub fn hud_ui_system(
                     let mut sp = audio.stereo_spacing_m;
                     let mut ti = audio.toe_in_deg;
                     let ch_sp = ui
-                        .add(egui::Slider::new(&mut sp, 1.8..=6.5).text("箱距 Spacing (m)"))
+                        .add(egui::Slider::new(&mut sp, 1.8..=13.5).text("箱距 Spacing (m)"))
                         .changed();
                     let ch_ti = ui
-                        .add(egui::Slider::new(&mut ti, 0.0..=30.0).text("内拗 Toe-in (°)"))
+                        .add(egui::Slider::new(&mut ti, 0.0..=45.0).text("内拗 Toe-in (°)"))
                         .changed();
                     if ch_sp || ch_ti {
                         audio.set_stereo_geometry(sp, ti);
+                    }
+                    if ui.small_button("正对皇帝位 (Auto Toe-in → MP1)").clicked() {
+                        let target = player
+                            .pack
+                            .seats
+                            .first()
+                            .map(|s| s.pos_rart)
+                            .unwrap_or(player.pack.default_spawn.pos_rart);
+                        audio.aim_stereo_at_point(target);
                     }
                 }
             }

@@ -46,8 +46,8 @@
     {
       "id": "stage_left",
       "label": "舞台左声道音箱 (L)",
-      "pos_rart": [0.0, -2.1, 0.76],
-      "aim_rart": [0.9659258, 0.2588190, 0.0],
+      "pos_rart": [0.0, -4.9, 0.76],
+      "aim_rart": [0.866326, 0.499479, 0.0],
       "directivity": "../../assets/speakers/jbl_l100_classic_mkii",
       "gain_db": 0.0,
       "audio_file": "../../../261204-space-audio/assets/hr03_01_stereo.wav"
@@ -55,8 +55,8 @@
     {
       "id": "stage_right",
       "label": "舞台右声道音箱 (R)",
-      "pos_rart": [0.0, 2.1, 0.76],
-      "aim_rart": [0.9659258, -0.2588190, 0.0],
+      "pos_rart": [0.0, 4.9, 0.76],
+      "aim_rart": [0.866326, -0.499479, 0.0],
       "directivity": "../../assets/speakers/jbl_l100_classic_mkii",
       "gain_db": 0.0,
       "audio_file": "../../../261204-space-audio/assets/hr03_01_stereo.wav"

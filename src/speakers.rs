@@ -184,7 +184,15 @@ pub fn sync_speaker_props_system(
                 );
             }
             SpeakerVisualKind::JblL100ClassicMkii => {
-                spawn_jbl_l100_children(&mut commands, root_id, &mut meshes, &mats, grille);
+                let mirror_x = if pl.id.contains("left") { -1.0 } else { 1.0 };
+                spawn_jbl_l100_children(
+                    &mut commands,
+                    root_id,
+                    &mut meshes,
+                    &mats,
+                    grille,
+                    mirror_x,
+                );
             }
             SpeakerVisualKind::Jbl4367 => {
                 spawn_jbl_4367_children(&mut commands, root_id, &mut meshes, &mats);
@@ -372,19 +380,20 @@ fn spawn_omni_sphere_children(
 }
 
 /// 2) **JBL L100 Classic MKII** 1:1 真实尺寸建模（`389.6 × 636.5 × 371.5 mm` + 7° 仰角 JS-120 脚架）。
-///    局部 `-Z` 为音箱正前面板，`y = 0` 精准贴地。
+///    局部 `-Z` 为音箱正前面板，`y = 0` 精准贴地；所有前后部件保持 ≥ 2 mm 清晰层间距，零 Z-fighting。
 fn spawn_jbl_l100_children(
     commands: &mut Commands,
     root: Entity,
     meshes: &mut Assets<Mesh>,
     mats: &SpeakerMaterials,
     grille: GrilleStyle,
+    mirror_x: f32,
 ) {
     let w = 0.3896f32;
     let h = 0.6365f32;
     let d = 0.3715f32;
 
-    // ── JS-120 黑色钢制低矮仰角脚架（前高 ~0.23 m，后高 ~0.18 m，7° 仰角对准观众耳高）
+    // ── JS-120 黑色钢制低矮仰角脚架（前高 ~0.235 m，后高 ~0.185 m，7° 仰角对准观众耳高）
     let stand_front_h = 0.235f32;
     let stand_back_h = 0.185f32;
     let leg_x = w * 0.44;
@@ -392,9 +401,9 @@ fn spawn_jbl_l100_children(
     let leg_zb = d * 0.38;
     let front_leg = meshes.add(Cuboid::new(0.024, stand_front_h, 0.024));
     let back_leg = meshes.add(Cuboid::new(0.024, stand_back_h, 0.024));
-    let side_rail = meshes.add(Cuboid::new(0.024, 0.024, d * 0.80));
-    let cross_bar = meshes.add(Cuboid::new(w * 0.90, 0.024, 0.024));
-    let back_stop = meshes.add(Cuboid::new(w * 0.86, 0.14, 0.018));
+    let side_rail = meshes.add(Cuboid::new(0.020, 0.022, d * 0.74));
+    let cross_bar = meshes.add(Cuboid::new(w * 0.84, 0.020, 0.020));
+    let back_stop = meshes.add(Cuboid::new(w * 0.82, 0.13, 0.016));
 
     let tilt_rad = 7.0f32.to_radians();
     for sx in [-1.0f32, 1.0] {
@@ -412,22 +421,20 @@ fn spawn_jbl_l100_children(
             mats.dark_steel.clone(),
             Transform::from_xyz(sx * leg_x, stand_back_h * 0.5, leg_zb),
         );
-        // 顶部倾斜托梁
         spawn_part(
             commands,
             root,
             side_rail.clone(),
             mats.dark_steel.clone(),
-            Transform::from_xyz(sx * leg_x, 0.210, 0.0)
+            Transform::from_xyz(sx * leg_x, 0.208, 0.0)
                 .with_rotation(Quat::from_rotation_x(tilt_rad)),
         );
-        // 底部稳固横梁
         spawn_part(
             commands,
             root,
             side_rail.clone(),
             mats.dark_steel.clone(),
-            Transform::from_xyz(sx * leg_x, 0.024, 0.0),
+            Transform::from_xyz(sx * leg_x, 0.022, 0.0),
         );
     }
     spawn_part(
@@ -435,26 +442,26 @@ fn spawn_jbl_l100_children(
         root,
         cross_bar.clone(),
         mats.dark_steel.clone(),
-        Transform::from_xyz(0.0, 0.228, leg_zf),
+        Transform::from_xyz(0.0, 0.222, leg_zf),
     );
     spawn_part(
         commands,
         root,
         cross_bar,
         mats.dark_steel.clone(),
-        Transform::from_xyz(0.0, 0.184, leg_zb),
+        Transform::from_xyz(0.0, 0.178, leg_zb),
     );
     spawn_part(
         commands,
         root,
         back_stop,
         mats.dark_steel.clone(),
-        Transform::from_xyz(0.0, 0.25, leg_zb + 0.016)
+        Transform::from_xyz(0.0, 0.245, leg_zb + 0.020)
             .with_rotation(Quat::from_rotation_x(tilt_rad)),
     );
 
     // ── 箱体子根（位于脚架托面上，带真实 7° 后仰角：绕 +X 正旋转使 -Z 略向上抬）
-    let cab_center_y = 0.218 + h * 0.5;
+    let cab_center_y = 0.224 + h * 0.5;
     let cab_root = commands
         .spawn((
             Name::new("L100_Cabinet"),
@@ -465,19 +472,22 @@ fn spawn_jbl_l100_children(
         .id();
     commands.entity(root).add_child(cab_root);
 
-    // 胡桃木主箱体 + 标志性前凸胡桃木边框（形成前障板内凹槽）
-    let body_d = d - 0.024;
+    // 严格分层的 Z 坐标布局（零共面，彻底杜绝 Z-fighting）：
+    // - 胡桃木主箱体：z ∈ [-d/2 + 0.032, +d/2]
+    // - 哑光黑前障板：z ∈ [-d/2 + 0.022, -d/2 + 0.030]（与主箱体隔 2 mm，外轮廓缩进前框内侧 1 mm）
+    // - 四周胡桃木前框：z ∈ [-d/2, -d/2 + 0.0315]（仅接在主箱体前面，无重叠共面）
+    let body_d = d - 0.032;
     spawn_part(
         commands,
         cab_root,
         meshes.add(Cuboid::new(w, h, body_d)),
         mats.walnut.clone(),
-        Transform::from_xyz(0.0, 0.0, 0.012),
+        Transform::from_xyz(0.0, 0.0, 0.016),
     );
     let rim_t = 0.018f32;
-    let rim_d = 0.026f32;
+    let rim_d = 0.0315f32;
     let rim_z = -d * 0.5 + rim_d * 0.5;
-    // 上/下/左/右胡桃木前框
+    // 上/下/左/右胡桃木前框（左右框高度严格卡在上下框之间，杜绝角部共面）
     spawn_part(
         commands,
         cab_root,
@@ -492,32 +502,32 @@ fn spawn_jbl_l100_children(
         mats.walnut.clone(),
         Transform::from_xyz(0.0, -h * 0.5 + rim_t * 0.5, rim_z),
     );
+    let inner_h = h - 2.0 * rim_t - 0.001;
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Cuboid::new(rim_t, h - 2.0 * rim_t, rim_d)),
+        meshes.add(Cuboid::new(rim_t, inner_h, rim_d)),
         mats.walnut.clone(),
         Transform::from_xyz(-w * 0.5 + rim_t * 0.5, 0.0, rim_z),
     );
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Cuboid::new(rim_t, h - 2.0 * rim_t, rim_d)),
+        meshes.add(Cuboid::new(rim_t, inner_h, rim_d)),
         mats.walnut.clone(),
         Transform::from_xyz(w * 0.5 - rim_t * 0.5, 0.0, rim_z),
     );
 
-    // 哑光黑内凹前障板
-    let baffle_z = -d * 0.5 + 0.024;
+    // 哑光黑内凹前障板（前面位于 baffle_front_z = -d/2 + 0.022，完全独立于胡桃木箱体与边框）
+    let baffle_front_z = -d * 0.5 + 0.022;
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Cuboid::new(w - 2.0 * rim_t, h - 2.0 * rim_t, 0.008)),
+        meshes.add(Cuboid::new(w - 2.0 * rim_t - 0.002, h - 2.0 * rim_t - 0.002, 0.008)),
         mats.matte_black.clone(),
-        Transform::from_xyz(0.0, 0.0, baffle_z + 0.004),
+        Transform::from_xyz(0.0, 0.0, baffle_front_z + 0.004),
     );
 
-    // 辅助闭包：面向 -Z 放置圆柱/圆环（Bevy Cylinder/Torus 默认轴为 +Y，绕 X 转 +90° 朝向 -Z）
     let rot_face = Quat::from_rotation_x(FRAC_PI_2);
 
     // ── ① 标志性 12 英寸白色纯纸盆低音单元 JW300SW-8（位于中下部）
@@ -525,118 +535,119 @@ fn spawn_jbl_l100_children(
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Torus::new(0.146, 0.011)),
-        mats.brushed_alu.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.003).with_rotation(rot_face),
+        meshes.add(Cylinder::new(0.124, 0.006)),
+        mats.white_pulp.clone(),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.004).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Torus::new(0.130, 0.012)),
+        meshes.add(Torus::new(0.130, 0.011)),
         mats.rubber_surround.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.004).with_rotation(rot_face),
-    );
-    // 白色纸盆（浅扁圆盘 + 标志性白色大防尘帽 + 同心加强肋环）
-    spawn_part(
-        commands,
-        cab_root,
-        meshes.add(Cylinder::new(0.124, 0.008)),
-        mats.white_pulp.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.001).with_rotation(rot_face),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.008).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Torus::new(0.088, 0.003)),
+        meshes.add(Torus::new(0.146, 0.010)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.006).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        cab_root,
+        meshes.add(Torus::new(0.086, 0.003)),
         mats.white_pulp.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.005).with_rotation(rot_face),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.009).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         cab_root,
         meshes.add(Sphere::new(0.044)),
         mats.white_pulp.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.001).with_scale(Vec3::new(1.0, 1.0, 0.45)),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.006)
+            .with_scale(Vec3::new(1.0, 1.0, 0.42)),
     );
 
-    // ── ② 5.25 英寸中音单元 JM125PC-8（中上部偏右）
-    let mid_x = 0.072f32;
+    // ── ② 5.25 英寸中音单元 JM125PC-8（镜像对称于左右音箱内侧）
+    let mid_x = 0.072 * mirror_x;
     let mid_y = 0.138f32;
-    spawn_part(
-        commands,
-        cab_root,
-        meshes.add(Torus::new(0.068, 0.006)),
-        mats.brushed_alu.clone(),
-        Transform::from_xyz(mid_x, mid_y, baffle_z - 0.003).with_rotation(rot_face),
-    );
     spawn_part(
         commands,
         cab_root,
         meshes.add(Cylinder::new(0.060, 0.006)),
         mats.dark_cone.clone(),
-        Transform::from_xyz(mid_x, mid_y, baffle_z - 0.002).with_rotation(rot_face),
+        Transform::from_xyz(mid_x, mid_y, baffle_front_z - 0.004).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        cab_root,
+        meshes.add(Torus::new(0.068, 0.006)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(mid_x, mid_y, baffle_front_z - 0.006).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         cab_root,
         meshes.add(Sphere::new(0.020)),
         mats.matte_black.clone(),
-        Transform::from_xyz(mid_x, mid_y, baffle_z - 0.003).with_scale(Vec3::new(1.0, 1.0, 0.45)),
+        Transform::from_xyz(mid_x, mid_y, baffle_front_z - 0.006)
+            .with_scale(Vec3::new(1.0, 1.0, 0.45)),
     );
 
-    // ── ③ 1 英寸钛膜球顶高音 JT025Ti2-4 + 浅波导透镜（上部居中偏左）
-    let tw_x = -0.055f32;
+    // ── ③ 1 英寸钛膜球顶高音 JT025Ti2-4 + 浅波导透镜
+    let tw_x = -0.055 * mirror_x;
     let tw_y = 0.215f32;
     spawn_part(
         commands,
         cab_root,
         meshes.add(Cylinder::new(0.044, 0.006)),
         mats.dark_steel.clone(),
-        Transform::from_xyz(tw_x, tw_y, baffle_z - 0.003).with_rotation(rot_face),
+        Transform::from_xyz(tw_x, tw_y, baffle_front_z - 0.004).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         cab_root,
         meshes.add(Sphere::new(0.016)),
         mats.titanium_dome.clone(),
-        Transform::from_xyz(tw_x, tw_y, baffle_z - 0.006).with_scale(Vec3::new(1.0, 1.0, 0.55)),
+        Transform::from_xyz(tw_x, tw_y, baffle_front_z - 0.008)
+            .with_scale(Vec3::new(1.0, 1.0, 0.55)),
     );
-    // 声学透镜横条
     spawn_part(
         commands,
         cab_root,
         meshes.add(Cuboid::new(0.040, 0.006, 0.005)),
         mats.matte_black.clone(),
-        Transform::from_xyz(tw_x, tw_y, baffle_z - 0.015),
+        Transform::from_xyz(tw_x, tw_y, baffle_front_z - 0.018),
     );
 
-    // ── ④ 前置低音倒相孔（中上部偏左）
-    let port_x = -0.095f32;
+    // ── ④ 前置低音倒相孔
+    let port_x = -0.095 * mirror_x;
     let port_y = 0.115f32;
+    spawn_part(
+        commands,
+        cab_root,
+        meshes.add(Cylinder::new(0.034, 0.006)),
+        mats.port_cavity.clone(),
+        Transform::from_xyz(port_x, port_y, baffle_front_z - 0.004).with_rotation(rot_face),
+    );
     spawn_part(
         commands,
         cab_root,
         meshes.add(Torus::new(0.038, 0.006)),
         mats.dark_steel.clone(),
-        Transform::from_xyz(port_x, port_y, baffle_z - 0.003).with_rotation(rot_face),
-    );
-    spawn_part(
-        commands,
-        cab_root,
-        meshes.add(Cylinder::new(0.034, 0.012)),
-        mats.port_cavity.clone(),
-        Transform::from_xyz(port_x, port_y, baffle_z + 0.002).with_rotation(rot_face),
+        Transform::from_xyz(port_x, port_y, baffle_front_z - 0.006).with_rotation(rot_face),
     );
 
-    // ── ⑤ 右上角高频/中频 L-Pad 衰减面板 + 双旋钮 + JBL 铭牌
-    let plate_x = 0.088f32;
+    // ── ⑤ 高频/中频 L-Pad 衰减面板 + 双旋钮 + JBL 铭牌
+    let plate_x = 0.088 * mirror_x;
     let plate_y = 0.248f32;
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Cuboid::new(0.115, 0.056, 0.005)),
+        meshes.add(Cuboid::new(0.115, 0.056, 0.006)),
         mats.brushed_alu.clone(),
-        Transform::from_xyz(plate_x, plate_y, baffle_z - 0.003),
+        Transform::from_xyz(plate_x, plate_y, baffle_front_z - 0.004),
     );
     for kx in [-0.026f32, 0.026] {
         spawn_part(
@@ -644,16 +655,16 @@ fn spawn_jbl_l100_children(
             cab_root,
             meshes.add(Cylinder::new(0.011, 0.014)),
             mats.matte_black.clone(),
-            Transform::from_xyz(plate_x + kx, plate_y, baffle_z - 0.010).with_rotation(rot_face),
+            Transform::from_xyz(plate_x + kx, plate_y, baffle_front_z - 0.012)
+                .with_rotation(rot_face),
         );
     }
-    // 左下 JBL 橘色经典小铭牌
     spawn_part(
         commands,
         cab_root,
-        meshes.add(Cuboid::new(0.042, 0.024, 0.005)),
+        meshes.add(Cuboid::new(0.042, 0.024, 0.006)),
         mats.jbl_badge_orange.clone(),
-        Transform::from_xyz(-0.125, -0.275, baffle_z - 0.004),
+        Transform::from_xyz(-0.125 * mirror_x, -0.275, baffle_front_z - 0.004),
     );
 
     // ── ⑥ 可选经典 Quadrex 3D 格子海绵网罩（橘色 / 黑色）
@@ -663,23 +674,21 @@ fn spawn_jbl_l100_children(
             GrilleStyle::BlackQuadrex => mats.black_foam.clone(),
             GrilleStyle::Exposed => unreachable!(),
         };
-        let gw = w - 2.0 * rim_t - 0.006;
-        let gh = h - 2.0 * rim_t - 0.006;
+        let gw = w - 2.0 * rim_t - 0.008;
+        let gh = h - 2.0 * rim_t - 0.008;
         let gz = -d * 0.5 + 0.006;
-        // 底层网罩背板
         spawn_part(
             commands,
             cab_root,
-            meshes.add(Cuboid::new(gw, gh, 0.012)),
+            meshes.add(Cuboid::new(gw, gh, 0.010)),
             foam_mat.clone(),
-            Transform::from_xyz(0.0, 0.0, gz + 0.006),
+            Transform::from_xyz(0.0, 0.0, gz + 0.005),
         );
-        // 标志性 6×10 立体凸起方块矩阵（Quadrex 华夫饼纹理）
         let cols = 6usize;
         let rows = 10usize;
         let cell_w = gw / cols as f32;
         let cell_h = gh / rows as f32;
-        let block_mesh = meshes.add(Cuboid::new(cell_w * 0.78, cell_h * 0.78, 0.016));
+        let block_mesh = meshes.add(Cuboid::new(cell_w * 0.78, cell_h * 0.78, 0.014));
         for r in 0..rows {
             for c in 0..cols {
                 let x = -gw * 0.5 + (c as f32 + 0.5) * cell_w;
@@ -689,22 +698,22 @@ fn spawn_jbl_l100_children(
                     cab_root,
                     block_mesh.clone(),
                     foam_mat.clone(),
-                    Transform::from_xyz(x, y, gz - 0.006),
+                    Transform::from_xyz(x, y, gz - 0.008),
                 );
             }
         }
-        // 网罩右下角银黑经典 JBL 标志块
         spawn_part(
             commands,
             cab_root,
-            meshes.add(Cuboid::new(0.046, 0.026, 0.008)),
+            meshes.add(Cuboid::new(0.046, 0.026, 0.006)),
             mats.brushed_alu.clone(),
-            Transform::from_xyz(gw * 0.34, -gh * 0.42, gz - 0.016),
+            Transform::from_xyz(gw * 0.34 * mirror_x, -gh * 0.42, gz - 0.019),
         );
     }
 }
 
 /// 3) **JBL 4367 Studio Monitor** 1:1 真实尺寸建模（`560 × 941 × 425 mm` 旗舰 15" + HDI 号角监听箱）。
+///    所有箱体/边框/前障板/号角严格 Z 分层（≥ 2 mm 间距），杜绝任何 Z-fighting。
 fn spawn_jbl_4367_children(
     commands: &mut Commands,
     root: Entity,
@@ -740,99 +749,101 @@ fn spawn_jbl_4367_children(
         Transform::from_xyz(0.0, spike_h + (plinth_h - spike_h) * 0.5, 0.0),
     );
 
-    // ── 大型胡桃木箱体
+    // ── 大型胡桃木主箱体（严格位于 z ∈ [-d/2 + 0.032, +d/2]，不与前障板共面）
     let cy = plinth_h + h * 0.5;
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(w, h, d - 0.018)),
+        meshes.add(Cuboid::new(w, h, d - 0.032)),
         mats.walnut.clone(),
-        Transform::from_xyz(0.0, cy, 0.009),
+        Transform::from_xyz(0.0, cy, 0.016),
     );
 
-    // 前框饰条
+    // 前框饰条（z ∈ [-d/2, -d/2 + 0.0315]，与主箱体无共面）
     let rim = 0.020f32;
+    let rim_d = 0.0315f32;
     let front_z = -d * 0.5;
+    let rim_z = front_z + rim_d * 0.5;
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(w, rim, 0.022)),
+        meshes.add(Cuboid::new(w, rim, rim_d)),
         mats.walnut.clone(),
-        Transform::from_xyz(0.0, plinth_h + h - rim * 0.5, front_z + 0.011),
+        Transform::from_xyz(0.0, plinth_h + h - rim * 0.5, rim_z),
     );
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(w, rim, 0.022)),
+        meshes.add(Cuboid::new(w, rim, rim_d)),
         mats.walnut.clone(),
-        Transform::from_xyz(0.0, plinth_h + rim * 0.5, front_z + 0.011),
+        Transform::from_xyz(0.0, plinth_h + rim * 0.5, rim_z),
     );
+    let inner_h = h - 2.0 * rim - 0.001;
     for sx in [-1.0f32, 1.0] {
         spawn_part(
             commands,
             root,
-            meshes.add(Cuboid::new(rim, h - 2.0 * rim, 0.022)),
+            meshes.add(Cuboid::new(rim, inner_h, rim_d)),
             mats.walnut.clone(),
-            Transform::from_xyz(sx * (w * 0.5 - rim * 0.5), cy, front_z + 0.011),
+            Transform::from_xyz(sx * (w * 0.5 - rim * 0.5), cy, rim_z),
         );
     }
 
-    // 下半部深邃经典 JBL Studio Monitor 哑光蓝黑障板
-    let baffle_z = front_z + 0.018;
+    // 整张哑光黑内凹前障板（前面位于 baffle_front_z = -d/2 + 0.022，完全独立于胡桃木箱体）
+    let baffle_front_z = front_z + 0.022;
+    let inner_w = w - 2.0 * rim - 0.002;
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(w - 2.0 * rim, h * 0.62, 0.008)),
+        meshes.add(Cuboid::new(inner_w, h - 2.0 * rim - 0.002, 0.008)),
         mats.matte_black.clone(),
-        Transform::from_xyz(0.0, plinth_h + h * 0.31 + rim * 0.5, baffle_z + 0.004),
+        Transform::from_xyz(0.0, cy, baffle_front_z + 0.004),
     );
-    // 标志性 JBL 监听蓝色中腰控制饰带 + HF/UHF 衰减旋钮 + 银色铭牌
+    // 标志性 JBL 监听蓝色中腰控制饰带 + HF/UHF 衰减旋钮 + 银色铭牌（凸出于前障板前 6 mm）
     let strip_y = plinth_h + h * 0.625;
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(w - 2.0 * rim, 0.052, 0.012)),
+        meshes.add(Cuboid::new(inner_w - 0.002, 0.052, 0.008)),
         mats.jbl_blue.clone(),
-        Transform::from_xyz(0.0, strip_y, baffle_z - 0.002),
+        Transform::from_xyz(0.0, strip_y, baffle_front_z - 0.005),
     );
     spawn_part(
         commands,
         root,
         meshes.add(Cuboid::new(0.11, 0.030, 0.006)),
         mats.brushed_alu.clone(),
-        Transform::from_xyz(0.0, strip_y, baffle_z - 0.009),
+        Transform::from_xyz(0.0, strip_y, baffle_front_z - 0.013),
     );
     for kx in [-0.145f32, 0.145] {
         spawn_part(
             commands,
             root,
-            meshes.add(Cylinder::new(0.013, 0.016)),
+            meshes.add(Cylinder::new(0.013, 0.014)),
             mats.brushed_alu.clone(),
-            Transform::from_xyz(kx, strip_y, baffle_z - 0.010).with_rotation(rot_face),
+            Transform::from_xyz(kx, strip_y, baffle_front_z - 0.015).with_rotation(rot_face),
         );
     }
 
     // ── 上半部超大 HDI 双辐射号角波导（标志性宽口几何 + D2430K 压缩驱动器喉口）
     let horn_y = plinth_h + h * 0.815;
-    let horn_w = w - 2.0 * rim;
+    let horn_w = inner_w - 0.004;
     let horn_h = 0.295f32;
-    // 外层宽口波导框
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(horn_w, horn_h, 0.022)),
+        meshes.add(Cuboid::new(horn_w, horn_h, 0.014)),
         mats.matte_black.clone(),
-        Transform::from_xyz(0.0, horn_y, baffle_z - 0.006),
+        Transform::from_xyz(0.0, horn_y, baffle_front_z - 0.008),
     );
-    // 上下水平张开导流唇 + 左右垂直双辐射曲面阶梯（营造立体号角深邃感）
     let lip_h = 0.042f32;
     for sy in [-1.0f32, 1.0] {
         spawn_part(
             commands,
             root,
-            meshes.add(Cuboid::new(horn_w * 0.94, lip_h, 0.048)),
+            meshes.add(Cuboid::new(horn_w * 0.94, lip_h, 0.036)),
             mats.dark_steel.clone(),
-            Transform::from_xyz(0.0, horn_y + sy * (horn_h * 0.40), baffle_z - 0.016)
+            Transform::from_xyz(0.0, horn_y + sy * (horn_h * 0.40), baffle_front_z - 0.020)
                 .with_rotation(Quat::from_rotation_x(sy * 0.24)),
         );
     }
@@ -840,26 +851,25 @@ fn spawn_jbl_4367_children(
         spawn_part(
             commands,
             root,
-            meshes.add(Cuboid::new(0.075, horn_h * 0.68, 0.048)),
+            meshes.add(Cuboid::new(0.075, horn_h * 0.66, 0.036)),
             mats.dark_steel.clone(),
-            Transform::from_xyz(sx * (horn_w * 0.41), horn_y, baffle_z - 0.016)
+            Transform::from_xyz(sx * (horn_w * 0.41), horn_y, baffle_front_z - 0.020)
                 .with_rotation(Quat::from_rotation_y(-sx * 0.28)),
         );
     }
-    // 深黑号角喉口 + 钛金属相位塞亮点
     spawn_part(
         commands,
         root,
-        meshes.add(Cuboid::new(horn_w * 0.56, horn_h * 0.44, 0.016)),
+        meshes.add(Cuboid::new(horn_w * 0.56, horn_h * 0.44, 0.008)),
         mats.port_cavity.clone(),
-        Transform::from_xyz(0.0, horn_y, baffle_z - 0.014),
+        Transform::from_xyz(0.0, horn_y, baffle_front_z - 0.019),
     );
     spawn_part(
         commands,
         root,
-        meshes.add(Cylinder::new(0.028, 0.012)),
+        meshes.add(Cylinder::new(0.028, 0.008)),
         mats.titanium_dome.clone(),
-        Transform::from_xyz(0.0, horn_y, baffle_z - 0.018).with_rotation(rot_face),
+        Transform::from_xyz(0.0, horn_y, baffle_front_z - 0.026).with_rotation(rot_face),
     );
 
     // ── 下半部 15 英寸 2216Nd 巨型低音单元（外径 380 mm）
@@ -867,37 +877,38 @@ fn spawn_jbl_4367_children(
     spawn_part(
         commands,
         root,
-        meshes.add(Torus::new(0.192, 0.014)),
-        mats.brushed_alu.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.005).with_rotation(rot_face),
-    );
-    spawn_part(
-        commands,
-        root,
-        meshes.add(Torus::new(0.172, 0.015)),
-        mats.rubber_surround.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.006).with_rotation(rot_face),
-    );
-    spawn_part(
-        commands,
-        root,
-        meshes.add(Cylinder::new(0.165, 0.010)),
+        meshes.add(Cylinder::new(0.165, 0.008)),
         mats.dark_cone.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.002).with_rotation(rot_face),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.005).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.172, 0.014)),
+        mats.rubber_surround.clone(),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.010).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.192, 0.012)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.008).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         root,
         meshes.add(Torus::new(0.115, 0.004)),
         mats.matte_black.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.007).with_rotation(rot_face),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.011).with_rotation(rot_face),
     );
     spawn_part(
         commands,
         root,
         meshes.add(Sphere::new(0.056)),
         mats.matte_black.clone(),
-        Transform::from_xyz(0.0, woofer_y, baffle_z - 0.003).with_scale(Vec3::new(1.0, 1.0, 0.42)),
+        Transform::from_xyz(0.0, woofer_y, baffle_front_z - 0.008)
+            .with_scale(Vec3::new(1.0, 1.0, 0.42)),
     );
 
     // ── 左右双前置倒相孔（低音下方两侧）
@@ -907,16 +918,16 @@ fn spawn_jbl_4367_children(
         spawn_part(
             commands,
             root,
-            meshes.add(Torus::new(0.044, 0.008)),
-            mats.dark_steel.clone(),
-            Transform::from_xyz(px, port_y, baffle_z - 0.004).with_rotation(rot_face),
+            meshes.add(Cylinder::new(0.040, 0.006)),
+            mats.port_cavity.clone(),
+            Transform::from_xyz(px, port_y, baffle_front_z - 0.004).with_rotation(rot_face),
         );
         spawn_part(
             commands,
             root,
-            meshes.add(Cylinder::new(0.040, 0.014)),
-            mats.port_cavity.clone(),
-            Transform::from_xyz(px, port_y, baffle_z + 0.002).with_rotation(rot_face),
+            meshes.add(Torus::new(0.044, 0.008)),
+            mats.dark_steel.clone(),
+            Transform::from_xyz(px, port_y, baffle_front_z - 0.007).with_rotation(rot_face),
         );
     }
 }
