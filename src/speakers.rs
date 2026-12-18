@@ -22,6 +22,7 @@ pub enum SpeakerVisualKind {
     OmniSphere,
     JblL100ClassicMkii,
     Jbl4367,
+    JblVtxA8B18LineArray,
     GenericMonitor,
 }
 
@@ -31,6 +32,8 @@ impl SpeakerVisualKind {
         let lower = name.to_ascii_lowercase();
         if lower.contains("omni") {
             Self::OmniSphere
+        } else if lower.contains("vtx") || lower.contains("array") || lower.contains("a8") {
+            Self::JblVtxA8B18LineArray
         } else if lower.contains("l100") {
             Self::JblL100ClassicMkii
         } else if lower.contains("4367") {
@@ -48,9 +51,35 @@ impl SpeakerVisualKind {
             Self::JblL100ClassicMkii => 0.76,
             // 0.04 m 避震底座 + 15" 低音与 HDI 号角交汇声学中心 ~0.70 m
             Self::Jbl4367 => 0.74,
+            // 6 只吊挂 VTX A8 J 型弯曲线阵几何中心高度（悬吊于舞台上方 3.25 m）
+            Self::JblVtxA8B18LineArray => 3.25,
             Self::GenericMonitor => 0.92,
         }
     }
+}
+
+/// 线阵超低音堆叠模式（标准双正向 B18 vs 心形 1 正 1 反 B18 Cardioid）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubCardioidMode {
+    Standard,
+    Cardioid,
+}
+
+impl SubCardioidMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准双 B18 (Forward)",
+            Self::Cardioid => "心形超低 (B18 Cardioid)",
+        }
+    }
+}
+
+/// 舞台声源在系统中的声学/视觉角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerRole {
+    FullRange,
+    LineArrayTop,
+    SubwooferStack,
 }
 
 /// JBL L100 Classic 经典 Quadrex 泡沫网罩状态。
@@ -93,11 +122,12 @@ impl SpeakerLayoutMode {
 #[derive(Debug, Clone)]
 pub struct SpeakerPlacement {
     pub id: String,
+    pub role: SpeakerRole,
     /// 舞台地板接触点（RART Z-up，米）。
     pub floor_pos_rart: [f64; 3],
     /// 声学发射中心（RART Z-up，米，用于直达/早期/指向性计算）。
     pub acoustic_pos_rart: [f64; 3],
-    /// 水平声学主轴单位向量（RART 世界系，含 Toe-in 内拗角）。
+    /// 声学主轴单位向量（RART 世界系，含水平 Toe-in 内拗角与吊挂俯角）。
     pub aim_rart: [f64; 3],
 }
 
@@ -145,6 +175,7 @@ pub fn sync_speaker_props_system(
         .map(|s| (s.visual_kind, s.model_glb.clone()))
         .unwrap_or((SpeakerVisualKind::OmniSphere, None));
     let grille = audio.grille_style;
+    let sub_mode = audio.sub_cardioid_mode;
     let mats = SpeakerMaterials::new(&mut materials);
 
     for pl in &audio.placements {
@@ -152,16 +183,18 @@ pub fn sync_speaker_props_system(
         let root_name = format!("SpeakerProp_{}", pl.id);
 
         if let Some(ref glb_path) = model_glb {
-            let scene_handle: Handle<WorldAsset> =
-                asset_server.load(format!("{}#Scene0", glb_path.display()));
-            commands.spawn((
-                Name::new(root_name),
-                SpeakerPropRoot,
-                root_tf,
-                Visibility::default(),
-                WorldAssetRoot(scene_handle),
-            ));
-            continue;
+            if pl.role == SpeakerRole::FullRange {
+                let scene_handle: Handle<WorldAsset> =
+                    asset_server.load(format!("{}#Scene0", glb_path.display()));
+                commands.spawn((
+                    Name::new(root_name),
+                    SpeakerPropRoot,
+                    root_tf,
+                    Visibility::default(),
+                    WorldAssetRoot(scene_handle),
+                ));
+                continue;
+            }
         }
 
         let root_id = commands
@@ -173,33 +206,50 @@ pub fn sync_speaker_props_system(
             ))
             .id();
 
-        match kind {
-            SpeakerVisualKind::OmniSphere => {
-                spawn_omni_sphere_children(
+        match pl.role {
+            SpeakerRole::LineArrayTop => {
+                spawn_vtx_a8_hung_array_children(&mut commands, root_id, &mut meshes, &mats);
+            }
+            SpeakerRole::SubwooferStack => {
+                spawn_vtx_b18_sub_stack_children(
                     &mut commands,
                     root_id,
                     &mut meshes,
                     &mats,
-                    (pl.acoustic_pos_rart[2] - pl.floor_pos_rart[2]).clamp(0.4, 2.5) as f32,
+                    sub_mode == SubCardioidMode::Cardioid,
                 );
             }
-            SpeakerVisualKind::JblL100ClassicMkii => {
-                let mirror_x = if pl.id.contains("left") { -1.0 } else { 1.0 };
-                spawn_jbl_l100_children(
-                    &mut commands,
-                    root_id,
-                    &mut meshes,
-                    &mats,
-                    grille,
-                    mirror_x,
-                );
-            }
-            SpeakerVisualKind::Jbl4367 => {
-                spawn_jbl_4367_children(&mut commands, root_id, &mut meshes, &mats);
-            }
-            SpeakerVisualKind::GenericMonitor => {
-                spawn_generic_monitor_children(&mut commands, root_id, &mut meshes, &mats);
-            }
+            SpeakerRole::FullRange => match kind {
+                SpeakerVisualKind::OmniSphere => {
+                    spawn_omni_sphere_children(
+                        &mut commands,
+                        root_id,
+                        &mut meshes,
+                        &mats,
+                        (pl.acoustic_pos_rart[2] - pl.floor_pos_rart[2]).clamp(0.4, 2.5) as f32,
+                    );
+                }
+                SpeakerVisualKind::JblL100ClassicMkii => {
+                    let mirror_x = if pl.id.contains("left") { -1.0 } else { 1.0 };
+                    spawn_jbl_l100_children(
+                        &mut commands,
+                        root_id,
+                        &mut meshes,
+                        &mats,
+                        grille,
+                        mirror_x,
+                    );
+                }
+                SpeakerVisualKind::Jbl4367 => {
+                    spawn_jbl_4367_children(&mut commands, root_id, &mut meshes, &mats);
+                }
+                SpeakerVisualKind::JblVtxA8B18LineArray => {
+                    spawn_vtx_a8_hung_array_children(&mut commands, root_id, &mut meshes, &mats);
+                }
+                SpeakerVisualKind::GenericMonitor => {
+                    spawn_generic_monitor_children(&mut commands, root_id, &mut meshes, &mats);
+                }
+            },
         }
     }
 }
@@ -932,7 +982,251 @@ fn spawn_jbl_4367_children(
     }
 }
 
-/// 4) 通用实测监听音箱回退模型（用户自行放入任意 CTA-2034 CSV / Klippel 数据时自动使用）。
+/// 4) **JBL VTX A8 × 6 吊挂 J 型弯曲线阵**（精确 `.gll` 尺寸 `762 × 258 × 379 mm`、`NextPivot = 0.227 m`、
+///    `A8 BP` 吊挂架 + 双钢索吊链 + 6 只渐进张角 `[0°, 0.5°, 1°, 2°, 3°, 4°]` 线阵单元）。
+fn spawn_vtx_a8_hung_array_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let w = 0.762f32;
+    let h = 0.220f32; // 箱体垂直净高（支点间距 0.227 m，留 7 mm 机械缝隙防重叠）
+    let d = 0.379f32;
+    let pivot_step = 0.227f32;
+    let bumper_y = 3.98f32;
+    let roof_y = 8.40f32;
+
+    // ── ① 顶部双钢索吊装链（从 A8 BP 吊挂架直达音乐厅天花板钢梁）
+    let chain_h = (roof_y - bumper_y).max(1.0);
+    let chain_mesh = meshes.add(Cylinder::new(0.011, chain_h));
+    let motor_mesh = meshes.add(Cuboid::new(0.16, 0.24, 0.14));
+    for sz in [-0.26f32, 0.26] {
+        spawn_part(
+            commands,
+            root,
+            chain_mesh.clone(),
+            mats.brushed_alu.clone(),
+            Transform::from_xyz(0.0, bumper_y + 0.04 + chain_h * 0.5, sz),
+        );
+        // 顶部电动葫芦电机壳
+        spawn_part(
+            commands,
+            root,
+            motor_mesh.clone(),
+            mats.dark_steel.clone(),
+            Transform::from_xyz(0.0, bumper_y + 0.28, sz),
+        );
+    }
+
+    // ── ② A8 BP 专业钢制吊挂主梁（734 × 44 × 660 mm，含前后吊耳横梁）
+    let site_tilt_deg = 7.0f32; // 整串线阵俯角 -7°（向下俯视观众席）
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(0.075, 0.068, 0.76)),
+        mats.dark_steel.clone(),
+        Transform::from_xyz(0.0, bumper_y + 0.03, 0.0),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(0.74, 0.044, 0.36)),
+        mats.dark_steel.clone(),
+        Transform::from_xyz(0.0, bumper_y - 0.02, 0.0)
+            .with_rotation(Quat::from_rotation_x(-site_tilt_deg.to_radians())),
+    );
+
+    // ── ③ 6 只 VTX A8 按真实渐进张角链式吊挂（J 型曲线）
+    let splays_deg = [0.0f32, 0.5, 1.0, 2.0, 3.0, 4.0];
+    let box_body_mesh = meshes.add(Cuboid::new(w, h, d - 0.028));
+    let grille_mesh = meshes.add(Cuboid::new(w - 0.036, h - 0.016, 0.012));
+    let horn_slot_mesh = meshes.add(Cuboid::new(0.11, h - 0.028, 0.008));
+    let rig_bar_mesh = meshes.add(Cuboid::new(0.022, h + 0.018, 0.036));
+    let badge_mesh = meshes.add(Cuboid::new(0.044, 0.026, 0.006));
+
+    let mut cur_y = bumper_y - 0.055;
+    let mut cur_z = 0.0f32;
+    let mut cum_pitch_deg = site_tilt_deg;
+
+    for &splay in &splays_deg {
+        cum_pitch_deg += splay;
+        let pitch_rad = cum_pitch_deg.to_radians();
+        // 绕局部 +X 负旋转使前面板 (-Z) 向下俯角 pitch_rad；同时下一支点沿弯曲线略微向 +Z 退缩形成 J 曲线
+        let step_y = -pivot_step * pitch_rad.cos();
+        let step_z = pivot_step * pitch_rad.sin();
+        let box_center_y = cur_y + 0.5 * step_y;
+        let box_center_z = cur_z + 0.5 * step_z;
+
+        let box_root = commands
+            .spawn((
+                Transform::from_xyz(0.0, box_center_y, box_center_z)
+                    .with_rotation(Quat::from_rotation_x(-pitch_rad)),
+                Visibility::default(),
+            ))
+            .id();
+        commands.entity(root).add_child(box_root);
+
+        // 哑光深炭黑 DuraFlex 箱体主体（后退 28 mm，与前网罩完全分离零 Z-fighting）
+        spawn_part(
+            commands,
+            box_root,
+            box_body_mesh.clone(),
+            mats.matte_black.clone(),
+            Transform::from_xyz(0.0, 0.0, 0.014),
+        );
+        // 前凸穿孔钢网罩（位于 -d/2 + 0.010）
+        let grille_z = -d * 0.5 + 0.010;
+        spawn_part(
+            commands,
+            box_root,
+            grille_mesh.clone(),
+            mats.dark_steel.clone(),
+            Transform::from_xyz(0.0, 0.0, grille_z),
+        );
+        // 中央 RBI 辐射边界集成波导竖缝饰条
+        spawn_part(
+            commands,
+            box_root,
+            horn_slot_mesh.clone(),
+            mats.port_cavity.clone(),
+            Transform::from_xyz(0.0, 0.0, grille_z - 0.009),
+        );
+        // 两侧标志性银色快速锁定吊装连杆
+        for sx in [-1.0f32, 1.0] {
+            spawn_part(
+                commands,
+                box_root,
+                rig_bar_mesh.clone(),
+                mats.brushed_alu.clone(),
+                Transform::from_xyz(sx * (w * 0.5 + 0.008), 0.0, -d * 0.25),
+            );
+            spawn_part(
+                commands,
+                box_root,
+                rig_bar_mesh.clone(),
+                mats.brushed_alu.clone(),
+                Transform::from_xyz(sx * (w * 0.5 + 0.008), 0.0, d * 0.25),
+            );
+        }
+        // 中央下方经典 JBL 橘色小标
+        spawn_part(
+            commands,
+            box_root,
+            badge_mesh.clone(),
+            mats.jbl_badge_orange.clone(),
+            Transform::from_xyz(0.0, -h * 0.30, grille_z - 0.012),
+        );
+
+        cur_y += step_y;
+        cur_z += step_z;
+    }
+}
+
+/// 5) **JBL VTX B18 × 2 落地 18" 超低音堆叠**（精确 `.gll` 尺寸 `734 × 564 × 758 mm`）。
+///    - 标准模式：两只 B18 均朝前（`-Z`）；
+///    - 心形模式（`cardioid = true`）：上层 B18 真实反转 180° 朝后，露出背面铝制接线板与把手，还原真实巡演心形超低阵！
+fn spawn_vtx_b18_sub_stack_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+    cardioid: bool,
+) {
+    let w = 0.734f32;
+    let h = 0.556f32; // 单箱净高（叠加步距 0.564 m，留 8 mm 橡胶脚垫缝隙）
+    let d = 0.758f32;
+    let rot_face = Quat::from_rotation_x(FRAC_PI_2);
+
+    let body_mesh = meshes.add(Cuboid::new(w, h, d - 0.032));
+    let grille_mesh = meshes.add(Cuboid::new(w - 0.044, h - 0.044, 0.014));
+    let port_mesh = meshes.add(Cuboid::new(w - 0.060, 0.072, 0.010));
+    let woofer_ring = meshes.add(Torus::new(0.205, 0.014));
+    let woofer_cone = meshes.add(Cylinder::new(0.195, 0.008));
+    let rear_plate = meshes.add(Cuboid::new(0.18, 0.14, 0.008));
+    let handle_bar = meshes.add(Cuboid::new(0.020, 0.15, 0.06));
+    let badge_mesh = meshes.add(Cuboid::new(0.056, 0.034, 0.006));
+
+    for layer in 0..2usize {
+        let cy = 0.006 + layer as f32 * 0.564 + h * 0.5;
+        let flipped = cardioid && layer == 1;
+        let rot = if flipped {
+            Quat::from_rotation_y(std::f32::consts::PI)
+        } else {
+            Quat::IDENTITY
+        };
+        let sub_root = commands
+            .spawn((Transform::from_xyz(0.0, cy, 0.0).with_rotation(rot), Visibility::default()))
+            .id();
+        commands.entity(root).add_child(sub_root);
+
+        // 哑光深炭黑厚重箱体
+        spawn_part(
+            commands,
+            sub_root,
+            body_mesh.clone(),
+            mats.matte_black.clone(),
+            Transform::from_xyz(0.0, 0.0, 0.016),
+        );
+        // 标志性前穿孔钢网罩 + 隐约透出的 18" 2288H 巨型低音轮廓 + 底部大型滑流倒相口
+        let fz = -d * 0.5 + 0.010;
+        spawn_part(
+            commands,
+            sub_root,
+            grille_mesh.clone(),
+            mats.dark_steel.clone(),
+            Transform::from_xyz(0.0, 0.0, fz),
+        );
+        spawn_part(
+            commands,
+            sub_root,
+            woofer_cone.clone(),
+            mats.dark_cone.clone(),
+            Transform::from_xyz(0.0, 0.04, fz - 0.008).with_rotation(rot_face),
+        );
+        spawn_part(
+            commands,
+            sub_root,
+            woofer_ring.clone(),
+            mats.matte_black.clone(),
+            Transform::from_xyz(0.0, 0.04, fz - 0.011).with_rotation(rot_face),
+        );
+        spawn_part(
+            commands,
+            sub_root,
+            port_mesh.clone(),
+            mats.port_cavity.clone(),
+            Transform::from_xyz(0.0, -h * 0.37, fz - 0.010),
+        );
+        spawn_part(
+            commands,
+            sub_root,
+            badge_mesh.clone(),
+            mats.jbl_badge_orange.clone(),
+            Transform::from_xyz(w * 0.38, h * 0.36, fz - 0.011),
+        );
+        // 背面银色 SpeakON 接线面板（心形反转时正面可见，极具识别度！）
+        spawn_part(
+            commands,
+            sub_root,
+            rear_plate.clone(),
+            mats.brushed_alu.clone(),
+            Transform::from_xyz(0.0, -0.04, d * 0.5 + 0.003),
+        );
+        // 两侧搬运把手金属槽
+        for sx in [-1.0f32, 1.0] {
+            spawn_part(
+                commands,
+                sub_root,
+                handle_bar.clone(),
+                mats.brushed_alu.clone(),
+                Transform::from_xyz(sx * (w * 0.5 + 0.005), 0.0, 0.0),
+            );
+        }
+    }
+}
+
+/// 6) 通用实测监听音箱回退模型（用户自行放入任意 CTA-2034 CSV / Klippel 数据时自动使用）。
 fn spawn_generic_monitor_children(
     commands: &mut Commands,
     root: Entity,

@@ -311,8 +311,10 @@ pub fn hud_ui_system(
                 }
                 if let Some(spk) = audio.active_speaker() {
                     let di = spk.di_db;
-                    let is_l100 = spk.visual_kind == crate::speakers::SpeakerVisualKind::JblL100ClassicMkii
+                    let is_l100 = spk.visual_kind
+                        == crate::speakers::SpeakerVisualKind::JblL100ClassicMkii
                         && spk.model_glb.is_none();
+                    let is_line_array = spk.is_line_array_rig();
                     ui.label(
                         egui::RichText::new(format!(
                             "DI (125–4k): {:.1} / {:.1} / {:.1} / {:.1} / {:.1} / {:.1} dB",
@@ -336,6 +338,47 @@ pub fn hud_ui_system(
                         });
                         if next_grille != audio.grille_style {
                             audio.set_grille_style(next_grille);
+                        }
+                    }
+                    if is_line_array {
+                        ui.add_space(3.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "线阵分频 & PEQ DSP（超低声程对齐延迟 {:.2} ms）:",
+                                audio.last_sub_delay_ms
+                            ))
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(134, 239, 172)),
+                        );
+                        let mut sub_mode = audio.sub_cardioid_mode;
+                        let mut xover = audio.crossover_hz;
+                        let mut sub_trim = audio.sub_trim_db;
+                        let mut hf_air = audio.hf_air_db;
+                        ui.horizontal_wrapped(|ui| {
+                            for m in [
+                                crate::speakers::SubCardioidMode::Cardioid,
+                                crate::speakers::SubCardioidMode::Standard,
+                            ] {
+                                if ui.selectable_label(sub_mode == m, m.label()).clicked() {
+                                    sub_mode = m;
+                                }
+                            }
+                        });
+                        let c1 = ui
+                            .add(egui::Slider::new(&mut xover, 60.0..=120.0).text("LR4 分频 (Hz)"))
+                            .changed();
+                        let c2 = ui
+                            .add(egui::Slider::new(&mut sub_trim, -6.0..=9.0).text("超低 Sub (dB)"))
+                            .changed();
+                        let c3 = ui
+                            .add(
+                                egui::Slider::new(&mut hf_air, -4.0..=6.0)
+                                    .text("高频空气 PEQ (dB)"),
+                            )
+                            .changed();
+                        if sub_mode != audio.sub_cardioid_mode || c1 || c2 || c3 {
+                            audio.set_line_array_dsp(sub_mode, xover, sub_trim, hf_air);
                         }
                     }
                 }

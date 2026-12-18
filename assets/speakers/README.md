@@ -18,5 +18,12 @@ Drop any measured loudspeaker dataset into this directory and `rart-ar` will aut
 |---|---|---|---|---|
 | `jbl_l100_classic_mkii/` | **JBL L100 Classic MKII** (12" 3-way) | Erin's Audio Corner (Klippel NFS, via public Spinorama dataset) | `1.8 / 3.9 / 5.2 / 2.6 / 3.1 / 6.8 dB` | Built-in 1:1 PBR + JS-120 stand & Quadrex grille toggle (override with `model.glb`) |
 | `jbl_4367/` | **JBL 4367** (15" + D2 horn 2-way) | Erin's Audio Corner (Klippel NFS, via public Spinorama dataset) | `3.1 / 5.3 / 6.6 / 7.6 / 7.6 / 8.4 dB` | Built-in 1:1 PBR + HDI horn & plinth (override with `model.glb`) |
+| `jbl_vtx_a8_b18_array/` | **JBL VTX A8×6 + B18×2** (Concert J-Line-Array + Cardioid Sub PA) | Synthesized via [`tools/import_gll.py`](../../tools/import_gll.py) from official JBL Pro EASE `.gll` complex 3D balloons | `3.6 / 9.1 / 10.0 / 12.7 / 13.1 / 16.4 dB` (Sub Cardioid 125 Hz: `4.6 dB`) | Overhead 6-box curved J-array + rigging chains + 2× stacked B18 floor subs (top sub flips 180° in Cardioid mode) |
+
+> **Importing Custom AFMG EASE `.gll` Files**: Download any official manufacturer `.gll` and run:
+> ```bash
+> python3 tools/import_gll.py --gll /path/to/system.gll --gllinfo gllinfo --out assets/speakers/my_array
+> ```
+> Raw proprietary `.gll` binaries are intentionally kept outside the repository.
 
 > **Optional Custom 3D Mesh**: Drop a `model.glb` (floor at `y = 0`, front baffle facing `-Z`, meters) into any speaker folder above and `rart-ar` will automatically load it in place of the procedural cabinet.
