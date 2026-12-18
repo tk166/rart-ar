@@ -1,12 +1,70 @@
 //! `bevy_egui` 极简 HUD 控制台与座位交互提示（`PLAN25 Phase 1`）。
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
 use crate::audio::AudioBridge;
 use crate::player::PlayerState;
+
+/// 跨平台系统 CJK 字体候选路径（免仓库内嵌大字体文件，按优先级回退）。
+const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
+    // 项目本地可选覆盖
+    "assets/cjk.ttf",
+    "assets/cjk.otf",
+    // macOS 原生中文字体
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    // Windows 原生中文字体
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\simhei.ttf",
+    "C:\\Windows\\Fonts\\simsun.ttc",
+    // Linux 常见 Noto / 文泉驿 CJK 字体
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+fn load_system_cjk_font_bytes() -> Option<(&'static str, Vec<u8>)> {
+    for &path in SYSTEM_CJK_FONT_CANDIDATES {
+        if Path::new(path).exists() {
+            if let Ok(bytes) = std::fs::read(path) {
+                if !bytes.is_empty() {
+                    return Some((path, bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn install_cjk_fonts(ctx: &egui::Context) {
+    let Some((path, bytes)) = load_system_cjk_font_bytes() else {
+        eprintln!("[rart-ar ui] 未找到系统 CJK 字体，中文可能显示为方块");
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "system_cjk".to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    // 作为回退字体追加到 Proportional 和 Monospace（拉丁字符继续保持默认清晰度，中文无缝回退到系统 CJK）
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.push("system_cjk".to_owned());
+    }
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        fam.push("system_cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+    eprintln!("[rart-ar ui] 已加载中文字体: {path}");
+}
 
 #[derive(Resource)]
 pub struct HudState {
@@ -19,6 +77,7 @@ pub struct HudState {
 }
 
 pub fn hud_ui_system(
+    mut font_ready: Local<bool>,
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
     mut hud: ResMut<HudState>,
@@ -32,6 +91,10 @@ pub fn hud_ui_system(
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    if !*font_ready {
+        install_cjk_fonts(ctx);
+        *font_ready = true;
+    }
 
     // 底部居中座位交互提示条（即使隐藏侧栏也始终可见）
     let prompt = if let Some(idx) = player.seated_idx {
@@ -189,6 +252,47 @@ pub fn hud_ui_system(
 
             ui.separator();
             ui.checkbox(&mut hud.show_wireframe, "Show Source & Seat Gizmos");
-            ui.small("WASD: Walk · Shift: Slow · Right-Drag: Look · F: Sit/Stand · H: Hide HUD");
+            ui.small(
+                "WASD: Walk · Shift: Slow · Arrows / Right-Drag: Look · F: Sit/Stand · H: HUD",
+            );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_font_loads_and_resolves_chinese_glyphs_on_macos() {
+        if cfg!(target_os = "macos") {
+            let (path, bytes) =
+                load_system_cjk_font_bytes().expect("macOS 应能自动定位系统 CJK 字体");
+            let ctx = egui::Context::default();
+            install_cjk_fonts(&ctx);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let galley = ui.painter().layout_no_wrap(
+                    "中央皇帝位".into(),
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::WHITE,
+                );
+                assert!(
+                    galley.size().x > 50.0,
+                    "加载字体 {path} ({} bytes) 后 5 个汉字宽度应 > 50px，实际 {:?}",
+                    bytes.len(),
+                    galley.size()
+                );
+                // 确认无缺失字形（所有 5 个汉字均有真实像素级字形宽度）
+                let row = &galley.rows[0];
+                assert_eq!(row.glyphs.len(), 5);
+                for g in &row.glyphs {
+                    assert!(
+                        g.uv_rect.size.x > 0.0 && g.uv_rect.size.y > 0.0,
+                        "字符 '{}' 缺少有效字形",
+                        g.chr
+                    );
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
 }

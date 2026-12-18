@@ -173,8 +173,9 @@ pub fn spawn_seat_markers(
     }
 }
 
-/// 鼠标右键拖拽环视 + `R` 键朝向主声源归零。
+/// 鼠标右键拖拽环视 + 方向键调整偏航/俯仰（`Left/Right` 调 Yaw，`Up/Down` 调 Pitch）+ `R` 键归零。
 pub fn player_look_system(
+    time: Res<Time>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -182,12 +183,16 @@ pub fn player_look_system(
     mut state: ResMut<PlayerState>,
     mut q_cam: Query<&mut Transform, With<PlayerCamera>>,
 ) {
-    let egui_wants = contexts
+    let egui_wants_ptr = contexts
         .ctx_mut()
-        .map(|c| c.egui_wants_pointer_input() || c.egui_wants_keyboard_input())
+        .map(|c| c.egui_wants_pointer_input())
+        .unwrap_or(false);
+    let egui_wants_kb = contexts
+        .ctx_mut()
+        .map(|c| c.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    if !egui_wants && mouse_btn.pressed(MouseButton::Right) {
+    if !egui_wants_ptr && mouse_btn.pressed(MouseButton::Right) {
         let delta = mouse_motion.delta;
         if delta.length_squared() > 0.0 {
             let sens = 0.0032;
@@ -196,11 +201,30 @@ pub fn player_look_system(
         }
     }
 
-    if !egui_wants && keys.just_pressed(KeyCode::KeyR) {
-        if let Some(src) = state.pack.default_sources.first() {
-            let yaw = rart_facing_yaw_deg(state.eye_pos_rart, src.pos_rart);
-            state.yaw_rad = yaw.to_radians() as f32;
-            state.pitch_rad = 0.0;
+    if !egui_wants_kb {
+        let dt = time.delta_secs();
+        let slow = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        let yaw_speed = if slow { 0.55 } else { 1.65 }; // rad/s (~95 deg/s)
+        let pitch_speed = if slow { 0.45 } else { 1.25 }; // rad/s (~72 deg/s)
+        if keys.pressed(KeyCode::ArrowLeft) {
+            state.yaw_rad += yaw_speed * dt;
+        }
+        if keys.pressed(KeyCode::ArrowRight) {
+            state.yaw_rad -= yaw_speed * dt;
+        }
+        if keys.pressed(KeyCode::ArrowUp) {
+            state.pitch_rad = (state.pitch_rad + pitch_speed * dt).clamp(-1.45, 1.45);
+        }
+        if keys.pressed(KeyCode::ArrowDown) {
+            state.pitch_rad = (state.pitch_rad - pitch_speed * dt).clamp(-1.45, 1.45);
+        }
+
+        if keys.just_pressed(KeyCode::KeyR) {
+            if let Some(src) = state.pack.default_sources.first() {
+                let yaw = rart_facing_yaw_deg(state.eye_pos_rart, src.pos_rart);
+                state.yaw_rad = yaw.to_radians() as f32;
+                state.pitch_rad = 0.0;
+            }
         }
     }
 

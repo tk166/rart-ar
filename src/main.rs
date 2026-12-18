@@ -136,7 +136,7 @@ fn main() {
     let hud_state = HudState {
         visible: true,
         show_wireframe: true,
-        room_title: format!("{} ({})", loaded_room.pack.name.en, loaded_room.pack.id),
+        room_title: format!("{} · {}", loaded_room.pack.name.zh, loaded_room.pack.name.en),
         room_volume_m3: loaded_room.bundle.topology.volume_m3,
         room_triangles: loaded_room.bundle.geometry.num_triangles(),
         t60_summary,
