@@ -52,5 +52,11 @@
       "gain_db": 0.0,
       "audio_file": "../../../261204-space-audio/assets/hr03_01.wav"
     }
-  ]
+  ],
+  "lighting": {
+    "preset": "concert_hall",
+    "ambient_brightness": 240.0,
+    "fog_enabled": true,
+    "light_intensity_scale": 1.0
+  }
 }

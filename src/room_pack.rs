@@ -15,6 +15,8 @@ use rart_spatial::{Scene, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::coords::{rart_facing_yaw_deg, rart_to_bevy_vec3_f32};
+use crate::lighting::LightingSpec;
+use crate::materials::ArchMaterialKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalizedName {
@@ -120,6 +122,8 @@ pub struct RoomPack {
     pub seats: Vec<SeatSpec>,
     #[serde(default)]
     pub default_sources: Vec<SourceSpec>,
+    #[serde(default)]
+    pub lighting: LightingSpec,
 }
 
 impl RoomPack {
@@ -290,6 +294,7 @@ impl LoadedRoom {
                     audio_file: None,
                 })
                 .collect(),
+            lighting: LightingSpec::default(),
         };
 
         Ok(Self {
@@ -302,18 +307,17 @@ impl LoadedRoom {
     }
 }
 
-/// 按材质拆分好的 Bevy 平面着色三角网格片段（已从 RART Z-up 转换到 Bevy Y-up）。
+/// 按材质拆分好的 Bevy 三角网格片段（含法向、世界米制 UV 与正交切线，供 PBR 法线贴图使用）。
 pub struct MaterialMeshPart {
     pub material_name: String,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 4]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
-    pub rgba: [f32; 4],
-    pub roughness: f32,
 }
 
-/// 将 `.sabundle` 几何按声学材质分组，生成可直接渲染的 Bevy 网格列表（双面安全，带平面法向）。
+/// 将 `.sabundle` 几何按声学材质分组，生成带世界尺度盒投影 UV 与精确切线的 Bevy 网格列表。
 pub fn acoustic_meshes_by_material(bundle: &Bundle) -> Vec<MaterialMeshPart> {
     let g = &bundle.geometry;
     let mat_names: Vec<String> = bundle.materials.materials.keys().cloned().collect();
@@ -347,33 +351,46 @@ pub fn acoustic_meshes_by_material(bundle: &Bundle) -> Vec<MaterialMeshPart> {
             .get(mi)
             .cloned()
             .unwrap_or_else(|| "default".to_string());
+        let uv_scale = ArchMaterialKind::from_acoustic_name(&mat_name).uv_scale_per_m();
 
-        let part = buckets.entry(mat_name.clone()).or_insert_with(|| {
-            let (rgba, roughness) = material_visual_style(&mat_name);
-            MaterialMeshPart {
-                material_name: mat_name,
-                positions: Vec::new(),
-                normals: Vec::new(),
-                uvs: Vec::new(),
-                indices: Vec::new(),
-                rgba,
-                roughness,
-            }
+        let part = buckets.entry(mat_name.clone()).or_insert_with(|| MaterialMeshPart {
+            material_name: mat_name,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
         });
+
+        // 盒投影 UV + 对应解析正交切线（保障斜面观众席与折面吊顶法线贴图不扭曲）
+        let (proj_u_axis, proj_v_axis) = if normal.y.abs() > 0.72 {
+            (Vec3::X, Vec3::Z)
+        } else if normal.x.abs() > 0.72 {
+            (Vec3::Z, Vec3::Y)
+        } else {
+            (Vec3::X, Vec3::Y)
+        };
+        let mut tang = proj_u_axis - normal * normal.dot(proj_u_axis);
+        if tang.length_squared() < 1e-6 {
+            tang = proj_v_axis.cross(normal);
+        }
+        tang = tang.normalize();
+        let bitang_sign = if normal.cross(tang).dot(proj_v_axis) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let tangent4 = [tang.x, tang.y, tang.z, bitang_sign];
 
         let base = part.positions.len() as u32;
         for v in [v0, v1, v2] {
             part.positions.push(v.to_array());
             part.normals.push(normal.to_array());
-            // 简单盒投影 UV（米制），方便未来直接贴程序化/CC0 纹理
-            let uv = if normal.y.abs() > 0.7 {
-                [v.x * 0.5, v.z * 0.5]
-            } else if normal.x.abs() > 0.7 {
-                [v.z * 0.5, v.y * 0.5]
-            } else {
-                [v.x * 0.5, v.y * 0.5]
-            };
-            part.uvs.push(uv);
+            part.tangents.push(tangent4);
+            part.uvs.push([
+                v.dot(proj_u_axis) * uv_scale,
+                v.dot(proj_v_axis) * uv_scale,
+            ]);
         }
         part.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
@@ -424,34 +441,6 @@ pub fn bundle_bbox_rart(bundle: &Bundle) -> ([f64; 3], [f64; 3]) {
         return ([0.0; 3], [5.0, 4.0, 3.0]);
     }
     (lo, hi)
-}
-
-/// 根据声学材质名映射建筑 PBR 配色与粗糙度（与展示站 `site.js` 保持一致视觉识别度）。
-pub fn material_visual_style(name: &str) -> ([f32; 4], f32) {
-    let low = name.to_ascii_lowercase();
-    if low.contains("seating") || low.contains("chair") || low.contains("velvet") {
-        ([0.58, 0.16, 0.20, 1.0], 0.88) // 观众席酒红丝绒
-    } else if low.contains("parquet") || low.contains("stage") {
-        ([0.52, 0.36, 0.23, 1.0], 0.42) // 舞台实木地板
-    } else if low.contains("wood") {
-        ([0.64, 0.45, 0.27, 1.0], 0.55) // 墙面木饰面
-    } else if low.contains("brick") {
-        ([0.60, 0.35, 0.27, 1.0], 0.85) // 砖墙
-    } else if low.contains("whitepanel") || low.contains("canopy") {
-        ([0.84, 0.81, 0.75, 1.0], 0.45) // 白色吊顶反射板云
-    } else if low.contains("window") || low.contains("glass") {
-        ([0.36, 0.68, 0.84, 0.55], 0.12) // 半透明玻璃窗
-    } else if low.contains("linoleum") || low.contains("floor") {
-        ([0.46, 0.51, 0.49, 1.0], 0.60) // 亚麻/地面
-    } else if low.contains("plaster") || low.contains("ceiling") {
-        ([0.78, 0.74, 0.66, 1.0], 0.78) // 抹灰墙/天花
-    } else if low.contains("absorber") || low.contains("foam") {
-        ([0.58, 0.44, 0.24, 1.0], 0.92) // 吸声板/泡棉
-    } else if low.contains("concrete") {
-        ([0.48, 0.53, 0.60, 1.0], 0.82) // 混凝土
-    } else {
-        ([0.62, 0.65, 0.70, 1.0], 0.75)
-    }
 }
 
 #[cfg(test)]

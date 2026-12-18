@@ -9,6 +9,7 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::audio::AudioBridge;
 use crate::player::PlayerState;
+use crate::stereo::{QualityPreset, StereoConfig, StereoMode};
 
 /// 跨平台系统 CJK 字体候选路径（免仓库内嵌大字体文件，按优先级回退）。
 const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
@@ -82,6 +83,7 @@ pub fn hud_ui_system(
     mut contexts: EguiContexts,
     mut hud: ResMut<HudState>,
     mut player: ResMut<PlayerState>,
+    mut stereo: ResMut<StereoConfig>,
     mut audio: NonSendMut<AudioBridge>,
 ) {
     if keys.just_pressed(KeyCode::KeyH) {
@@ -118,32 +120,35 @@ pub fn hud_ui_system(
     };
 
     if let Some(msg) = prompt {
-        egui::Area::new(egui::Id::new("seat_prompt"))
-            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0])
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(14, 20, 30, 220))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 189, 248)))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(18, 9))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .size(15.0)
-                                .strong()
-                                .color(egui::Color32::from_rgb(230, 238, 248)),
-                        );
+        if stereo.mode.is_sbs() {
+            // SBS 3D 模式下在左右半屏中心对称渲染座位提示条，双目自动融合为单像零重影
+            let rect = ctx.content_rect();
+            let half_w = rect.width() * 0.5;
+            let y = rect.bottom() - 56.0;
+            for (tag, cx) in [("seat_prompt_l", half_w * 0.5), ("seat_prompt_r", half_w * 1.5)] {
+                egui::Area::new(egui::Id::new(tag))
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .fixed_pos([cx, y])
+                    .show(ctx, |ui| {
+                        draw_seat_prompt_pill(ui, &msg);
                     });
-            });
+            }
+        } else {
+            egui::Area::new(egui::Id::new("seat_prompt"))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0])
+                .show(ctx, |ui| {
+                    draw_seat_prompt_pill(ui, &msg);
+                });
+        }
     }
 
     if !hud.visible {
         return;
     }
 
-    egui::Window::new("RART AR · Phase 1")
+    egui::Window::new("RART AR · Phase 2")
         .default_pos([14.0, 14.0])
-        .default_width(310.0)
+        .default_width(325.0)
         .resizable(true)
         .show(ctx, |ui| {
             ui.heading(&hud.room_title);
@@ -251,9 +256,66 @@ pub fn hud_ui_system(
             }
 
             ui.separator();
+            ui.label(egui::RichText::new("AR 立体显示 & 画质 (F10 / F11)").strong());
+            ui.horizontal_wrapped(|ui| {
+                for mode in [StereoMode::Mono, StereoMode::SbsFull, StereoMode::SbsHalf] {
+                    if ui
+                        .selectable_label(stereo.mode == mode, mode.label())
+                        .clicked()
+                    {
+                        stereo.mode = mode;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let fs_label = if stereo.fullscreen {
+                    "退出全屏 (F11)"
+                } else {
+                    "无边框全屏 (F11)"
+                };
+                if ui.button(fs_label).clicked() {
+                    stereo.fullscreen = !stereo.fullscreen;
+                }
+            });
+            if stereo.mode.is_sbs() {
+                ui.add(egui::Slider::new(&mut stereo.ipd_mm, 55.0..=72.0).text("瞳距 IPD (mm)"));
+                ui.add(
+                    egui::Slider::new(&mut stereo.focus_dist_m, 1.0..=12.0).text("汇聚距离 (m)"),
+                );
+            }
+            ui.add(egui::Slider::new(&mut stereo.fov_deg, 45.0..=95.0).text("垂直 FOV (°)"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("画质:");
+                for q in [QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High] {
+                    if ui.selectable_label(stereo.quality == q, q.label()).clicked() {
+                        stereo.quality = q;
+                    }
+                }
+            });
+
+            ui.separator();
             ui.checkbox(&mut hud.show_wireframe, "Show Source & Seat Gizmos");
             ui.small(
-                "WASD: Walk · Shift: Slow · Arrows / Right-Drag: Look · F: Sit/Stand · H: HUD",
+                "WASD: 漫游 · Shift: 微调 · 方向键/右键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD",
+            );
+        });
+}
+
+fn draw_seat_prompt_pill(ui: &mut egui::Ui, msg: &str) {
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgba_unmultiplied(14, 20, 30, 220))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgb(56, 189, 248),
+        ))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(18, 9))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(msg)
+                    .size(15.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(230, 238, 248)),
             );
         });
 }

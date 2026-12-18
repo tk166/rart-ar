@@ -7,6 +7,7 @@
 //! - `R` 键：快速归零朝向主声源方向。
 
 use avian3d::prelude::*;
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
@@ -16,7 +17,11 @@ use crate::coords::{
     bevy_quat_from_rart_yaw_deg, bevy_to_rart_quat, bevy_to_rart_vec3, rart_facing_yaw_deg,
     rart_to_bevy_vec3,
 };
+use crate::lighting::interior_fog;
 use crate::room_pack::RoomPack;
+use crate::stereo::{
+    LeftEyeCamera, MonoCamera, OffAxisProjection, RightEyeCamera, Scene3dCamera, StereoConfig,
+};
 
 /// 胶囊体物理参数（站立总高 `1.09 + 2 × 0.28 = 1.65 m`）。
 pub const CAPSULE_RADIUS: f32 = 0.28;
@@ -112,11 +117,15 @@ impl PlayerState {
     }
 }
 
-/// 生成玩家胶囊体与第一人称相机实体。
-pub fn spawn_player(commands: &mut Commands, state: &PlayerState) {
+/// 生成玩家胶囊体、头部节点与 Mono / SBS 3D 双目相机树。
+pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &StereoConfig) {
     let body_pos = PlayerState::body_pos_for_floor_rart(state.pack.default_spawn.pos_rart);
     let cam_rot = bevy_quat_from_rart_yaw_deg(state.pack.default_spawn.yaw_deg);
     let cam_local_y = state.local_eye_y(state.eye_standing_m);
+    let is_sbs = stereo.mode.is_sbs();
+    let half_ipd = (stereo.ipd_mm * 0.001) * 0.5;
+    let msaa = stereo.quality.msaa();
+    let fog = interior_fog(&state.pack);
 
     commands
         .spawn((
@@ -132,33 +141,111 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState) {
             Restitution::new(0.0),
         ))
         .with_children(|parent| {
-            parent.spawn((
-                Name::new("PlayerCamera"),
-                PlayerCamera,
-                Camera3d::default(),
-                Projection::Perspective(PerspectiveProjection {
-                    fov: 68.0f32.to_radians(),
-                    near: 0.05,
-                    far: 200.0,
-                    ..default()
-                }),
-                Transform::from_xyz(0.0, cam_local_y, 0.0).with_rotation(cam_rot),
-            ));
+            // 头部旋转锚点：Mono 与左右眼双目相机同挂于此，严格同步旋转与落座眼高插值
+            parent
+                .spawn((
+                    Name::new("PlayerHead"),
+                    PlayerCamera,
+                    Transform::from_xyz(0.0, cam_local_y, 0.0).with_rotation(cam_rot),
+                    Visibility::default(),
+                ))
+                .with_children(|head| {
+                    // 1. 单屏 2D 相机
+                    head.spawn((
+                        Name::new("MonoCamera"),
+                        MonoCamera,
+                        Scene3dCamera,
+                        Camera3d::default(),
+                        Camera {
+                            order: 0,
+                            is_active: !is_sbs,
+                            ..default()
+                        },
+                        Projection::Perspective(PerspectiveProjection {
+                            fov: stereo.fov_deg.to_radians(),
+                            near: 0.05,
+                            far: 200.0,
+                            ..default()
+                        }),
+                        Tonemapping::TonyMcMapface,
+                        DebandDither::Enabled,
+                        fog.clone(),
+                        msaa,
+                    ));
+
+                    // 2. SBS 3D 左眼相机（左半视口 + 全帧清屏）
+                    head.spawn((
+                        Name::new("LeftEyeCamera"),
+                        LeftEyeCamera,
+                        Scene3dCamera,
+                        Camera3d::default(),
+                        Camera {
+                            order: 0,
+                            is_active: is_sbs,
+                            clear_color: ClearColorConfig::Default,
+                            ..default()
+                        },
+                        Projection::custom(OffAxisProjection::new(
+                            -half_ipd,
+                            stereo.fov_deg,
+                            stereo.focus_dist_m,
+                            1.0,
+                        )),
+                        Transform::from_xyz(-half_ipd, 0.0, 0.0),
+                        Tonemapping::TonyMcMapface,
+                        DebandDither::Enabled,
+                        fog.clone(),
+                        msaa,
+                    ));
+
+                    // 3. SBS 3D 右眼相机（右半视口，不重复清屏以免覆盖左眼图像）
+                    head.spawn((
+                        Name::new("RightEyeCamera"),
+                        RightEyeCamera,
+                        Scene3dCamera,
+                        Camera3d::default(),
+                        Camera {
+                            order: 1,
+                            is_active: is_sbs,
+                            clear_color: ClearColorConfig::None,
+                            ..default()
+                        },
+                        Projection::custom(OffAxisProjection::new(
+                            half_ipd,
+                            stereo.fov_deg,
+                            stereo.focus_dist_m,
+                            1.0,
+                        )),
+                        Transform::from_xyz(half_ipd, 0.0, 0.0),
+                        Tonemapping::TonyMcMapface,
+                        DebandDither::Enabled,
+                        fog,
+                        msaa,
+                    ));
+                });
         });
 }
 
-/// 在场景中生成座位指示圆盘（便于肉眼定位并按 `F` 落座）。
+/// 在场景中生成精制听音席位地标（拉丝黄铜外环 + 柔光定位盘）。
 pub fn spawn_seat_markers(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     pack: &RoomPack,
 ) {
-    let pad_mesh = meshes.add(Cylinder::new(0.32, 0.04));
+    let pad_mesh = meshes.add(Cylinder::new(0.28, 0.028));
+    let ring_mesh = meshes.add(Torus::new(0.32, 0.022));
     let pad_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.18, 0.78, 0.88, 0.85),
-        emissive: LinearRgba::rgb(0.05, 0.35, 0.45),
-        perceptual_roughness: 0.4,
+        base_color: Color::srgba(0.14, 0.70, 0.84, 0.90),
+        emissive: LinearRgba::rgb(0.06, 0.34, 0.44),
+        perceptual_roughness: 0.35,
+        metallic: 0.25,
+        ..default()
+    });
+    let rim_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.84, 0.66, 0.36),
+        metallic: 0.82,
+        perceptual_roughness: 0.28,
         ..default()
     });
     for seat in &pack.seats {
@@ -168,7 +255,13 @@ pub fn spawn_seat_markers(
             SeatVisual,
             Mesh3d(pad_mesh.clone()),
             MeshMaterial3d(pad_mat.clone()),
-            Transform::from_translation(floor + Vec3::Y * 0.03),
+            Transform::from_translation(floor + Vec3::Y * 0.02),
+        ));
+        commands.spawn((
+            Name::new(format!("SeatRim_{}", seat.id)),
+            Mesh3d(ring_mesh.clone()),
+            MeshMaterial3d(rim_mat.clone()),
+            Transform::from_translation(floor + Vec3::Y * 0.028),
         ));
     }
 }

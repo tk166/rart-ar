@@ -2,8 +2,11 @@
 
 mod audio;
 mod coords;
+mod lighting;
+mod materials;
 mod player;
 mod room_pack;
+mod stereo;
 mod ui;
 
 use std::path::PathBuf;
@@ -12,15 +15,20 @@ use avian3d::prelude::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
 use crate::audio::{sync_audio_system, AudioBridge};
 use crate::coords::rart_to_bevy_vec3;
+use crate::lighting::{spawn_room_lighting, spawn_source_props, sync_quality_lights_system};
+use crate::materials::ProceduralMaterialLibrary;
 use crate::player::{
     player_look_system, player_move_and_seat_system, spawn_player, spawn_seat_markers, PlayerState,
 };
 use crate::room_pack::{
     acoustic_meshes_by_material, bundle_bbox_rart, collision_trimesh, LoadedRoom,
+};
+use crate::stereo::{
+    sync_stereo_and_quality_system, QualityPreset, StereoConfig, StereoMode,
 };
 use crate::ui::{hud_ui_system, HudState};
 
@@ -33,6 +41,11 @@ struct CliArgs {
     device: Option<String>,
     gain_db: f32,
     no_audio: bool,
+    stereo_mode: StereoMode,
+    fullscreen: bool,
+    ipd_mm: f32,
+    focus_dist_m: f32,
+    quality: QualityPreset,
 }
 
 impl Default for CliArgs {
@@ -46,6 +59,11 @@ impl Default for CliArgs {
             device: None,
             gain_db: -6.0,
             no_audio: false,
+            stereo_mode: StereoMode::Mono,
+            fullscreen: false,
+            ipd_mm: 63.0,
+            focus_dist_m: 3.5,
+            quality: QualityPreset::Balanced,
         }
     }
 }
@@ -57,11 +75,13 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "rart-ar —— RART 3D Spatial Audio Listening Room (Bevy 0.20)\n\n\
+                    "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
                      Usage:\n\
                        rart-ar [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
                                [--hrtf <x.sahrf>] [--audio <dry.wav>] [--device <name>]\n\
-                               [--gain-db -6.0] [--no-audio]\n"
+                               [--gain-db -6.0] [--no-audio]\n\
+                               [--sbs | --sbs-half] [--fullscreen] [--ipd 63.0] [--focus 3.5]\n\
+                               [--quality low|balanced|high]\n"
                 );
                 std::process::exit(0);
             }
@@ -82,6 +102,26 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 args.gain_db = v.parse().map_err(|_| format!("无效 --gain-db: {v}"))?;
             }
             "--no-audio" => args.no_audio = true,
+            "--sbs" => args.stereo_mode = StereoMode::SbsFull,
+            "--sbs-half" => args.stereo_mode = StereoMode::SbsHalf,
+            "--fullscreen" => args.fullscreen = true,
+            "--ipd" => {
+                let v = it.next().ok_or("--ipd 缺少数值")?;
+                args.ipd_mm = v.parse::<f32>().map_err(|_| format!("无效 --ipd: {v}"))?.clamp(50.0, 78.0);
+            }
+            "--focus" => {
+                let v = it.next().ok_or("--focus 缺少数值")?;
+                args.focus_dist_m = v.parse::<f32>().map_err(|_| format!("无效 --focus: {v}"))?.clamp(0.8, 20.0);
+            }
+            "--quality" => {
+                let v = it.next().ok_or("--quality 缺少参数")?;
+                args.quality = match v.to_ascii_lowercase().as_str() {
+                    "low" => QualityPreset::Low,
+                    "balanced" | "med" | "medium" => QualityPreset::Balanced,
+                    "high" => QualityPreset::High,
+                    _ => return Err(format!("无效 --quality: {v}（可选 low|balanced|high）")),
+                };
+            }
             other => return Err(format!("未知参数: {other}（使用 --help 查看用法）")),
         }
     }
@@ -142,17 +182,24 @@ fn main() {
         t60_summary,
     };
     let player_state = PlayerState::from_pack(loaded_room.pack.clone());
+    let mut stereo_cfg = StereoConfig::default();
+    stereo_cfg.mode = cli.stereo_mode;
+    stereo_cfg.ipd_mm = cli.ipd_mm;
+    stereo_cfg.focus_dist_m = cli.focus_dist_m;
+    stereo_cfg.quality = cli.quality;
+    stereo_cfg.fullscreen = cli.fullscreen;
 
     App::new()
-        .insert_resource(ClearColor(Color::srgb(0.05, 0.07, 0.10)))
+        .insert_resource(ClearColor(Color::srgb(0.04, 0.04, 0.05)))
         .insert_resource(StartupRoom(loaded_room))
         .insert_resource(player_state)
+        .insert_resource(stereo_cfg)
         .insert_non_send(audio_bridge)
         .insert_resource(hud_state)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "RART AR — 3D Spatial Audio Listening Room".into(),
-                resolution: (1280u32, 800u32).into(),
+                title: "RART AR — 3D Spatial Audio & SBS Stereo Listening Room".into(),
+                resolution: (1440u32, 840u32).into(),
                 ..default()
             }),
             ..default()
@@ -166,6 +213,8 @@ fn main() {
                 player_look_system,
                 player_move_and_seat_system.after(player_look_system),
                 sync_audio_system.after(player_move_and_seat_system),
+                sync_stereo_and_quality_system,
+                sync_quality_lights_system.after(sync_stereo_and_quality_system),
                 draw_gizmos_system.after(player_move_and_seat_system),
             ),
         )
@@ -173,14 +222,31 @@ fn main() {
         .run();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_scene_system(
     mut commands: Commands,
+    mut egui_settings: ResMut<EguiGlobalSettings>,
     room: Res<StartupRoom>,
     player: Res<PlayerState>,
+    stereo: Res<StereoConfig>,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    // 禁用自动绑定到首个 3D 相机，改由独立顶层 2D Overlay 相机统一承接 HUD（确保 Mono 与 SBS 双视口无缝叠加）
+    egui_settings.auto_create_primary_context = false;
+    commands.spawn((
+        Name::new("EguiOverlayCamera"),
+        Camera2d,
+        Camera {
+            order: 10,
+            clear_color: ClearColorConfig::None,
+            ..default()
+        },
+        PrimaryEguiContext,
+    ));
+
     let loaded = &room.0;
     let (lo, hi) = bundle_bbox_rart(&loaded.bundle);
     let center_bevy = rart_to_bevy_vec3([
@@ -188,9 +254,8 @@ fn setup_scene_system(
         0.5 * (lo[1] + hi[1]),
         0.5 * (lo[2] + hi[2]),
     ]);
-    let ceiling_y = hi[2] as f32;
 
-    // 1. 若房间包带有 Blender visual.glb，则加载高精 PBR 模型；否则按声学材质程序化构建高辨识度室内建筑网格
+    // 1. 若房间包带有 Blender visual.glb，则加载高精 PBR 模型；否则使用程序化建筑 PBR 材质三件套渲染
     if let Some(glb_path) = &loaded.visual_glb_path {
         let scene_handle: Handle<WorldAsset> =
             asset_server.load(format!("{}#Scene0", glb_path.display()));
@@ -203,6 +268,7 @@ fn setup_scene_system(
                 )),
         ));
     } else {
+        let mut mat_lib = ProceduralMaterialLibrary::new();
         for part in acoustic_meshes_by_material(&loaded.bundle) {
             let mut mesh = Mesh::new(
                 PrimitiveTopology::TriangleList,
@@ -210,23 +276,11 @@ fn setup_scene_system(
             );
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, part.positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, part.tangents);
             mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, part.uvs);
             mesh.insert_indices(Indices::U32(part.indices));
 
-            let alpha = part.rgba[3];
-            let mat = materials.add(StandardMaterial {
-                base_color: Color::srgba(part.rgba[0], part.rgba[1], part.rgba[2], alpha),
-                perceptual_roughness: part.roughness,
-                metallic: 0.04,
-                double_sided: true,
-                cull_mode: None,
-                alpha_mode: if alpha < 0.99 {
-                    AlphaMode::Blend
-                } else {
-                    AlphaMode::Opaque
-                },
-                ..default()
-            });
+            let mat = mat_lib.get_or_build(&part.material_name, &mut images, &mut materials);
             commands.spawn((
                 Name::new(format!("AcousticMat_{}", part.material_name)),
                 Mesh3d(meshes.add(mesh)),
@@ -253,54 +307,15 @@ fn setup_scene_system(
         Transform::from_xyz(center_bevy.x, floor_y, center_bevy.z),
     ));
 
-    // 3. 室内柔和照明（主顶灯 + 舞台/厅内补光 + 环境光）
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.86, 0.89, 0.96),
-        brightness: 320.0,
-        ..default()
-    });
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 4200.0,
-            shadow_maps_enabled: false,
-            color: Color::srgb(1.0, 0.96, 0.90),
-            ..default()
-        },
-        Transform::from_xyz(center_bevy.x + 6.0, ceiling_y + 8.0, center_bevy.z + 4.0)
-            .looking_at(center_bevy, Vec3::Y),
-    ));
-    commands.spawn((
-        PointLight {
-            intensity: 1_800_000.0,
-            range: 45.0,
-            color: Color::srgb(1.0, 0.93, 0.82),
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        Transform::from_xyz(center_bevy.x, (ceiling_y - 0.8).max(2.4), center_bevy.z),
-    ));
+    // 3. 分层音乐厅/建筑照明样板（舞台聚光灯 + 吊顶灯阵 + 侧墙洗墙灯 + 天窗方向光）
+    spawn_room_lighting(&mut commands, &loaded.pack, lo, hi, &stereo);
 
-    // 4. 声源可视化发光球体与支架
-    let src_mesh = meshes.add(Sphere::new(0.24));
-    let src_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.95, 0.35, 0.25),
-        emissive: LinearRgba::rgb(2.2, 0.55, 0.25),
-        perceptual_roughness: 0.25,
-        ..default()
-    });
-    for src in &loaded.pack.default_sources {
-        let p = rart_to_bevy_vec3(src.pos_rart);
-        commands.spawn((
-            Name::new(format!("Source_{}", src.id)),
-            Mesh3d(src_mesh.clone()),
-            MeshMaterial3d(src_mat.clone()),
-            Transform::from_translation(p),
-        ));
-    }
+    // 4. 精制舞台声源支架道具
+    spawn_source_props(&mut commands, &mut meshes, &mut materials, &loaded.pack, lo[2]);
 
-    // 5. 座位标记与玩家胶囊体相机
+    // 5. 座位地标与 Mono / SBS 3D 玩家胶囊体双目相机树
     spawn_seat_markers(&mut commands, &mut meshes, &mut materials, &loaded.pack);
-    spawn_player(&mut commands, &player);
+    spawn_player(&mut commands, &player, &stereo);
 }
 
 fn draw_gizmos_system(
