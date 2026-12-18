@@ -418,3 +418,146 @@ fn real_jbl_speakers_load_and_raise_cr4_row2_drr() {
         "右音箱直达声应右耳显著更强，实测 ILD={ild_right_spk:+.2} dB"
     );
 }
+
+/// 实时 CPU 预算剖析探针：实测 CR4 大礼堂在 192 kHz（`VfdPEQ 2ch` 实机采样率）下
+/// 4 路 VTX A8+B18 线阵+超低的块长 `block=128` vs `block=512` 稳态渲染、交叉淡化与热重建耗时。
+#[test]
+fn profile_cr4_192k_line_array_cpu_budget() {
+    use rart_core::render::directivity::Directivity;
+    use rart_spatial::{CrossoverFilter, PeqBand, PeqKind, RoomAcousticsCache, SourceDspSpec};
+    use std::time::Instant;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bundle_path = manifest.join("../261204-space-audio/assets/cr4_v2.sabundle");
+    let hrtf_path = manifest.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
+    let arr_path = manifest.join("assets/speakers/jbl_vtx_a8_b18_array/directivity.json");
+    let sub_path = manifest.join("assets/speakers/jbl_vtx_a8_b18_array/sub_cardioid.json");
+    if !bundle_path.exists() || !hrtf_path.exists() || !arr_path.exists() {
+        return;
+    }
+
+    let bundle = Bundle::read(&bundle_path).unwrap();
+    let hrtf = Map::parse(&std::fs::read(&hrtf_path).unwrap()).unwrap();
+    let arr_dir = Directivity::from_path(&arr_path).unwrap();
+    let sub_dir = Directivity::from_path(&sub_path).unwrap();
+    let cache = RoomAcousticsCache::new(&bundle).unwrap();
+    let hrtf_192 = hrtf.resample_to(192_000.0);
+
+    let scene = Scene {
+        listener: [8.5, 0.0, 1.011],
+        sources: vec![
+            Source { name: "arr_l".into(), pos: [0.0, -4.9, 3.25], gain_db: 0.0 },
+            Source { name: "arr_r".into(), pos: [0.0, 4.9, 3.25], gain_db: 0.0 },
+            Source { name: "sub_l".into(), pos: [0.0, -4.9, 0.56], gain_db: 0.0 },
+            Source { name: "sub_r".into(), pos: [0.0, 4.9, 0.56], gain_db: 0.0 },
+        ],
+    };
+    let dirs = [
+        (&arr_dir, [0.85, 0.49, -0.19]),
+        (&arr_dir, [0.85, -0.49, -0.19]),
+        (&sub_dir, [0.87, 0.50, 0.0]),
+        (&sub_dir, [0.87, -0.50, 0.0]),
+    ];
+    let top_dsp = SourceDspSpec {
+        crossover: CrossoverFilter::Lr4HighPass(80.0),
+        peq: vec![PeqBand { kind: PeqKind::HighShelf, freq_hz: 4000.0, q: 0.707, gain_db: 1.5 }],
+        gain_db: 0.0,
+        delay_ms: 0.0,
+        invert_polarity: false,
+    };
+    let sub_dsp = SourceDspSpec {
+        crossover: CrossoverFilter::Lr4LowPass(80.0),
+        peq: Vec::new(),
+        gain_db: 2.0,
+        delay_ms: 0.7,
+        invert_polarity: false,
+    };
+    let dsp = [top_dsp.clone(), top_dsp, sub_dsp.clone(), sub_dsp];
+
+    for (fs, block) in [(48_000.0f64, 128usize), (192_000.0f64, 128usize), (192_000.0f64, 512usize)] {
+        let map_use = if (fs - 192_000.0).abs() < 1.0 { &hrtf_192 } else { &hrtf };
+        let t_build = Instant::now();
+        let mut eng = MultiSourceEngine::new_with_cache_and_dsp(
+            &bundle, &cache, &scene, map_use, fs, block, &dirs, &dsp,
+        )
+        .unwrap();
+        let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+        let early_counts: Vec<usize> = eng.diag.iter().map(|d| d.n_early).collect();
+
+        let q = RartQuat::from_ypr_deg(180.0, 0.0, 0.0);
+        let inp = vec![0.1f32; block];
+        let inputs = [&inp[..], &inp[..], &inp[..], &inp[..]];
+        let (mut ol, mut or) = (vec![0.0f32; block], vec![0.0f32; block]);
+        // Warmup
+        for _ in 0..4 {
+            eng.render_block_into(&inputs, q, &mut ol, &mut or);
+        }
+
+        let n_iters = 40;
+        let t_run = Instant::now();
+        for i in 0..n_iters {
+            // Simulate continuous head rotation + listener movement
+            let qi = RartQuat::from_ypr_deg(180.0 + (i as f64) * 0.6, 0.0, 0.0);
+            eng.update_listener_live([8.5 - (i as f64) * 0.01, 0.0, 1.011]);
+            eng.render_block_into(&inputs, qi, &mut ol, &mut or);
+        }
+        let avg_us = t_run.elapsed().as_secs_f64() * 1e6 / n_iters as f64;
+        let budget_us = block as f64 / fs * 1e6;
+        let cpu_pct = avg_us / budget_us * 100.0;
+        println!(
+            "[PROFILE] fs={fs:6.0} block={block:3} (budget={budget_us:6.0} µs) | n_early={early_counts:?} | rebuild={build_ms:6.2} ms | steady+move={avg_us:6.1} µs ({cpu_pct:5.1}% RT CPU)"
+        );
+    }
+
+    // 实测新方案：48 kHz 内部 4 路 VTX A8+B18 线阵引擎 + 零分配 16 抽头末端升采样 → 192 kHz 512-frame 回调
+    let eng_48 = MultiSourceEngine::new_with_cache_and_dsp(
+        &bundle, &cache, &scene, &hrtf, 48_000.0, 128, &dirs, &dsp,
+    )
+    .unwrap();
+    let (mut pose_tx, pose_rx) = pose_channel(128);
+    let stats = RealtimeStats::new();
+    let controls = RealtimeControls::new(1.0, true);
+    let trk = vec![0.1f32; 48_000];
+    let mut cb = RealtimeCallback::new_live_with_output_fs(
+        AudioEngine::Multi(eng_48),
+        pose_rx,
+        vec![trk.clone(), trk.clone(), trk.clone(), trk],
+        RealtimeConfig {
+            initial_pose: RartQuat::from_ypr_deg(180.0, 0.0, 0.0),
+            gain: 1.0,
+            looping: true,
+            tail_drain_s: 0.5,
+            ..RealtimeConfig::default()
+        },
+        Arc::clone(&stats),
+        Arc::clone(&controls),
+        None,
+        192_000.0,
+    );
+    let mut out_192 = vec![0.0f32; 512 * 2]; // 512 frames @ 192 kHz = 2667 µs budget
+    for _ in 0..4 {
+        cb.fill_interleaved(&mut out_192, 2);
+    }
+    stats.reset_perf_peaks();
+    let n_cb = 40;
+    for i in 0..n_cb {
+        let _ = pose_tx.try_push(PoseStamp {
+            t_us: (i as u64 + 1) * 2667,
+            q: RartQuat::from_ypr_deg(180.0 + (i as f64) * 0.6, 0.0, 0.0),
+        });
+        controls.set_listener_pos([8.5 - (i as f64) * 0.01, 0.0, 1.011]);
+        cb.fill_interleaved(&mut out_192, 2);
+    }
+    let avg_us = stats.avg_callback_us();
+    let max_us = stats.max_callback_us.load(std::sync::atomic::Ordering::Relaxed);
+    let cpu_pct = stats.avg_cpu_load_pct();
+    let xruns = stats.xruns.load(std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "[PROFILE NEW] DSP=48kHz -> DAC=192kHz (512 frames, budget=2667 µs) | avg={avg_us} µs, max={max_us} µs ({cpu_pct:.1}% RT CPU) | xruns={xruns}"
+    );
+    assert!(
+        cpu_pct < 45.0,
+        "48k->192k 架构下 4 路 VTX 线阵平均 RT CPU 应 <45%，实测 {cpu_pct:.1}%"
+    );
+    assert_eq!(xruns, 0, "稳态+移动不应产生任何 Xrun，实测 {xruns}");
+}

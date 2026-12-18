@@ -239,20 +239,47 @@ pub fn hud_ui_system(
             if let Some(err) = audio.init_error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             } else if audio.session.is_some() {
-                let (dev_name, dev_fs, dev_ch, peak_dbfs, max_cb_us, swaps, rebuild_err) = {
+                let (
+                    dev_name,
+                    dev_fs,
+                    eng_fs,
+                    dev_ch,
+                    peak_dbfs,
+                    avg_cb_us,
+                    max_cb_us,
+                    budget_us,
+                    cpu_pct,
+                    xruns,
+                    swaps,
+                    rebuild_ms,
+                    rebuild_err,
+                ) = {
                     let s = audio.session.as_ref().unwrap();
                     let st = s.stats();
                     (
                         s.device_name().to_string(),
                         s.device_fs(),
+                        s.engine_fs(),
                         s.channels(),
                         st.peak_dbfs(),
+                        st.avg_callback_us(),
                         st.max_callback_us.load(Ordering::Relaxed),
+                        st.last_budget_us.load(Ordering::Relaxed),
+                        st.avg_cpu_load_pct(),
+                        st.xruns.load(Ordering::Relaxed),
                         st.swaps_completed.load(Ordering::Relaxed),
+                        s.last_rebuild_ms(),
                         s.last_rebuild_error(),
                     )
                 };
-                ui.label(format!("Device: {} ({:.0} Hz, {} ch)", dev_name, dev_fs, dev_ch));
+                if (dev_fs - eng_fs).abs() > 1.0 {
+                    ui.label(format!(
+                        "Device: {} ({:.0} Hz ← DSP {:.0} Hz, {} ch)",
+                        dev_name, dev_fs, eng_fs, dev_ch
+                    ));
+                } else {
+                    ui.label(format!("Device: {} ({:.0} Hz, {} ch)", dev_name, dev_fs, dev_ch));
+                }
                 ui.label(format!("Track: {}", audio.audio_label));
 
                 ui.horizontal(|ui| {
@@ -273,6 +300,11 @@ pub fn hud_ui_system(
                             player.pitch_rad = 0.0;
                         }
                     }
+                    if ui.button("Reset Peak").clicked() {
+                        if let Some(s) = &audio.session {
+                            s.stats().reset_perf_peaks();
+                        }
+                    }
                 });
 
                 let mut gain = audio.master_gain_db;
@@ -283,9 +315,23 @@ pub fn hud_ui_system(
                     audio.set_master_gain_db(gain);
                 }
 
+                let perf_color = if xruns > 0 {
+                    egui::Color32::from_rgb(248, 113, 113)
+                } else if cpu_pct > 55.0 {
+                    egui::Color32::from_rgb(251, 191, 36)
+                } else {
+                    egui::Color32::from_rgb(134, 239, 172)
+                };
+                ui.colored_label(
+                    perf_color,
+                    format!(
+                        "RT CPU: {:.1}% | CB avg/max: {}/{} µs (budget {} µs) | Xruns: {}",
+                        cpu_pct, avg_cb_us, max_cb_us, budget_us, xruns
+                    ),
+                );
                 ui.label(format!(
-                    "Peak: {:.1} dBFS  |  Max CB: {} µs  |  Swaps: {}",
-                    peak_dbfs, max_cb_us, swaps,
+                    "Peak: {:.1} dBFS  |  Rebuild: {:.1} ms  |  Swaps: {}",
+                    peak_dbfs, rebuild_ms, swaps,
                 ));
                 if let Some(err) = rebuild_err {
                     ui.colored_label(egui::Color32::from_rgb(251, 191, 36), err);

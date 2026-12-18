@@ -101,6 +101,8 @@ pub struct AudioBridge {
     last_committed_listener: [f64; 3],
     last_move_at: Instant,
     pending_move: bool,
+    last_logged_xruns: u64,
+    last_perf_log_at: Instant,
 }
 
 impl AudioBridge {
@@ -206,6 +208,8 @@ impl AudioBridge {
             last_committed_listener: initial_listener,
             last_move_at: Instant::now(),
             pending_move: false,
+            last_logged_xruns: 0,
+            last_perf_log_at: Instant::now(),
         };
 
         if no_audio {
@@ -1024,9 +1028,41 @@ pub fn sync_audio_system(
         audio.set_playing(next);
     }
 
-    if let Some(session) = &audio.session {
+    let xrun_log: Option<(u64, String)> = if let Some(session) = &audio.session {
         session.set_external_pose(player.head_quat_rart);
         session.set_listener_position(player.eye_pos_rart);
+
+        // 非实时主线程周期遥测：一旦发生 Xrun 立即打印详细定位日志，避免在音频线程做任何 I/O
+        let st = session.stats();
+        let xruns = st.xruns.load(std::sync::atomic::Ordering::Relaxed);
+        if xruns > audio.last_logged_xruns
+            && audio.last_perf_log_at.elapsed() >= Duration::from_millis(500)
+        {
+            let delta = xruns - audio.last_logged_xruns;
+            let msg = format!(
+                "[rart-ar RT XRUN +{delta} total={xruns}] dev={:.0}Hz dsp={:.0}Hz src={} | cb avg={}µs last={}µs max={}µs budget={}µs ({:.1}% CPU) | rebuild={:.2}ms swaps={}",
+                session.device_fs(),
+                session.engine_fs(),
+                audio.scene.sources.len(),
+                st.avg_callback_us(),
+                st.last_callback_us.load(std::sync::atomic::Ordering::Relaxed),
+                st.max_callback_us.load(std::sync::atomic::Ordering::Relaxed),
+                st.last_budget_us.load(std::sync::atomic::Ordering::Relaxed),
+                st.avg_cpu_load_pct(),
+                session.last_rebuild_ms(),
+                st.swaps_completed.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            Some((xruns, msg))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((xruns, msg)) = xrun_log {
+        audio.last_logged_xruns = xruns;
+        audio.last_perf_log_at = Instant::now();
+        eprintln!("{msg}");
     }
 
     if player.seat_just_changed {
