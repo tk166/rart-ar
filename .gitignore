@@ -4,6 +4,7 @@
 *.wav
 *.mp3
 *.flac
+!assets/audio/*.flac
 *.sabundle
 *.glb
 *.spz

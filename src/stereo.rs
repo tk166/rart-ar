@@ -51,11 +51,14 @@ pub enum QualityPreset {
 }
 
 impl QualityPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "Low (高帧率)",
-            Self::Balanced => "Balanced (均衡)",
-            Self::High => "High (精细)",
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Low, false) => "Low (High FPS)",
+            (Self::Balanced, false) => "Balanced",
+            (Self::High, false) => "High (Detail)",
+            (Self::Low, true) => "Low (高帧率)",
+            (Self::Balanced, true) => "Balanced (均衡)",
+            (Self::High, true) => "High (精细)",
         }
     }
 
@@ -90,6 +93,8 @@ pub struct StereoConfig {
     pub quality: QualityPreset,
     /// 是否无边框全屏（`F11` 切换）。
     pub fullscreen: bool,
+    /// 可选目标显示器索引（`--monitor <idx>`，便于 AR 眼镜副屏直出全屏；默认 `None` 跟随当前屏）。
+    pub monitor_index: Option<usize>,
     /// 内部脏标记：减少每帧不必要的组件写入。
     last_window_px: UVec2,
     last_applied_mode: Option<StereoMode>,
@@ -105,6 +110,7 @@ impl Default for StereoConfig {
             fov_deg: 68.0,
             quality: QualityPreset::Balanced,
             fullscreen: false,
+            monitor_index: None,
             last_window_px: UVec2::ZERO,
             last_applied_mode: None,
             last_applied_quality: None,
@@ -262,7 +268,11 @@ pub fn sync_stereo_and_quality_system(
         return;
     };
     let target_win_mode = if stereo.fullscreen {
-        WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+        let mon = match stereo.monitor_index {
+            Some(idx) => MonitorSelection::Index(idx),
+            None => MonitorSelection::Current,
+        };
+        WindowMode::BorderlessFullscreen(mon)
     } else {
         WindowMode::Windowed
     };

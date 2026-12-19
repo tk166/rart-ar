@@ -1,15 +1,25 @@
-//! 建筑声学程序化 PBR 材质贴图库（`PLAN25 Phase 2`）。
+//! 建筑声学 PBR 材质贴图库与左右墙面建筑标识贴图系统（`PLAN25 Phase 2`）。
 //!
-//! 当房间包尚未附带外部 Blender `visual.glb` 时，按 `.sabundle` 声学材质名称自动合成可无缝平铺的
-//! `256×256` PBR 三件套贴图（sRGB Albedo + 切线空间 Normal Map + 线性 Metallic-Roughness），
-//! 让任意声学房间开箱即拥有高辨识度建筑实木、丝绒、砖砌、反射板云与水磨石质感。
+//! - 优先加载 `assets/textures/pbr/<slot>/` 下的真实 CC0 1K 建筑与声学 PBR 三件套
+//!   （`albedo.jpg` sRGB + `normal.jpg` OpenGL 切线法线 + `arm.jpg` AO/Roughness/Metallic），
+//!   缺失时自动回退至内置无缝程序化 PBR 合成器；
+//! - 提供左/右侧墙面建筑标识超图形（`wall_left_signage.png` / `wall_right_signage.png`）的
+//!   自动平面拟合与无镜像贴合网格生成。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use bevy::asset::RenderAssetUsages;
-use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::{
+    CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler,
+    ImageSamplerDescriptor, ImageType,
+};
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use rart_core::bundle::Bundle;
+
+use crate::coords::rart_to_bevy_vec3;
 
 const TEX_SIZE: usize = 256;
 
@@ -54,20 +64,125 @@ impl ArchMaterialKind {
     /// 每类材质在世界空间中的合理 UV 密铺倍率（tile / meter）。
     pub fn uv_scale_per_m(self) -> f32 {
         match self {
-            Self::WoodSlats => 0.65,
-            Self::Parquet => 0.55,
-            Self::VelvetSeating => 0.85,
-            Self::Brick => 0.70,
-            Self::AcousticPanels => 0.40,
+            Self::WoodSlats => 0.42,
+            Self::Parquet => 0.42,
+            Self::VelvetSeating => 0.90,
+            Self::Brick => 0.55,
+            Self::AcousticPanels => 0.35,
             Self::Linoleum => 0.50,
-            Self::Concrete => 0.35,
+            Self::Concrete => 0.40,
             Self::Glass => 0.30,
-            Self::Plaster => 0.45,
+            Self::Plaster => 0.38,
+        }
+    }
+
+    /// 对应的 `assets/textures/pbr/<slot>/` CC0 实拍 PBR 目录名（水磨石地坪与玻璃沿用无缝程序化 PBR，避免曲面接缝畸变）。
+    pub fn pbr_slot_dir(self) -> Option<&'static str> {
+        match self {
+            Self::WoodSlats => Some("wood_slats"),
+            Self::Parquet => Some("parquet"),
+            Self::VelvetSeating => Some("velvet_seating"),
+            Self::Brick => Some("brick"),
+            Self::AcousticPanels | Self::Plaster => Some("acoustic_panels"),
+            Self::Linoleum => None,
+            Self::Concrete => Some("concrete"),
+            Self::Glass => None,
+        }
+    }
+
+    /// 搭配 CC0 实拍贴图时的建筑色彩与粗糙度微调（保留实拍细节同时统一音乐厅暖冷平衡）。
+    fn pbr_tint_and_roughness(self) -> (Color, f32) {
+        match self {
+            Self::Parquet => (Color::srgb(0.98, 0.94, 0.88), 0.92),
+            Self::WoodSlats => (Color::srgb(1.00, 0.96, 0.92), 0.95),
+            Self::VelvetSeating => (Color::srgb(0.84, 0.78, 0.80), 1.00),
+            Self::Brick => (Color::srgb(1.00, 0.98, 0.95), 0.96),
+            Self::AcousticPanels | Self::Plaster => (Color::srgb(1.00, 0.99, 0.96), 0.95),
+            Self::Linoleum => (Color::srgb(0.92, 0.91, 0.90), 0.88),
+            Self::Concrete => (Color::srgb(0.96, 0.96, 0.95), 0.96),
+            Self::Glass => (Color::srgba(1.0, 1.0, 1.0, 0.46), 1.0),
         }
     }
 }
 
-/// 已合成的 PBR 材质贴图句柄集合（按材质原型缓存，避免重复生成）。
+fn resolve_asset_rel(rel: &str) -> Option<PathBuf> {
+    let cwd = PathBuf::from(rel);
+    if cwd.exists() {
+        return Some(cwd);
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    if manifest.exists() {
+        return Some(manifest);
+    }
+    None
+}
+
+fn decode_image_file(
+    path: &Path,
+    is_srgb: bool,
+    address_mode: ImageAddressMode,
+) -> Result<Image, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("读取贴图 {} 失败: {e}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jpg");
+    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: address_mode,
+        address_mode_v: address_mode,
+        address_mode_w: address_mode,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..default()
+    });
+    Image::from_buffer(
+        &bytes,
+        ImageType::Extension(ext),
+        CompressedImageFormats::NONE,
+        is_srgb,
+        sampler,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    )
+    .map_err(|e| format!("解码贴图 {} 失败: {e}", path.display()))
+}
+
+fn try_load_cc0_pbr_material(
+    kind: ArchMaterialKind,
+    images: &mut Assets<Image>,
+) -> Option<StandardMaterial> {
+    let slot = kind.pbr_slot_dir()?;
+    let rel_dir = format!("assets/textures/pbr/{slot}");
+    let dir = resolve_asset_rel(&rel_dir)?;
+    let albedo_img = decode_image_file(&dir.join("albedo.jpg"), true, ImageAddressMode::Repeat).ok()?;
+    let normal_img = decode_image_file(&dir.join("normal.jpg"), false, ImageAddressMode::Repeat).ok();
+    let arm_img = decode_image_file(&dir.join("arm.jpg"), false, ImageAddressMode::Repeat).ok();
+
+    let albedo_h = images.add(albedo_img);
+    let normal_h = normal_img.map(|img| images.add(img));
+    let arm_h = arm_img.map(|img| images.add(img));
+    let (base_color, rough_mul) = kind.pbr_tint_and_roughness();
+
+    Some(StandardMaterial {
+        base_color,
+        base_color_texture: Some(albedo_h),
+        normal_map_texture: normal_h,
+        // Poly Haven `arm.jpg`: R=AO, G=Roughness, B=Metallic（严格对齐 glTF / Bevy 通道约定）
+        metallic_roughness_texture: arm_h.clone(),
+        occlusion_texture: arm_h,
+        perceptual_roughness: rough_mul,
+        metallic: 1.0,
+        reflectance: 0.45,
+        double_sided: true,
+        cull_mode: None,
+        alpha_mode: AlphaMode::Opaque,
+        ..default()
+    })
+}
+
+/// 已加载/合成的建筑 PBR 材质贴图句柄集合（优先使用 CC0 实拍 PBR，缺省无缝回退程序化贴图）。
 pub struct ProceduralMaterialLibrary {
     cache: HashMap<ArchMaterialKind, Handle<StandardMaterial>>,
 }
@@ -88,6 +203,11 @@ impl ProceduralMaterialLibrary {
         let kind = ArchMaterialKind::from_acoustic_name(acoustic_name);
         if let Some(h) = self.cache.get(&kind) {
             return h.clone();
+        }
+        if let Some(mat) = try_load_cc0_pbr_material(kind, images) {
+            let handle = materials.add(mat);
+            self.cache.insert(kind, handle.clone());
+            return handle;
         }
         let maps = synthesize_pbr_maps(kind);
         let albedo_h = images.add(make_bevy_image(maps.albedo_srgb, TextureFormat::Rgba8UnormSrgb));
@@ -120,6 +240,196 @@ impl ProceduralMaterialLibrary {
         let handle = materials.add(mat);
         self.cache.insert(kind, handle.clone());
         handle
+    }
+}
+
+/// 拟合得到的礼堂主侧墙平面（RART Z-up 坐标系，法向严格指向厅内）。
+#[derive(Debug, Clone, Copy)]
+pub struct SideWallPlane {
+    /// 指向厅内的水平单位法向（RART Z-up，`nz = 0`）。
+    pub inward_normal_rart: [f64; 3],
+    /// 平面方程 `n · p = d`。
+    pub plane_d: f64,
+}
+
+impl SideWallPlane {
+    /// 给定 RART `(x, z)`，求恰好落在墙面上的点，并沿厅内法向偏移 `proud_m` 防止 Z-fighting。
+    pub fn point_at(&self, x: f64, z: f64, proud_m: f64) -> [f64; 3] {
+        let [nx, ny, _] = self.inward_normal_rart;
+        let y_wall = (self.plane_d - nx * x) / ny;
+        [x + nx * proud_m, y_wall + ny * proud_m, z]
+    }
+}
+
+/// 从 `.sabundle` 几何自动提取观众席左侧（`-Y`）与右侧（`+Y`）面积最大的主垂直侧墙平面。
+pub fn detect_side_wall_planes(bundle: &Bundle) -> Option<(SideWallPlane, SideWallPlane)> {
+    let g = &bundle.geometry;
+    let nt = g.num_triangles();
+    let nv = g.vertices.len() / 3;
+
+    let mut best_left: Option<(f64, SideWallPlane)> = None;
+    let mut best_right: Option<(f64, SideWallPlane)> = None;
+
+    for t in 0..nt {
+        let i0 = g.triangles[t * 3] as usize;
+        let i1 = g.triangles[t * 3 + 1] as usize;
+        let i2 = g.triangles[t * 3 + 2] as usize;
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            continue;
+        }
+        let v = |i: usize| {
+            [
+                g.vertices[i * 3] as f64,
+                g.vertices[i * 3 + 1] as f64,
+                g.vertices[i * 3 + 2] as f64,
+            ]
+        };
+        let (v0, v1, v2) = (v(i0), v(i1), v(i2));
+        let cy = (v0[1] + v1[1] + v2[1]) / 3.0;
+        let cz = (v0[2] + v1[2] + v2[2]) / 3.0;
+        if cy.abs() < 4.0 || cz < 3.0 {
+            continue;
+        }
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if len < 1e-6 {
+            continue;
+        }
+        let area = 0.5 * len;
+        let mut n = [cr[0] / len, cr[1] / len, cr[2] / len];
+        // 仅采纳竖直大侧墙（|ny| > 0.85, |nz| < 0.08）
+        if n[1].abs() < 0.85 || n[2].abs() > 0.08 {
+            continue;
+        }
+        // 确保法向指向厅内（y < 0 的左墙指向 +Y，y > 0 的右墙指向 -Y）
+        if (cy < 0.0 && n[1] < 0.0) || (cy > 0.0 && n[1] > 0.0) {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        let hlen = n[0].hypot(n[1]);
+        let n_horiz = [n[0] / hlen, n[1] / hlen, 0.0];
+        let d = n_horiz[0] * v0[0] + n_horiz[1] * v0[1];
+        let plane = SideWallPlane {
+            inward_normal_rart: n_horiz,
+            plane_d: d,
+        };
+        if cy < 0.0 {
+            if best_left.as_ref().map(|(a, _)| area > *a).unwrap_or(true) {
+                best_left = Some((area, plane));
+            }
+        } else if best_right.as_ref().map(|(a, _)| area > *a).unwrap_or(true) {
+            best_right = Some((area, plane));
+        }
+    }
+
+    match (best_left, best_right) {
+        (Some((al, pl)), Some((ar, pr))) if al > 15.0 && ar > 15.0 => Some((pl, pr)),
+        _ => None,
+    }
+}
+
+/// 构造严格贴合建筑墙面且从厅内正视绝对无镜像、无倒置的墙面超图形四边形网格（Bevy Y-up）。
+pub fn build_wall_signage_mesh(
+    center_rart: [f64; 3],
+    inward_normal_rart: [f64; 3],
+    width_m: f32,
+    height_m: f32,
+) -> Mesh {
+    let c = rart_to_bevy_vec3(center_rart);
+    let n = rart_to_bevy_vec3(inward_normal_rart).normalize_or(Vec3::X);
+    let up = Vec3::Y;
+    // 听者面对墙面（视线 = -n）时，屏幕向右读字方向为 (-n) × up = up × n
+    let right = up.cross(n).normalize_or(Vec3::Z);
+    let hw = width_m * 0.5;
+    let hh = height_m * 0.5;
+
+    let tl = c - right * hw + up * hh;
+    let tr = c + right * hw + up * hh;
+    let br = c + right * hw - up * hh;
+    let bl = c - right * hw - up * hh;
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![tl.to_array(), tr.to_array(), br.to_array(), bl.to_array()],
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![n.to_array(); 4]);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    );
+    // CCW 绕序（从 +n 方向正视）：(BL, BR, TR) 与 (BL, TR, TL)，法向严格为 right × up = +n
+    mesh.insert_indices(Indices::U32(vec![3, 2, 1, 3, 1, 0]));
+    mesh
+}
+
+/// 在左右主侧墙上生成透明叠加的博物馆级建筑标识超图形（左墙：素材名称；右墙：素材来源与测量标准）。
+pub fn spawn_wall_signage_murals(
+    commands: &mut Commands,
+    bundle: &Bundle,
+    meshes: &mut Assets<Mesh>,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let Some((left_wall, right_wall)) = detect_side_wall_planes(bundle) else {
+        return;
+    };
+    let specs = [
+        (
+            "WallSignage_Left_Title",
+            "assets/textures/wall_left_signage.png",
+            left_wall,
+        ),
+        (
+            "WallSignage_Right_SourceStandard",
+            "assets/textures/wall_right_signage.png",
+            right_wall,
+        ),
+    ];
+
+    // 位于主观众席与舞台之间的中前区开阔上墙面（Z ∈ [5.85, 9.05]，完全避开 Z<=5.31 侧廊挡板且无任何遮挡）
+    let center_x_rart = 4.2;
+    let center_z_rart = 7.45;
+    let width_m = 7.68f32;
+    let height_m = 3.20f32;
+    let proud_m = 0.032f64;
+
+    for (entity_name, rel_tex, wall) in specs {
+        let Some(tex_path) = resolve_asset_rel(rel_tex) else {
+            eprintln!("[rart-ar materials] 未找到墙面建筑标识贴图: {rel_tex}");
+            continue;
+        };
+        let Ok(img) = decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) else {
+            eprintln!("[rart-ar materials] 解码墙面建筑标识贴图失败: {}", tex_path.display());
+            continue;
+        };
+        let tex_h = images.add(img);
+        let center_rart = wall.point_at(center_x_rart, center_z_rart, proud_m);
+        let mesh = build_wall_signage_mesh(center_rart, wall.inward_normal_rart, width_m, height_m);
+        let mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(tex_h),
+            // 轻微自发光确保建筑侧墙柔光下字体清晰可读，同时保留墙面光影层次
+            emissive: LinearRgba::rgb(0.18, 0.17, 0.15),
+            perceptual_roughness: 0.72,
+            metallic: 0.08,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: false,
+            ..default()
+        });
+        commands.spawn((
+            Name::new(entity_name),
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mat),
+        ));
     }
 }
 
@@ -480,6 +790,81 @@ mod tests {
                 .sum::<f64>()
                 / (TEX_SIZE * TEX_SIZE) as f64;
             assert!(avg_nz > 180.0, "材质 {name} 法线 Z 均值异常: {avg_nz}");
+        }
+    }
+
+    #[test]
+    fn cc0_pbr_textures_and_wall_signage_load_with_non_mirrored_orientation() {
+        assert!(
+            ArchMaterialKind::Linoleum.pbr_slot_dir().is_none(),
+            "观众席曲面地坪应使用无缝程序化水磨石（无网格畸变）"
+        );
+        for kind in [
+            ArchMaterialKind::Parquet,
+            ArchMaterialKind::WoodSlats,
+            ArchMaterialKind::Brick,
+            ArchMaterialKind::Concrete,
+            ArchMaterialKind::VelvetSeating,
+            ArchMaterialKind::AcousticPanels,
+        ] {
+            let slot = kind.pbr_slot_dir().expect("应有 CC0 PBR 目录");
+            let dir = resolve_asset_rel(&format!("assets/textures/pbr/{slot}"))
+                .unwrap_or_else(|| panic!("缺少 CC0 PBR 目录: {slot}"));
+            for (fname, srgb) in [("albedo.jpg", true), ("normal.jpg", false), ("arm.jpg", false)] {
+                let img = decode_image_file(&dir.join(fname), srgb, ImageAddressMode::Repeat)
+                    .unwrap_or_else(|e| panic!("解码 {slot}/{fname} 失败: {e}"));
+                assert!(img.width() >= 512 && img.height() >= 512);
+            }
+        }
+
+        for rel in [
+            "assets/textures/wall_left_signage.png",
+            "assets/textures/wall_right_signage.png",
+        ] {
+            let p = resolve_asset_rel(rel).unwrap_or_else(|| panic!("缺少墙面标识: {rel}"));
+            let img = decode_image_file(&p, true, ImageAddressMode::ClampToEdge)
+                .unwrap_or_else(|e| panic!("解码 {rel} 失败: {e}"));
+            assert_eq!(img.width(), 2400);
+            assert_eq!(img.height(), 1000);
+        }
+
+        // 若本地存在 CR4 声学包，校验左右墙面平面提取与正视无镜像几何绕序
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        if let Ok(room) = crate::room_pack::LoadedRoom::load_pack(&pack_path) {
+            let (lw, rw) =
+                detect_side_wall_planes(&room.bundle).expect("应能自动提取 CR4 左右主侧墙平面");
+            assert!(lw.inward_normal_rart[1] > 0.95, "左墙法向应指向厅内 +Y");
+            assert!(rw.inward_normal_rart[1] < -0.95, "右墙法向应指向厅内 -Y");
+
+            let mp1_bevy = rart_to_bevy_vec3([8.5, 0.0, 1.011]);
+            for wall in [lw, rw] {
+                let c_rart = wall.point_at(4.2, 7.45, 0.032);
+                let mesh = build_wall_signage_mesh(c_rart, wall.inward_normal_rart, 7.68, 3.20);
+                let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
+                    mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    panic!("缺少顶点位置");
+                };
+                let tl = Vec3::from_array(pos[0]);
+                let tr = Vec3::from_array(pos[1]);
+                let bl = Vec3::from_array(pos[3]);
+                let u_dir = (tr - tl).normalize();
+                let up_dir = (tl - bl).normalize();
+                let face_n = u_dir.cross(up_dir).normalize();
+                let center = 0.25 * (tl + tr + Vec3::from_array(pos[2]) + bl);
+                // 确认正面法向指向厅内听者（MP1）
+                assert!(
+                    face_n.dot((mp1_bevy - center).normalize()) > 0.7,
+                    "墙面标识正面应严格朝向观众席 MP1"
+                );
+                // 确认从厅内正视墙面时，UV +u 方向与听者视线右侧严格一致（零镜像）
+                let view_right = (-face_n).cross(Vec3::Y).normalize();
+                assert!(
+                    u_dir.dot(view_right) > 0.999,
+                    "墙面文字读字方向必须与听者右侧一致（零镜像）"
+                );
+            }
         }
     }
 }

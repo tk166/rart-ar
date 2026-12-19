@@ -67,14 +67,41 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     eprintln!("[rart-ar ui] 已加载中文字体: {path}");
 }
 
+/// HUD 界面语言（默认全英文，可在面板顶部一键切换中/英文）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiLang {
+    #[default]
+    En,
+    Zh,
+}
+
+impl UiLang {
+    #[inline]
+    pub fn is_zh(self) -> bool {
+        matches!(self, Self::Zh)
+    }
+}
+
 #[derive(Resource)]
 pub struct HudState {
     pub visible: bool,
     pub show_wireframe: bool,
-    pub room_title: String,
+    pub lang: UiLang,
+    pub room_title_en: String,
+    pub room_title_zh: String,
     pub room_volume_m3: f64,
     pub room_triangles: usize,
     pub t60_summary: [f64; 6],
+}
+
+impl HudState {
+    pub fn room_title(&self) -> &str {
+        if self.lang.is_zh() {
+            &self.room_title_zh
+        } else {
+            &self.room_title_en
+        }
+    }
 }
 
 pub fn hud_ui_system(
@@ -98,23 +125,33 @@ pub fn hud_ui_system(
         *font_ready = true;
     }
 
+    let is_zh = hud.lang.is_zh();
+
     // 底部居中座位交互提示条（即使隐藏侧栏也始终可见）
     let prompt = if let Some(idx) = player.seated_idx {
         let lbl = player
             .pack
             .seats
             .get(idx)
-            .map(|s| s.label.as_str())
-            .unwrap_or("Seat");
-        Some(format!("Seated: {lbl}   |   [F] / [WASD] Stand up"))
+            .map(|s| s.display_label(is_zh))
+            .unwrap_or(if is_zh { "座位" } else { "Seat" });
+        if is_zh {
+            Some(format!("已落座: {lbl}   |   [F] / [WASD] 起身"))
+        } else {
+            Some(format!("Seated: {lbl}   |   [F] / [WASD] Stand up"))
+        }
     } else if let Some((idx, dist)) = player.nearest_seat {
         let lbl = player
             .pack
             .seats
             .get(idx)
-            .map(|s| s.label.as_str())
-            .unwrap_or("Seat");
-        Some(format!("[F] Sit down · {lbl} ({dist:.1} m)"))
+            .map(|s| s.display_label(is_zh))
+            .unwrap_or(if is_zh { "座位" } else { "Seat" });
+        if is_zh {
+            Some(format!("[F] 落座 · {lbl} ({dist:.1} m)"))
+        } else {
+            Some(format!("[F] Sit down · {lbl} ({dist:.1} m)"))
+        }
     } else {
         None
     };
@@ -146,16 +183,35 @@ pub fn hud_ui_system(
         return;
     }
 
-    egui::Window::new("RART AR · Phase 2")
+    egui::Window::new("RART AR")
         .default_pos([14.0, 14.0])
-        .default_width(325.0)
+        .default_width(340.0)
         .resizable(true)
         .show(ctx, |ui| {
-            ui.heading(&hud.room_title);
-            ui.label(format!(
-                "Volume: {:.0} m³  |  Mesh: {} tris",
-                hud.room_volume_m3, hud.room_triangles
-            ));
+            // 顶部栏：房间标题 + 右侧 EN / 中文 语言切换按钮
+            ui.horizontal(|ui| {
+                ui.heading(hud.room_title());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(hud.lang == UiLang::Zh, "中文").clicked() {
+                        hud.lang = UiLang::Zh;
+                    }
+                    if ui.selectable_label(hud.lang == UiLang::En, "EN").clicked() {
+                        hud.lang = UiLang::En;
+                    }
+                });
+            });
+            let is_zh = hud.lang.is_zh();
+            if is_zh {
+                ui.label(format!(
+                    "容积: {:.0} m³  |  网格: {} 面",
+                    hud.room_volume_m3, hud.room_triangles
+                ));
+            } else {
+                ui.label(format!(
+                    "Volume: {:.0} m³  |  Mesh: {} tris",
+                    hud.room_volume_m3, hud.room_triangles
+                ));
+            }
             ui.label(format!(
                 "T60 (125–4k): {:.2} / {:.2} / {:.2} / {:.2} / {:.2} / {:.2} s",
                 hud.t60_summary[0],
@@ -169,14 +225,25 @@ pub fn hud_ui_system(
 
             // 听者位置与姿态
             let (y, p, r) = player.head_quat_rart.to_ypr_deg();
-            ui.label(format!(
-                "Listener (RART m): [{:.2}, {:.2}, {:.2}]",
-                player.eye_pos_rart[0], player.eye_pos_rart[1], player.eye_pos_rart[2]
-            ));
-            ui.label(format!(
-                "Head YPR: yaw {:+.1}°  pitch {:+.1}°  roll {:+.1}°",
-                y, p, r
-            ));
+            if is_zh {
+                ui.label(format!(
+                    "听者位置 (RART m): [{:.2}, {:.2}, {:.2}]",
+                    player.eye_pos_rart[0], player.eye_pos_rart[1], player.eye_pos_rart[2]
+                ));
+                ui.label(format!(
+                    "头部姿态: 偏航 {:+.1}°  俯仰 {:+.1}°  横滚 {:+.1}°",
+                    y, p, r
+                ));
+            } else {
+                ui.label(format!(
+                    "Listener (RART m): [{:.2}, {:.2}, {:.2}]",
+                    player.eye_pos_rart[0], player.eye_pos_rart[1], player.eye_pos_rart[2]
+                ));
+                ui.label(format!(
+                    "Head YPR: yaw {:+.1}°  pitch {:+.1}°  roll {:+.1}°",
+                    y, p, r
+                ));
+            }
             if let Some(target_pos) = crate::room_pack::sources_centroid_rart(&player.pack.default_sources) {
                 let q_audio = audio
                     .session
@@ -193,21 +260,26 @@ pub fn hud_ui_system(
                     let az = d_head[1].atan2(d_head[0]).to_degrees();
                     let el = d_head[2].clamp(-1.0, 1.0).asin().to_degrees();
                     let fb = if d_head[0] >= 0.15 {
-                        "前 Front"
+                        if is_zh { "前" } else { "Front" }
                     } else if d_head[0] <= -0.15 {
-                        "后 Back"
+                        if is_zh { "后" } else { "Back" }
+                    } else if is_zh {
+                        "侧"
                     } else {
-                        "侧 Side"
+                        "Side"
                     };
                     let lr = if d_head[1] >= 0.15 {
-                        "左 L"
+                        if is_zh { "左" } else { "L" }
                     } else if d_head[1] <= -0.15 {
-                        "右 R"
+                        if is_zh { "右" } else { "R" }
+                    } else if is_zh {
+                        "中"
                     } else {
-                        "中 C"
+                        "C"
                     };
+                    let stage_lbl = if is_zh { "舞台方位" } else { "Stage (Head)" };
                     ui.label(format!(
-                        "Stage (Head): az {:+.1}° el {:+.1}° [{fb}·{lr}] ({dist:.1} m)",
+                        "{stage_lbl}: az {:+.1}° el {:+.1}° [{fb}·{lr}] ({dist:.1} m)",
                         az, el
                     ));
                 }
@@ -216,16 +288,27 @@ pub fn hud_ui_system(
             // 快捷座位切换
             if !player.pack.seats.is_empty() {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Seats (click or press F):").strong());
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "听音座位（点击或按 F 落座）:"
+                    } else {
+                        "Seats (click or press F):"
+                    })
+                    .strong(),
+                );
                 let mut clicked_cmd: Option<Option<usize>> = None;
                 ui.horizontal_wrapped(|ui| {
                     for (idx, seat) in player.pack.seats.iter().enumerate() {
                         let active = player.seated_idx == Some(idx);
-                        if ui.selectable_label(active, &seat.label).clicked() {
+                        if ui.selectable_label(active, seat.display_label(is_zh)).clicked() {
                             clicked_cmd = Some(Some(idx));
                         }
                     }
-                    if player.seated_idx.is_some() && ui.button("Stand up").clicked() {
+                    if player.seated_idx.is_some()
+                        && ui
+                            .button(if is_zh { "起身" } else { "Stand up" })
+                            .clicked()
+                    {
                         clicked_cmd = Some(None);
                     }
                 });
@@ -235,7 +318,14 @@ pub fn hud_ui_system(
             }
 
             ui.separator();
-            ui.label(egui::RichText::new("Real-Time Spatial Audio").strong());
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "实时空间音频"
+                } else {
+                    "Real-Time Spatial Audio"
+                })
+                .strong(),
+            );
             if let Some(err) = audio.init_error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             } else if audio.session.is_some() {
@@ -245,6 +335,10 @@ pub fn hud_ui_system(
                     eng_fs,
                     dev_ch,
                     peak_dbfs,
+                    rms_l_dbfs,
+                    rms_r_dbfs,
+                    ild_db,
+                    audio_yaw_deg,
                     avg_cb_us,
                     max_cb_us,
                     budget_us,
@@ -262,6 +356,10 @@ pub fn hud_ui_system(
                         s.engine_fs(),
                         s.channels(),
                         st.peak_dbfs(),
+                        st.rms_l_dbfs(),
+                        st.rms_r_dbfs(),
+                        st.ild_l_minus_r_db(),
+                        st.active_yaw_deg(),
                         st.avg_callback_us(),
                         st.max_callback_us.load(Ordering::Relaxed),
                         st.last_budget_us.load(Ordering::Relaxed),
@@ -272,23 +370,65 @@ pub fn hud_ui_system(
                         s.last_rebuild_error(),
                     )
                 };
+                let dev_prefix = if is_zh { "设备" } else { "Device" };
                 if (dev_fs - eng_fs).abs() > 1.0 {
                     ui.label(format!(
-                        "Device: {} ({:.0} Hz ← DSP {:.0} Hz, {} ch)",
+                        "{dev_prefix}: {} ({:.0} Hz ← DSP {:.0} Hz, {} ch)",
                         dev_name, dev_fs, eng_fs, dev_ch
                     ));
                 } else {
-                    ui.label(format!("Device: {} ({:.0} Hz, {} ch)", dev_name, dev_fs, dev_ch));
+                    ui.label(format!(
+                        "{dev_prefix}: {} ({:.0} Hz, {} ch)",
+                        dev_name, dev_fs, dev_ch
+                    ));
                 }
-                ui.label(format!("Track: {}", audio.audio_label));
+
+                // 无损试听干声曲目实时热切换（弦乐四重奏 HF ↔ 流行摇滚 LF）
+                if !audio.track_catalog.is_empty() {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "试听曲目 (无损 FLAC):"
+                        } else {
+                            "Source Track (Lossless FLAC):"
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    let mut picked_track: Option<usize> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, tr) in audio.track_catalog.iter().enumerate() {
+                            let active = idx == audio.active_track_idx;
+                            if ui.selectable_label(active, tr.display_label(is_zh)).clicked() {
+                                picked_track = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(idx) = picked_track {
+                        audio.select_track(idx);
+                    }
+                } else {
+                    ui.label(format!(
+                        "{}: {}",
+                        if is_zh { "曲目" } else { "Track" },
+                        audio.audio_label
+                    ));
+                }
 
                 ui.horizontal(|ui| {
-                    let btn_label = if audio.playing { "Pause (Space)" } else { "Play (Space)" };
+                    let btn_label = match (audio.playing, is_zh) {
+                        (true, true) => "暂停 (Space)",
+                        (false, true) => "播放 (Space)",
+                        (true, false) => "Pause (Space)",
+                        (false, false) => "Play (Space)",
+                    };
                     if ui.button(btn_label).clicked() {
                         let next = !audio.playing;
                         audio.set_playing(next);
                     }
-                    if ui.button("Recenter (R)").clicked() {
+                    if ui
+                        .button(if is_zh { "朝向舞台 (R)" } else { "Recenter (R)" })
+                        .clicked()
+                    {
                         if let Some(target) =
                             crate::room_pack::sources_centroid_rart(&player.pack.default_sources)
                         {
@@ -300,16 +440,35 @@ pub fn hud_ui_system(
                             player.pitch_rad = 0.0;
                         }
                     }
-                    if ui.button("Reset Peak").clicked() {
+                    if ui
+                        .button(if is_zh { "重置峰值" } else { "Reset Peak" })
+                        .clicked()
+                    {
                         if let Some(s) = &audio.session {
                             s.stats().reset_perf_peaks();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if is_zh { "声道自检:" } else { "Channel Check:" });
+                    if ui.button("Ping L (Ch0)").clicked() {
+                        if let Some(s) = &audio.session {
+                            s.trigger_channel_ping(false);
+                        }
+                    }
+                    if ui.button("Ping R (Ch1)").clicked() {
+                        if let Some(s) = &audio.session {
+                            s.trigger_channel_ping(true);
                         }
                     }
                 });
 
                 let mut gain = audio.master_gain_db;
                 if ui
-                    .add(egui::Slider::new(&mut gain, -36.0..=6.0).text("Gain (dB)"))
+                    .add(
+                        egui::Slider::new(&mut gain, -36.0..=6.0)
+                            .text(if is_zh { "主增益 (dB)" } else { "Gain (dB)" }),
+                    )
                     .changed()
                 {
                     audio.set_master_gain_db(gain);
@@ -329,6 +488,17 @@ pub fn hud_ui_system(
                         cpu_pct, avg_cb_us, max_cb_us, budget_us, xruns
                     ),
                 );
+                let ild_side = if ild_db > 0.8 {
+                    "← L"
+                } else if ild_db < -0.8 {
+                    "→ R"
+                } else {
+                    "· C"
+                };
+                ui.label(format!(
+                    "RT Yaw: {:+.1}° | Out L/R: {:.1}/{:.1} dBFS (ILD {:+.1} dB {})",
+                    audio_yaw_deg, rms_l_dbfs, rms_r_dbfs, ild_db, ild_side
+                ));
                 ui.label(format!(
                     "Peak: {:.1} dBFS  |  Rebuild: {:.1} ms  |  Swaps: {}",
                     peak_dbfs, rebuild_ms, swaps,
@@ -341,13 +511,18 @@ pub fn hud_ui_system(
             if !audio.speaker_catalog.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("Speakers & Directivity (实测音箱建模 + 指向性):").strong(),
+                    egui::RichText::new(if is_zh {
+                        "音箱建模与实测指向性:"
+                    } else {
+                        "Speakers & Measured Directivity:"
+                    })
+                    .strong(),
                 );
                 let mut picked_speaker: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
                     for (idx, spk) in audio.speaker_catalog.iter().enumerate() {
                         let active = idx == audio.active_speaker_idx;
-                        if ui.selectable_label(active, &spk.label).clicked() {
+                        if ui.selectable_label(active, spk.display_label(is_zh)).clicked() {
                             picked_speaker = Some(idx);
                         }
                     }
@@ -369,6 +544,18 @@ pub fn hud_ui_system(
                         .small()
                         .color(egui::Color32::from_rgb(160, 210, 255)),
                     );
+                    let preamp_db = spk.visual_kind.relative_preamp_db();
+                    let spec_txt = spk.visual_kind.power_spec_summary(is_zh);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {:+.1} dB  ({})",
+                            if is_zh { "功率前级" } else { "Power Preamp" },
+                            preamp_db,
+                            spec_txt,
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(251, 191, 36)),
+                    );
                     if is_l100 {
                         let mut next_grille = audio.grille_style;
                         ui.horizontal_wrapped(|ui| {
@@ -377,7 +564,7 @@ pub fn hud_ui_system(
                                 crate::speakers::GrilleStyle::OrangeQuadrex,
                                 crate::speakers::GrilleStyle::BlackQuadrex,
                             ] {
-                                if ui.selectable_label(next_grille == g, g.label()).clicked() {
+                                if ui.selectable_label(next_grille == g, g.label(is_zh)).clicked() {
                                     next_grille = g;
                                 }
                             }
@@ -389,10 +576,17 @@ pub fn hud_ui_system(
                     if is_line_array {
                         ui.add_space(3.0);
                         ui.label(
-                            egui::RichText::new(format!(
-                                "线阵分频 & PEQ DSP（超低声程对齐延迟 {:.2} ms）:",
-                                audio.last_sub_delay_ms
-                            ))
+                            egui::RichText::new(if is_zh {
+                                format!(
+                                    "线阵分频与 PEQ DSP（超低声程对齐延迟 {:.2} ms）:",
+                                    audio.last_sub_delay_ms
+                                )
+                            } else {
+                                format!(
+                                    "Line Array Crossover & PEQ (Sub Align Delay {:.2} ms):",
+                                    audio.last_sub_delay_ms
+                                )
+                            })
                             .small()
                             .strong()
                             .color(egui::Color32::from_rgb(134, 239, 172)),
@@ -401,30 +595,54 @@ pub fn hud_ui_system(
                         let mut xover = audio.crossover_hz;
                         let mut sub_trim = audio.sub_trim_db;
                         let mut hf_air = audio.hf_air_db;
+                        let mut trim_h = audio.array_trim_height_m;
                         ui.horizontal_wrapped(|ui| {
                             for m in [
                                 crate::speakers::SubCardioidMode::Cardioid,
                                 crate::speakers::SubCardioidMode::Standard,
                             ] {
-                                if ui.selectable_label(sub_mode == m, m.label()).clicked() {
+                                if ui.selectable_label(sub_mode == m, m.label(is_zh)).clicked() {
                                     sub_mode = m;
                                 }
                             }
                         });
-                        let c1 = ui
-                            .add(egui::Slider::new(&mut xover, 60.0..=120.0).text("LR4 分频 (Hz)"))
-                            .changed();
-                        let c2 = ui
-                            .add(egui::Slider::new(&mut sub_trim, -6.0..=9.0).text("超低 Sub (dB)"))
-                            .changed();
-                        let c3 = ui
+                        let c0 = ui
                             .add(
-                                egui::Slider::new(&mut hf_air, -4.0..=6.0)
-                                    .text("高频空气 PEQ (dB)"),
+                                egui::Slider::new(
+                                    &mut trim_h,
+                                    crate::audio::LINE_ARRAY_MIN_TRIM_HEIGHT_M
+                                        ..=crate::audio::LINE_ARRAY_MAX_TRIM_HEIGHT_M,
+                                )
+                                .text(if is_zh {
+                                    "吊装高度 Trim (m)"
+                                } else {
+                                    "Trim Height (m)"
+                                }),
                             )
                             .changed();
-                        if sub_mode != audio.sub_cardioid_mode || c1 || c2 || c3 {
-                            audio.set_line_array_dsp(sub_mode, xover, sub_trim, hf_air);
+                        let c1 = ui
+                            .add(egui::Slider::new(&mut xover, 60.0..=120.0).text(if is_zh {
+                                "LR4 分频 (Hz)"
+                            } else {
+                                "LR4 Crossover (Hz)"
+                            }))
+                            .changed();
+                        let c2 = ui
+                            .add(egui::Slider::new(&mut sub_trim, -6.0..=9.0).text(if is_zh {
+                                "超低增益 Sub (dB)"
+                            } else {
+                                "Sub Trim (dB)"
+                            }))
+                            .changed();
+                        let c3 = ui
+                            .add(egui::Slider::new(&mut hf_air, -4.0..=6.0).text(if is_zh {
+                                "高频空气 PEQ (dB)"
+                            } else {
+                                "HF Air PEQ (dB)"
+                            }))
+                            .changed();
+                        if sub_mode != audio.sub_cardioid_mode || c0 || c1 || c2 || c3 {
+                            audio.set_line_array_dsp(sub_mode, xover, sub_trim, hf_air, trim_h);
                         }
                     }
                 }
@@ -435,7 +653,10 @@ pub fn hud_ui_system(
                         crate::speakers::SpeakerLayoutMode::StereoPair,
                         crate::speakers::SpeakerLayoutMode::MonoCenter,
                     ] {
-                        if ui.selectable_label(next_layout == m, m.label()).clicked() {
+                        if ui
+                            .selectable_label(next_layout == m, m.label(is_zh))
+                            .clicked()
+                        {
                             next_layout = m;
                         }
                     }
@@ -448,15 +669,30 @@ pub fn hud_ui_system(
                     let mut sp = audio.stereo_spacing_m;
                     let mut ti = audio.toe_in_deg;
                     let ch_sp = ui
-                        .add(egui::Slider::new(&mut sp, 1.8..=13.5).text("箱距 Spacing (m)"))
+                        .add(egui::Slider::new(&mut sp, 1.8..=15.0).text(if is_zh {
+                            "箱距 Spacing (m)"
+                        } else {
+                            "Spacing (m)"
+                        }))
                         .changed();
                     let ch_ti = ui
-                        .add(egui::Slider::new(&mut ti, 0.0..=45.0).text("内拗 Toe-in (°)"))
+                        .add(egui::Slider::new(&mut ti, 0.0..=45.0).text(if is_zh {
+                            "内拗角 Toe-in (°)"
+                        } else {
+                            "Toe-in (°)"
+                        }))
                         .changed();
                     if ch_sp || ch_ti {
                         audio.set_stereo_geometry(sp, ti);
                     }
-                    if ui.small_button("正对皇帝位 (Auto Toe-in → MP1)").clicked() {
+                    if ui
+                        .small_button(if is_zh {
+                            "自动内拗对准皇帝位 (Auto Toe-in → MP1)"
+                        } else {
+                            "Auto Toe-in → Sweet Spot (MP1)"
+                        })
+                        .clicked()
+                    {
                         let target = player
                             .pack
                             .seats
@@ -469,7 +705,14 @@ pub fn hud_ui_system(
             }
 
             ui.separator();
-            ui.label(egui::RichText::new("AR 立体显示 & 画质 (F10 / F11)").strong());
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "AR 立体显示与画质 (F10 / F11)"
+                } else {
+                    "AR Stereo Display & Quality (F10 / F11)"
+                })
+                .strong(),
+            );
             ui.horizontal_wrapped(|ui| {
                 for mode in [StereoMode::Mono, StereoMode::SbsFull, StereoMode::SbsHalf] {
                     if ui
@@ -481,36 +724,60 @@ pub fn hud_ui_system(
                 }
             });
             ui.horizontal(|ui| {
-                let fs_label = if stereo.fullscreen {
-                    "退出全屏 (F11)"
-                } else {
-                    "无边框全屏 (F11)"
+                let fs_label = match (stereo.fullscreen, is_zh) {
+                    (true, true) => "退出全屏 (F11)",
+                    (false, true) => "无边框全屏 (F11)",
+                    (true, false) => "Exit Fullscreen (F11)",
+                    (false, false) => "Borderless Fullscreen (F11)",
                 };
                 if ui.button(fs_label).clicked() {
                     stereo.fullscreen = !stereo.fullscreen;
                 }
             });
             if stereo.mode.is_sbs() {
-                ui.add(egui::Slider::new(&mut stereo.ipd_mm, 55.0..=72.0).text("瞳距 IPD (mm)"));
+                ui.add(egui::Slider::new(&mut stereo.ipd_mm, 55.0..=72.0).text(if is_zh {
+                    "瞳距 IPD (mm)"
+                } else {
+                    "IPD (mm)"
+                }));
                 ui.add(
-                    egui::Slider::new(&mut stereo.focus_dist_m, 1.0..=12.0).text("汇聚距离 (m)"),
+                    egui::Slider::new(&mut stereo.focus_dist_m, 1.0..=12.0).text(if is_zh {
+                        "汇聚距离 (m)"
+                    } else {
+                        "Convergence (m)"
+                    }),
                 );
             }
-            ui.add(egui::Slider::new(&mut stereo.fov_deg, 45.0..=95.0).text("垂直 FOV (°)"));
+            ui.add(
+                egui::Slider::new(&mut stereo.fov_deg, 45.0..=95.0).text(if is_zh {
+                    "垂直 FOV (°)"
+                } else {
+                    "Vertical FOV (°)"
+                }),
+            );
             ui.horizontal_wrapped(|ui| {
-                ui.label("画质:");
+                ui.label(if is_zh { "画质:" } else { "Quality:" });
                 for q in [QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High] {
-                    if ui.selectable_label(stereo.quality == q, q.label()).clicked() {
+                    if ui.selectable_label(stereo.quality == q, q.label(is_zh)).clicked() {
                         stereo.quality = q;
                     }
                 }
             });
 
             ui.separator();
-            ui.checkbox(&mut hud.show_wireframe, "Show Source & Seat Gizmos");
-            ui.small(
-                "WASD: 漫游 · Shift: 微调 · 方向键/右键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD",
+            ui.checkbox(
+                &mut hud.show_wireframe,
+                if is_zh {
+                    "显示声源与座位辅助线"
+                } else {
+                    "Show Source & Seat Gizmos"
+                },
             );
+            ui.small(if is_zh {
+                "WASD: 漫游 · Shift: 微调 · 方向键/右键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD"
+            } else {
+                "WASD: Walk · Shift: Precision · Arrows/RMB: Look · F: Sit · F10: SBS 3D · F11: Fullscreen · H: HUD"
+            });
         });
 }
 
@@ -568,6 +835,26 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn default_ui_lang_is_english_and_labels_stay_pure_english() {
+        assert_eq!(UiLang::default(), UiLang::En);
+        assert!(!UiLang::default().is_zh());
+        let is_zh = false;
+        let samples = [
+            crate::speakers::SubCardioidMode::Cardioid.label(is_zh),
+            crate::speakers::SubCardioidMode::Standard.label(is_zh),
+            crate::speakers::GrilleStyle::Exposed.label(is_zh),
+            crate::speakers::SpeakerLayoutMode::StereoPair.label(is_zh),
+            crate::stereo::QualityPreset::Balanced.label(is_zh),
+        ];
+        for s in samples {
+            assert!(
+                s.chars().all(|c| (c as u32) < 0x4E00),
+                "默认英文模式不应含中文字符: {s}"
+            );
         }
     }
 }

@@ -56,6 +56,40 @@ impl SpeakerVisualKind {
             Self::GenericMonitor => 0.92,
         }
     }
+
+    /// 相对舞台专业线阵列音响组（`0.0 dB` 参考）的真实声功率/灵敏度前级衰减（dB）。
+    ///
+    /// 各实测指向性气球均已按轴向 `0 dB` 归一化，若不加功率前级校准，指向性更宽、摆位更近的小箱子
+    /// （如 L100）反而会向厅堂辐射更多混响能量，产生“小箱比大箱和线阵还响”的失真错觉。
+    /// - **JBL VTX A8×6 + B18×2 舞台线阵**：参考 `0.0 dB`（~139 dB 连续声压级，万瓦级功放群）；
+    /// - **JBL 4367**（94 dB/W · 300 W RMS ≈ 118.8 dB 连续）：`-7.5 dB`；
+    /// - **JBL L100 Classic MKII**（90 dB/W · 200 W RMS ≈ 113.0 dB 连续，较 4367 实测低 5.8 dB）：`-13.5 dB`；
+    /// - **Omni 全向参考球**（DI = 0 dB 全空间辐射）：`-10.0 dB`。
+    pub fn relative_preamp_db(self) -> f64 {
+        match self {
+            Self::JblVtxA8B18LineArray => 0.0,
+            Self::Jbl4367 => -7.5,
+            Self::JblL100ClassicMkii => -13.5,
+            Self::OmniSphere => -10.0,
+            Self::GenericMonitor => -9.0,
+        }
+    }
+
+    /// 供 HUD 展示的功放与灵敏度规格简述。
+    pub fn power_spec_summary(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::JblVtxA8B18LineArray, false) => "6×A8 + 2×B18 PA Rig · Ref 0 dB",
+            (Self::JblVtxA8B18LineArray, true) => "6×A8 + 2×B18 舞台线阵 · 参考 0 dB",
+            (Self::Jbl4367, false) => "94 dB/W · 300 W RMS (~119 dB cont.)",
+            (Self::Jbl4367, true) => "94 dB/W · 300 W 功放 (~119 dB 连续)",
+            (Self::JblL100ClassicMkii, false) => "90 dB/W · 200 W RMS (~113 dB cont.)",
+            (Self::JblL100ClassicMkii, true) => "90 dB/W · 200 W 功放 (~113 dB 连续)",
+            (Self::OmniSphere, false) => "Dodecahedron Ref (DI = 0 dB)",
+            (Self::OmniSphere, true) => "十二面体参考球 (DI = 0 dB)",
+            (Self::GenericMonitor, false) => "Studio Monitor",
+            (Self::GenericMonitor, true) => "监听音箱",
+        }
+    }
 }
 
 /// 线阵超低音堆叠模式（标准双正向 B18 vs 心形 1 正 1 反 B18 Cardioid）。
@@ -66,10 +100,12 @@ pub enum SubCardioidMode {
 }
 
 impl SubCardioidMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "标准双 B18 (Forward)",
-            Self::Cardioid => "心形超低 (B18 Cardioid)",
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Standard, false) => "Standard Dual B18",
+            (Self::Cardioid, false) => "Cardioid B18 Sub",
+            (Self::Standard, true) => "标准双 B18 (Forward)",
+            (Self::Cardioid, true) => "心形超低 (B18 Cardioid)",
         }
     }
 }
@@ -91,11 +127,14 @@ pub enum GrilleStyle {
 }
 
 impl GrilleStyle {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Exposed => "露单元 (裸箱)",
-            Self::OrangeQuadrex => "橘色 Quadrex 网罩",
-            Self::BlackQuadrex => "黑色 Quadrex 网罩",
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Exposed, false) => "Exposed Drivers",
+            (Self::OrangeQuadrex, false) => "Orange Quadrex Grille",
+            (Self::BlackQuadrex, false) => "Black Quadrex Grille",
+            (Self::Exposed, true) => "露单元 (裸箱)",
+            (Self::OrangeQuadrex, true) => "橘色 Quadrex 网罩",
+            (Self::BlackQuadrex, true) => "黑色 Quadrex 网罩",
         }
     }
 }
@@ -110,10 +149,12 @@ pub enum SpeakerLayoutMode {
 }
 
 impl SpeakerLayoutMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::StereoPair => "立体声双箱 (L/R + Toe-in)",
-            Self::MonoCenter => "单声道中置 (Center)",
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::StereoPair, false) => "Stereo Pair (L/R + Toe-in)",
+            (Self::MonoCenter, false) => "Mono Center",
+            (Self::StereoPair, true) => "立体声双箱 (L/R + Toe-in)",
+            (Self::MonoCenter, true) => "单声道中置 (Center)",
         }
     }
 }
@@ -184,8 +225,10 @@ pub fn sync_speaker_props_system(
 
         if let Some(ref glb_path) = model_glb {
             if pl.role == SpeakerRole::FullRange {
-                let scene_handle: Handle<WorldAsset> =
-                    asset_server.load(format!("{}#Scene0", glb_path.display()));
+                let scene_handle: Handle<WorldAsset> = asset_server.load(format!(
+                    "{}#Scene0",
+                    crate::normalize_bevy_asset_path(glb_path)
+                ));
                 commands.spawn((
                     Name::new(root_name),
                     SpeakerPropRoot,
@@ -208,7 +251,8 @@ pub fn sync_speaker_props_system(
 
         match pl.role {
             SpeakerRole::LineArrayTop => {
-                spawn_vtx_a8_hung_array_children(&mut commands, root_id, &mut meshes, &mats);
+                let trim_h = (pl.acoustic_pos_rart[2] - pl.floor_pos_rart[2]) as f32;
+                spawn_vtx_a8_hung_array_children(&mut commands, root_id, &mut meshes, &mats, trim_h);
             }
             SpeakerRole::SubwooferStack => {
                 spawn_vtx_b18_sub_stack_children(
@@ -244,7 +288,14 @@ pub fn sync_speaker_props_system(
                     spawn_jbl_4367_children(&mut commands, root_id, &mut meshes, &mats);
                 }
                 SpeakerVisualKind::JblVtxA8B18LineArray => {
-                    spawn_vtx_a8_hung_array_children(&mut commands, root_id, &mut meshes, &mats);
+                    let trim_h = (pl.acoustic_pos_rart[2] - pl.floor_pos_rart[2]) as f32;
+                    spawn_vtx_a8_hung_array_children(
+                        &mut commands,
+                        root_id,
+                        &mut meshes,
+                        &mats,
+                        trim_h,
+                    );
                 }
                 SpeakerVisualKind::GenericMonitor => {
                     spawn_generic_monitor_children(&mut commands, root_id, &mut meshes, &mats);
@@ -989,16 +1040,19 @@ fn spawn_vtx_a8_hung_array_children(
     root: Entity,
     meshes: &mut Assets<Mesh>,
     mats: &SpeakerMaterials,
+    trim_height_m: f32,
 ) {
     let w = 0.762f32;
     let h = 0.220f32; // 箱体垂直净高（支点间距 0.227 m，留 7 mm 机械缝隙防重叠）
     let d = 0.379f32;
     let pivot_step = 0.227f32;
-    let bumper_y = 3.98f32;
     let roof_y = 8.40f32;
+    // 默认最低吊装高度 3.25 m 时 bumper_y = 3.98 m（与 6 箱 J 曲线声学中心精确对齐），
+    // 上调吊装高度滑块时整串线阵与电动葫芦同步抬升、顶部钢索随距顶棚净空自适应伸缩。
+    let bumper_y = (trim_height_m + 0.73).clamp(3.98, roof_y - 0.45);
 
     // ── ① 顶部双钢索吊装链（从 A8 BP 吊挂架直达音乐厅天花板钢梁）
-    let chain_h = (roof_y - bumper_y).max(1.0);
+    let chain_h = (roof_y - bumper_y).max(0.25);
     let chain_mesh = meshes.add(Cylinder::new(0.011, chain_h));
     let motor_mesh = meshes.add(Cuboid::new(0.16, 0.24, 0.14));
     for sz in [-0.26f32, 0.26] {

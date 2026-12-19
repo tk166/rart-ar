@@ -54,10 +54,23 @@ impl Default for SpawnSpec {
 pub struct SeatSpec {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub label_en: Option<String>,
     /// 座位基准位置（RART Z-up，米，地面高度处；坐下后眼高 = `z + eye_height_seated_m`）。
     pub pos_rart: [f64; 3],
     /// 落座后面向舞台的偏航角（度，RART `+Z`）。
     pub facing_yaw_deg: f64,
+}
+
+impl SeatSpec {
+    /// 返回与当前界面语言对应的座位名称（英文模式下优先使用 `label_en`）。
+    pub fn display_label(&self, is_zh: bool) -> &str {
+        if is_zh {
+            &self.label
+        } else {
+            self.label_en.as_deref().unwrap_or(&self.label)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +290,7 @@ impl LoadedRoom {
             seats: vec![SeatSpec {
                 id: "seat_default".into(),
                 label: "参考听音位 (MP1)".into(),
+                label_en: Some("Reference Seat (MP1)".into()),
                 pos_rart: spawn_pos,
                 facing_yaw_deg: yaw_deg,
             }],

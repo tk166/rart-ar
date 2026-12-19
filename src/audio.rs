@@ -29,7 +29,8 @@ use crate::speakers::{
 /// 可选实测音箱指向性条目（来自 `assets/speakers/` 自动发现或 `room_pack.json` / `--speaker`）。
 #[derive(Clone)]
 pub struct SpeakerEntry {
-    pub label: String,
+    pub label_en: String,
+    pub label_zh: String,
     pub canonical_key: Option<PathBuf>,
     pub directivity: Directivity,
     pub di_db: [f64; 6],
@@ -45,15 +46,51 @@ impl SpeakerEntry {
     pub fn is_line_array_rig(&self) -> bool {
         self.sub_std_directivity.is_some()
     }
+
+    pub fn display_label(&self, is_zh: bool) -> &str {
+        if is_zh {
+            &self.label_zh
+        } else {
+            &self.label_en
+        }
+    }
 }
 
-/// 线阵列实时 DSP 控制台参数（LR4 分频点、超低增益、高频空气感 PEQ、心形超低模式）。
+/// 可热切换的免版权无损测试干声曲目（原生支持 `.flac` 与 `.wav`）。
+#[derive(Clone)]
+pub struct TrackEntry {
+    pub label_en: String,
+    pub label_zh: String,
+    pub canonical_key: Option<PathBuf>,
+    pub stereo: [TrackAudio; 2],
+    pub mono: TrackAudio,
+}
+
+impl TrackEntry {
+    pub fn display_label(&self, is_zh: bool) -> &str {
+        if is_zh {
+            &self.label_zh
+        } else {
+            &self.label_en
+        }
+    }
+}
+
+/// 舞台专业线阵列默认摆位与吊装高度范围（当前默认高度 3.25 m 即为最低吊装高度）。
+pub const LINE_ARRAY_DEFAULT_SPACING_M: f32 = 13.5;
+pub const LINE_ARRAY_DEFAULT_TOE_IN_DEG: f32 = 6.0;
+pub const LINE_ARRAY_MIN_TRIM_HEIGHT_M: f32 = 3.25;
+pub const LINE_ARRAY_MAX_TRIM_HEIGHT_M: f32 = 7.00;
+
+/// 线阵列实时 DSP 与吊装控制台参数（LR4 分频点、超低增益、高频空气感 PEQ、心形超低模式、吊装高度）。
 #[derive(Debug, Clone, Copy)]
 pub struct LineArrayDspParams {
     pub sub_mode: SubCardioidMode,
     pub crossover_hz: f32,
     pub sub_trim_db: f32,
     pub hf_air_db: f32,
+    /// 线阵声学中心距舞台地板的吊装高度（米，最低 `3.25 m`）。
+    pub trim_height_m: f32,
 }
 
 impl Default for LineArrayDspParams {
@@ -63,6 +100,7 @@ impl Default for LineArrayDspParams {
             crossover_hz: 80.0,
             sub_trim_db: 2.0,
             hf_air_db: 1.5,
+            trim_height_m: LINE_ARRAY_MIN_TRIM_HEIGHT_M,
         }
     }
 }
@@ -75,6 +113,8 @@ pub struct AudioBridge {
     pub master_gain_db: f32,
     pub playing: bool,
     pub audio_label: String,
+    pub track_catalog: Vec<TrackEntry>,
+    pub active_track_idx: usize,
     pub speaker_catalog: Vec<SpeakerEntry>,
     pub active_speaker_idx: usize,
     pub layout_mode: SpeakerLayoutMode,
@@ -85,9 +125,13 @@ pub struct AudioBridge {
     pub crossover_hz: f32,
     pub sub_trim_db: f32,
     pub hf_air_db: f32,
+    pub array_trim_height_m: f32,
     pub last_sub_delay_ms: f64,
     pub placements: Vec<SpeakerPlacement>,
     pub visual_revision: u64,
+    /// 常规音箱（L100 / 4367 / Omni）与舞台线阵组各自独立的箱距与内拗角记忆。
+    small_speaker_geometry: (f32, f32),
+    line_array_geometry: (f32, f32),
     bundle: Arc<Bundle>,
     fallback_floor_z: f64,
     stage_anchor_rart: [f64; 3],
@@ -122,8 +166,10 @@ impl AudioBridge {
 
         let (speaker_catalog, active_speaker_idx) = build_speaker_catalog(room, speaker_override);
 
-        let (stage_anchor_rart, stage_fwd_rart, layout_mode, stereo_spacing_m, toe_in_deg, base_gain_db) =
+        let (stage_anchor_rart, stage_fwd_rart, layout_mode, small_spacing_m, small_toe_in_deg, base_gain_db) =
             derive_stage_config(room, fallback_floor_z);
+        let small_speaker_geometry = (small_spacing_m, small_toe_in_deg);
+        let line_array_geometry = (LINE_ARRAY_DEFAULT_SPACING_M, LINE_ARRAY_DEFAULT_TOE_IN_DEG);
         let mp1_target_rart = room
             .pack
             .seats
@@ -131,26 +177,19 @@ impl AudioBridge {
             .map(|s| [s.pos_rart[0], s.pos_rart[1], s.pos_rart[2] + room.pack.eye_height_seated_m])
             .unwrap_or(initial_listener);
 
-        let loaded_audio = load_audio_tracks(room, audio_override);
-        let (base_tracks_stereo, base_track_mono, audio_label, audio_err) = match loaded_audio {
-            Ok(a) => (a.stereo, a.mono, a.label, None),
-            Err(e) => {
-                let fs = 48_000.0;
-                let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
-                (
-                    [TrackAudio::new(l, fs), TrackAudio::new(r, fs)],
-                    TrackAudio::new(m, fs),
-                    "Built-in Stereo Test Pluck (48 kHz)".into(),
-                    Some(e),
-                )
-            }
-        };
-        if let Some(err) = audio_err {
-            eprintln!("[rart-ar audio] 加载干声失败（已回退内置立体声测试音）: {err}");
-        }
+        let (track_catalog, active_track_idx) = build_track_catalog(room, audio_override);
+        let active_track = &track_catalog[active_track_idx];
+        let base_tracks_stereo = active_track.stereo.clone();
+        let base_track_mono = active_track.mono.clone();
+        let audio_label = active_track.label_en.clone();
 
         let dsp_params = LineArrayDspParams::default();
         let active_spk = &speaker_catalog[active_speaker_idx];
+        let (stereo_spacing_m, toe_in_deg) = if active_spk.is_line_array_rig() {
+            line_array_geometry
+        } else {
+            small_speaker_geometry
+        };
         let stage = compute_stage_placements(
             &room.bundle,
             fallback_floor_z,
@@ -182,6 +221,8 @@ impl AudioBridge {
             master_gain_db: gain_db,
             playing: false,
             audio_label,
+            track_catalog,
+            active_track_idx,
             speaker_catalog,
             active_speaker_idx,
             layout_mode,
@@ -192,9 +233,12 @@ impl AudioBridge {
             crossover_hz: dsp_params.crossover_hz,
             sub_trim_db: dsp_params.sub_trim_db,
             hf_air_db: dsp_params.hf_air_db,
+            array_trim_height_m: dsp_params.trim_height_m,
             last_sub_delay_ms: stage.sub_delay_ms,
             placements: stage.placements,
             visual_revision: 1,
+            small_speaker_geometry,
+            line_array_geometry,
             bundle: Arc::clone(&room.bundle),
             fallback_floor_z,
             stage_anchor_rart,
@@ -213,7 +257,7 @@ impl AudioBridge {
         };
 
         if no_audio {
-            bridge.init_error = Some("已通过 --no-audio 禁用音频输出".into());
+            bridge.init_error = Some("Audio disabled via --no-audio".into());
             bridge.audio_label = "Muted (--no-audio)".into();
             return bridge;
         }
@@ -259,12 +303,58 @@ impl AudioBridge {
         self.speaker_catalog.get(self.active_speaker_idx)
     }
 
+    /// 实时无缝热切换试听干声曲目（弦乐四重奏 HF ↔ 流行摇滚律动 LF）。
+    pub fn select_track(&mut self, idx: usize) {
+        if idx >= self.track_catalog.len() || idx == self.active_track_idx {
+            return;
+        }
+        self.active_track_idx = idx;
+        let entry = &self.track_catalog[idx];
+        self.base_tracks_stereo = entry.stereo.clone();
+        self.base_track_mono = entry.mono.clone();
+        self.audio_label = entry.label_en.clone();
+        let is_line_array = self
+            .active_speaker()
+            .map(|s| s.is_line_array_rig())
+            .unwrap_or(false);
+        if let Some(s) = &self.session {
+            let active_tracks = build_tracks_for_stage(
+                self.layout_mode,
+                is_line_array,
+                &self.base_tracks_stereo,
+                &self.base_track_mono,
+            );
+            let _ = s.request_tracks_update(active_tracks);
+        }
+    }
+
     /// 实时切换音箱实测指向性与舞台 3D 建模（全向球 ↔ JBL L100 ↔ JBL 4367 ↔ VTX A8+B18 线阵组）。
+    /// 在小箱子与舞台线阵组之间切换时，自动应用各自独立的默认/已调箱距与内拗角。
     pub fn select_speaker(&mut self, idx: usize) {
         if idx >= self.speaker_catalog.len() || idx == self.active_speaker_idx {
             return;
         }
+        let was_line_array = self
+            .speaker_catalog
+            .get(self.active_speaker_idx)
+            .map(|s| s.is_line_array_rig())
+            .unwrap_or(false);
+        let will_be_line_array = self.speaker_catalog[idx].is_line_array_rig();
+        if was_line_array {
+            self.line_array_geometry = (self.stereo_spacing_m, self.toe_in_deg);
+        } else {
+            self.small_speaker_geometry = (self.stereo_spacing_m, self.toe_in_deg);
+        }
         self.active_speaker_idx = idx;
+        if was_line_array != will_be_line_array {
+            let (sp, ti) = if will_be_line_array {
+                self.line_array_geometry
+            } else {
+                self.small_speaker_geometry
+            };
+            self.stereo_spacing_m = sp;
+            self.toe_in_deg = ti;
+        }
         self.rebuild_stage_sources(0.100);
     }
 
@@ -279,13 +369,18 @@ impl AudioBridge {
 
     /// 实时调节立体声箱距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步。
     pub fn set_stereo_geometry(&mut self, spacing_m: f32, toe_in_deg: f32) {
-        let sp = spacing_m.clamp(1.5, 14.0);
+        let sp = spacing_m.clamp(1.5, 15.0);
         let ti = toe_in_deg.clamp(0.0, 45.0);
         if (sp - self.stereo_spacing_m).abs() < 1e-3 && (ti - self.toe_in_deg).abs() < 1e-2 {
             return;
         }
         self.stereo_spacing_m = sp;
         self.toe_in_deg = ti;
+        if self.active_speaker().map(|s| s.is_line_array_rig()).unwrap_or(false) {
+            self.line_array_geometry = (sp, ti);
+        } else {
+            self.small_speaker_geometry = (sp, ti);
+        }
         self.rebuild_stage_sources(0.080);
     }
 
@@ -308,21 +403,24 @@ impl AudioBridge {
         self.visual_revision = self.visual_revision.wrapping_add(1);
     }
 
-    /// 实时调节线阵列+超低系统的有源分频点、超低增益、高频空气感 PEQ 与心形超低模式。
+    /// 实时调节线阵列+超低系统的有源分频点、超低增益、高频空气感 PEQ、心形超低模式与吊装高度。
     pub fn set_line_array_dsp(
         &mut self,
         sub_mode: SubCardioidMode,
         crossover_hz: f32,
         sub_trim_db: f32,
         hf_air_db: f32,
+        trim_height_m: f32,
     ) {
         let xover = crossover_hz.clamp(55.0, 140.0);
         let trim = sub_trim_db.clamp(-9.0, 12.0);
         let air = hf_air_db.clamp(-6.0, 6.0);
+        let height = trim_height_m.clamp(LINE_ARRAY_MIN_TRIM_HEIGHT_M, LINE_ARRAY_MAX_TRIM_HEIGHT_M);
         let changed = self.sub_cardioid_mode != sub_mode
             || (self.crossover_hz - xover).abs() > 0.2
             || (self.sub_trim_db - trim).abs() > 0.05
-            || (self.hf_air_db - air).abs() > 0.05;
+            || (self.hf_air_db - air).abs() > 0.05
+            || (self.array_trim_height_m - height).abs() > 0.01;
         if !changed {
             return;
         }
@@ -330,6 +428,7 @@ impl AudioBridge {
         self.crossover_hz = xover;
         self.sub_trim_db = trim;
         self.hf_air_db = air;
+        self.array_trim_height_m = height;
         self.rebuild_stage_sources(0.080);
     }
 
@@ -344,6 +443,7 @@ impl AudioBridge {
             crossover_hz: self.crossover_hz,
             sub_trim_db: self.sub_trim_db,
             hf_air_db: self.hf_air_db,
+            trim_height_m: self.array_trim_height_m,
         };
         let stage = compute_stage_placements(
             &self.bundle,
@@ -501,6 +601,7 @@ pub fn compute_stage_placements(
     dsp_params: LineArrayDspParams,
 ) -> ComputedStage {
     let ac_h = active_spk.visual_kind.acoustic_height_m();
+    let effective_gain_db = base_gain_db + active_spk.visual_kind.relative_preamp_db();
     let [fx, fy] = stage_fwd_rart;
     let left_dir = [fy, -fx];
     let right_dir = [-fy, fx];
@@ -561,7 +662,9 @@ pub fn compute_stage_placements(
             delay_ms: 0.0,
             invert_polarity: false,
         };
-        // 1) 上方吊挂线阵（俯角 -11° 将主瓣精确束射至皇帝位 MP1 与后排观众席）
+        // 1) 上方吊挂线阵（按实时吊装高度定位，俯角 -11° 将主瓣精确束射至观众席）
+        let array_ac_h = (dsp_params.trim_height_m as f64)
+            .clamp(LINE_ARRAY_MIN_TRIM_HEIGHT_M as f64, LINE_ARRAY_MAX_TRIM_HEIGHT_M as f64);
         let array_pitch_rad = (-11.0f64).to_radians();
         let (cp, sp) = (array_pitch_rad.cos(), array_pitch_rad.sin());
         let mut floor_zs = Vec::with_capacity(sites.len());
@@ -571,7 +674,7 @@ pub fn compute_stage_placements(
             let fz = floor_z_below(bundle, x, y, stage_anchor_rart[2] + 1.5)
                 .unwrap_or(fallback_floor_z);
             floor_zs.push(fz);
-            let ac_pos = [x, y, fz + ac_h];
+            let ac_pos = [x, y, fz + array_ac_h];
             array_positions.push(ac_pos);
             let aim3 = [aim2[0] * cp, aim2[1] * cp, sp];
             let id = format!("array_{tag}");
@@ -585,7 +688,7 @@ pub fn compute_stage_placements(
             sources.push(Source {
                 name: id,
                 pos: ac_pos,
-                gain_db: base_gain_db,
+                gain_db: effective_gain_db,
             });
             directivities.push((active_spk.directivity.clone(), aim3));
             source_dsp.push(top_dsp.clone());
@@ -613,7 +716,7 @@ pub fn compute_stage_placements(
             sources.push(Source {
                 name: id,
                 pos: sub_pos,
-                gain_db: base_gain_db,
+                gain_db: effective_gain_db,
             });
             directivities.push((sub_dir.clone(), aim3));
             source_dsp.push(SourceDspSpec {
@@ -641,7 +744,7 @@ pub fn compute_stage_placements(
             sources.push(Source {
                 name: id,
                 pos: ac_pos,
-                gain_db: base_gain_db,
+                gain_db: effective_gain_db,
             });
             directivities.push((active_spk.directivity.clone(), aim3));
             source_dsp.push(SourceDspSpec::bypass());
@@ -657,23 +760,32 @@ pub fn compute_stage_placements(
     }
 }
 
-fn format_speaker_label(raw_name: &str) -> String {
+fn format_speaker_labels(raw_name: &str) -> (String, String) {
     match raw_name.to_ascii_lowercase().as_str() {
-        "jbl_l100_classic_mkii" => "JBL L100 Classic MKII".into(),
-        "jbl_4367" => "JBL 4367 (15\"+D2)".into(),
-        "jbl_vtx_a8_b18_array" => "JBL VTX A8×6 + B18×2 线阵".into(),
-        _ => raw_name
-            .replace(['_', '-'], " ")
-            .split_whitespace()
-            .map(|w| {
-                let mut ch = w.chars();
-                match ch.next() {
-                    Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        "jbl_l100_classic_mkii" => (
+            "JBL L100 Classic MKII".into(),
+            "JBL L100 Classic MKII".into(),
+        ),
+        "jbl_4367" => ("JBL 4367 (15\"+D2)".into(), "JBL 4367 (15\"+D2)".into()),
+        "jbl_vtx_a8_b18_array" => (
+            "JBL VTX A8×6 + B18×2 Array".into(),
+            "JBL VTX A8×6 + B18×2 线阵".into(),
+        ),
+        _ => {
+            let nice = raw_name
+                .replace(['_', '-'], " ")
+                .split_whitespace()
+                .map(|w| {
+                    let mut ch = w.chars();
+                    match ch.next() {
+                        Some(c) => c.to_uppercase().collect::<String>() + ch.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (nice.clone(), nice)
+        }
     }
 }
 
@@ -719,8 +831,10 @@ fn load_speaker_entry_from_path(path: &Path) -> Result<SpeakerEntry, String> {
         .unwrap_or(&dir.source);
     let (sub_std, sub_card) = load_optional_sub_directivities(path);
     let di_db = dir.directivity_index_db();
+    let (label_en, label_zh) = format_speaker_labels(stem);
     Ok(SpeakerEntry {
-        label: format_speaker_label(stem),
+        label_en,
+        label_zh,
         canonical_key: canonical_opt(path),
         visual_kind: SpeakerVisualKind::from_name_hint(stem),
         model_glb: find_optional_glb(path),
@@ -736,7 +850,8 @@ fn resolve_directivity_spec(room: &LoadedRoom, raw: &str) -> Result<SpeakerEntry
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("omni") {
         let omni = Directivity::omni();
         return Ok(SpeakerEntry {
-            label: "Omni (全向球 Q=1)".into(),
+            label_en: "Omni (Sphere Q=1)".into(),
+            label_zh: "Omni (全向球 Q=1)".into(),
             canonical_key: None,
             di_db: omni.directivity_index_db(),
             directivity: omni,
@@ -793,7 +908,8 @@ fn build_speaker_catalog(
 ) -> (Vec<SpeakerEntry>, usize) {
     let omni = Directivity::omni();
     let mut catalog = vec![SpeakerEntry {
-        label: "Omni (全向球 Q=1)".into(),
+        label_en: "Omni (Sphere Q=1)".into(),
+        label_zh: "Omni (全向球 Q=1)".into(),
         canonical_key: None,
         di_db: omni.directivity_index_db(),
         directivity: omni,
@@ -907,76 +1023,227 @@ fn resolve_hrtf_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     Err("未找到默认 HRTF 文件，请通过 --hrtf <file.sahrf> 指定".into())
 }
 
-struct LoadedTracks {
-    stereo: [TrackAudio; 2],
-    mono: TrackAudio,
-    label: String,
-}
-
-fn load_audio_tracks(
-    room: &LoadedRoom,
-    audio_override: Option<&Path>,
-) -> Result<LoadedTracks, String> {
-    let candidate = audio_override.map(Path::to_path_buf).or_else(|| {
-        let first_cfg = room
-            .pack
-            .default_sources
-            .first()
-            .and_then(|s| s.audio_file.as_deref())
-            .map(|rel| RoomPack::resolve_path(&room.base_dir, rel));
-        if let Some(ref p) = first_cfg {
-            if p.exists() {
-                return Some(p.clone());
-            }
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if fname.ends_with("_stereo.wav") {
-                    let mono_fallback = p.with_file_name(fname.replace("_stereo.wav", ".wav"));
-                    if mono_fallback.exists() {
-                        return Some(mono_fallback);
-                    }
-                }
-            }
-        }
-        None
-    });
-
-    if let Some(wav_path) = candidate {
-        let bytes = std::fs::read(&wav_path)
-            .map_err(|e| format!("读取干声 WAV {} 失败: {e}", wav_path.display()))?;
-        let wav = rart_spatial::wav::read_wav(&bytes)
-            .map_err(|e| format!("解析干声 WAV {} 失败: {e}", wav_path.display()))?;
-        let fs = wav.fs;
-        let mono_pcm = wav.mono();
-        let fname = wav_path
+fn format_track_labels(path: &Path) -> (String, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
+    let low = stem.to_ascii_lowercase();
+    if low.contains("string_quartet") || low.contains("beethoven") {
+        (
+            "String Quartet · Beethoven Op.18 No.6 (HF)".into(),
+            "弦乐四重奏 · 贝多芬 Op.18 No.6 (高频)".into(),
+        )
+    } else if low.contains("protofunk") || low.contains("pop_rock") {
+        (
+            "Pop-Rock Groove · Protofunk (LF)".into(),
+            "流行摇滚律动 · Protofunk (低频)".into(),
+        )
+    } else {
+        let fname = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("audio.wav");
+            .unwrap_or(stem)
+            .to_string();
+        (fname.clone(), fname)
+    }
+}
+
+/// 原生加载 `.flac`（`claxon` 无损解码）或 `.wav` 立体声/单声道干声文件。
+pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (label_en, label_zh) = format_track_labels(path);
+
+    let (fs, stereo, mono) = if ext == "flac" {
+        let mut reader = claxon::FlacReader::open(path)
+            .map_err(|e| format!("打开 FLAC {} 失败: {e}", path.display()))?;
+        let info = reader.streaminfo();
+        let fs = info.sample_rate as f64;
+        let ch = info.channels as usize;
+        if ch == 0 {
+            return Err(format!("FLAC {} 声道数为 0", path.display()));
+        }
+        let bits = info.bits_per_sample.clamp(8, 32);
+        let scale = 1.0f32 / ((1u64 << (bits - 1)) as f32);
+        let est_frames = info.samples.unwrap_or(0) as usize;
+        let mut left = Vec::with_capacity(est_frames);
+        let mut right = Vec::with_capacity(est_frames);
+        let mut mono_pcm = Vec::with_capacity(est_frames);
+        let mut frame_buf = Vec::with_capacity(ch);
+
+        for sample_res in reader.samples() {
+            let s = sample_res.map_err(|e| format!("解码 FLAC {} 失败: {e}", path.display()))?;
+            frame_buf.push((s as f32) * scale);
+            if frame_buf.len() == ch {
+                if ch >= 2 {
+                    let l = frame_buf[0];
+                    let r = frame_buf[1];
+                    left.push(l);
+                    right.push(r);
+                    mono_pcm.push(0.5 * (l + r));
+                } else {
+                    let m = frame_buf[0];
+                    let d = m * std::f32::consts::FRAC_1_SQRT_2;
+                    left.push(d);
+                    right.push(d);
+                    mono_pcm.push(m);
+                }
+                frame_buf.clear();
+            }
+        }
+        (
+            fs,
+            [TrackAudio::new(left, fs), TrackAudio::new(right, fs)],
+            TrackAudio::new(mono_pcm, fs),
+        )
+    } else {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("读取干声 WAV {} 失败: {e}", path.display()))?;
+        let wav = rart_spatial::wav::read_wav(&bytes)
+            .map_err(|e| format!("解析干声 WAV {} 失败: {e}", path.display()))?;
+        let fs = wav.fs;
+        let mono_pcm = wav.mono();
         if wav.n_ch() >= 2 {
             let left = wav.channels[0].clone();
             let right = wav.channels[1].clone();
-            return Ok(LoadedTracks {
-                stereo: [TrackAudio::new(left, fs), TrackAudio::new(right, fs)],
-                mono: TrackAudio::new(mono_pcm, fs),
-                label: format!("{fname} (Stereo 2ch)"),
-            });
+            (
+                fs,
+                [TrackAudio::new(left, fs), TrackAudio::new(right, fs)],
+                TrackAudio::new(mono_pcm, fs),
+            )
         } else {
             let scale = std::f32::consts::FRAC_1_SQRT_2;
             let dual: Vec<f32> = mono_pcm.iter().map(|&v| v * scale).collect();
-            return Ok(LoadedTracks {
-                stereo: [TrackAudio::new(dual.clone(), fs), TrackAudio::new(dual, fs)],
-                mono: TrackAudio::new(mono_pcm, fs),
-                label: format!("{fname} (Dual-Mono 1ch)"),
-            });
+            (
+                fs,
+                [TrackAudio::new(dual.clone(), fs), TrackAudio::new(dual, fs)],
+                TrackAudio::new(mono_pcm, fs),
+            )
         }
+    };
+
+    if fs <= 0.0 || mono.samples.is_empty() {
+        return Err(format!("干声文件 {} 无有效音频样本", path.display()));
     }
 
-    let fs = 48_000.0;
-    let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
-    Ok(LoadedTracks {
-        stereo: [TrackAudio::new(l, fs), TrackAudio::new(r, fs)],
-        mono: TrackAudio::new(m, fs),
-        label: "Built-in Stereo Test Pluck (48 kHz)".into(),
+    Ok(TrackEntry {
+        label_en,
+        label_zh,
+        canonical_key: canonical_opt(path),
+        stereo,
+        mono,
     })
+}
+
+fn discover_audio_dir(dir_path: &Path, catalog: &mut Vec<TrackEntry>) {
+    let Ok(rd) = std::fs::read_dir(dir_path) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.is_file()
+                && matches!(
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("flac" | "wav")
+                )
+        })
+        .collect();
+    // 优先将弦乐四重奏排在首位，流行摇滚排在次位，其余按文件名排序
+    paths.sort_by_key(|p| {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rank = if name.contains("string_quartet") || name.contains("beethoven") {
+            0
+        } else if name.contains("pop_rock") || name.contains("protofunk") {
+            1
+        } else {
+            2
+        };
+        (rank, name)
+    });
+
+    for path in paths {
+        let canon = canonical_opt(&path);
+        if canon.is_some() && catalog.iter().any(|t| t.canonical_key == canon) {
+            continue;
+        }
+        match load_track_entry_from_path(&path) {
+            Ok(entry) => catalog.push(entry),
+            Err(e) => eprintln!("[rart-ar audio] 跳过曲目 {}: {e}", path.display()),
+        }
+    }
+}
+
+fn build_track_catalog(
+    room: &LoadedRoom,
+    audio_override: Option<&Path>,
+) -> (Vec<TrackEntry>, usize) {
+    let mut catalog = Vec::new();
+    discover_audio_dir(Path::new("assets/audio"), &mut catalog);
+    discover_audio_dir(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/audio"),
+        &mut catalog,
+    );
+
+    let preferred_path = audio_override.map(Path::to_path_buf).or_else(|| {
+        room.pack
+            .default_sources
+            .first()
+            .and_then(|s| s.audio_file.as_deref())
+            .map(|rel| RoomPack::resolve_path(&room.base_dir, rel))
+            .filter(|p| p.exists())
+    });
+
+    let active_idx = if let Some(ref p) = preferred_path {
+        let canon = canonical_opt(p);
+        if let Some(pos) = canon
+            .as_ref()
+            .and_then(|c| catalog.iter().position(|t| t.canonical_key.as_ref() == Some(c)))
+        {
+            pos
+        } else {
+            match load_track_entry_from_path(p) {
+                Ok(entry) => {
+                    let pos = catalog.len();
+                    catalog.push(entry);
+                    pos
+                }
+                Err(e) => {
+                    eprintln!("[rart-ar audio] 加载指定干声 {} 失败: {e}", p.display());
+                    0
+                }
+            }
+        }
+    } else {
+        0
+    };
+
+    if catalog.is_empty() {
+        let fs = 48_000.0;
+        let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
+        catalog.push(TrackEntry {
+            label_en: "Built-in Stereo Test Pluck (48 kHz)".into(),
+            label_zh: "内置立体声测试拨弦 (48 kHz)".into(),
+            canonical_key: None,
+            stereo: [TrackAudio::new(l, fs), TrackAudio::new(r, fs)],
+            mono: TrackAudio::new(m, fs),
+        });
+        return (catalog, 0);
+    }
+
+    let idx = active_idx.min(catalog.len() - 1);
+    (catalog, idx)
 }
 
 fn synth_test_stereo_arpeggio(fs: f64, dur_s: f64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -1116,7 +1383,8 @@ mod tests {
         );
 
         let spk = SpeakerEntry {
-            label: "JBL L100 Classic MKII".into(),
+            label_en: "JBL L100 Classic MKII".into(),
+            label_zh: "JBL L100 Classic MKII".into(),
             canonical_key: None,
             directivity: Directivity::omni(),
             di_db: [0.0; 6],
@@ -1200,5 +1468,116 @@ mod tests {
             "吊挂线阵与落地超低在 MP1 的声程对齐延迟应在 0.3..2.0 ms，实测 {:.3} ms",
             stage.sub_delay_ms
         );
+
+        // 验证 CR4 默认启动即选中舞台线阵组，且线阵默认 13.5m / 6° / 最低吊装高度 3.25m；
+        // 切换小箱子自动回到 9.8m / 30°，升高吊装高度同步抬升声学中心与超低延迟。
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -6.0, true);
+        assert!(
+            bridge.active_speaker().unwrap().is_line_array_rig(),
+            "CR4 默认应启用舞台线阵列音响组"
+        );
+        assert!((bridge.stereo_spacing_m - 13.5).abs() < 1e-3);
+        assert!((bridge.toe_in_deg - 6.0).abs() < 1e-2);
+        assert!((bridge.array_trim_height_m - LINE_ARRAY_MIN_TRIM_HEIGHT_M).abs() < 1e-3);
+        let delay_low = bridge.last_sub_delay_ms;
+        let z_low = bridge.placements[0].acoustic_pos_rart[2];
+        assert!(
+            bridge.placements[0].floor_pos_rart[2].abs() < 0.05,
+            "13.5m 线阵底座仍应稳落舞台平面 z≈0，实测 {:.3}",
+            bridge.placements[0].floor_pos_rart[2]
+        );
+
+        bridge.set_line_array_dsp(
+            bridge.sub_cardioid_mode,
+            bridge.crossover_hz,
+            bridge.sub_trim_db,
+            bridge.hf_air_db,
+            6.0,
+        );
+        assert!((bridge.array_trim_height_m - 6.0).abs() < 1e-3);
+        let z_high = bridge.placements[0].acoustic_pos_rart[2];
+        assert!(
+            (z_high - z_low - (6.0 - LINE_ARRAY_MIN_TRIM_HEIGHT_M) as f64).abs() < 0.02,
+            "吊装高度升高 2.75 m 时线阵声学中心应同步抬升: {z_low:.3} -> {z_high:.3}"
+        );
+        assert!(
+            bridge.last_sub_delay_ms > delay_low + 1.5,
+            "升高吊装高度后超低时间对齐延迟应显著增加: {delay_low:.2} ms -> {:.2} ms",
+            bridge.last_sub_delay_ms
+        );
+
+        // 切到小箱子（非线阵）自动切回小箱子默认 9.8 m / 30°
+        let small_idx = bridge
+            .speaker_catalog
+            .iter()
+            .position(|s| !s.is_line_array_rig() && s.visual_kind == SpeakerVisualKind::JblL100ClassicMkii)
+            .expect("目录应含 JBL L100");
+        let array_idx = bridge.active_speaker_idx;
+        bridge.select_speaker(small_idx);
+        assert!((bridge.stereo_spacing_m - 9.8).abs() < 0.05);
+        assert!((bridge.toe_in_deg - 30.0).abs() < 0.2);
+
+        // 切回舞台线阵组自动恢复 13.5 m / 6°
+        bridge.select_speaker(array_idx);
+        assert!((bridge.stereo_spacing_m - 13.5).abs() < 1e-3);
+        assert!((bridge.toe_in_deg - 6.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn bundled_royalty_free_flac_tracks_decode_and_switch() {
+        let audio_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/audio");
+        let sq = audio_dir.join("string_quartet_beethoven_op18_no6.flac");
+        let pr = audio_dir.join("pop_rock_protofunk.flac");
+        let t1 = load_track_entry_from_path(&sq).expect("应能原生解码弦乐四重奏 FLAC");
+        let t2 = load_track_entry_from_path(&pr).expect("应能原生解码流行摇滚 FLAC");
+        assert!((t1.mono.fs - 48_000.0).abs() < 1.0);
+        assert!((t2.mono.fs - 48_000.0).abs() < 1.0);
+        assert!(t1.stereo[0].samples.len() > 48_000 * 60);
+        assert!(t2.stereo[0].samples.len() > 48_000 * 60);
+        let peak1 = t1.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        let peak2 = t2.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(peak1 > 0.1 && peak1 <= 1.05, "弦乐峰值异常: {peak1}");
+        assert!(peak2 > 0.1 && peak2 <= 1.05, "摇滚峰值异常: {peak2}");
+    }
+
+    #[test]
+    fn speaker_preamp_attenuation_matches_real_power_hierarchy() {
+        let g_vtx = SpeakerVisualKind::JblVtxA8B18LineArray.relative_preamp_db();
+        let g_4367 = SpeakerVisualKind::Jbl4367.relative_preamp_db();
+        let g_l100 = SpeakerVisualKind::JblL100ClassicMkii.relative_preamp_db();
+        let g_omni = SpeakerVisualKind::OmniSphere.relative_preamp_db();
+
+        assert!((g_vtx - 0.0).abs() < 1e-9, "舞台线阵列应为 0 dB 参考基准");
+        assert!(g_vtx > g_4367 && g_4367 > g_l100, "前级电平必须满足 VTX > 4367 > L100");
+        assert!(g_vtx > g_omni, "全向测量球应相对线阵衰减");
+        // JBL 4367 (94 dB/W · 300 W ≈ 118.8 dB) vs L100 (90 dB/W · 200 W ≈ 113.0 dB) 差约 5.8 dB
+        assert!(
+            ((g_4367 - g_l100) - 6.0).abs() < 0.5,
+            "4367 与 L100 的前级差应贴近实测灵敏度+功率差 (~6 dB)，实测 {:.1} dB",
+            g_4367 - g_l100
+        );
+
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        if let Ok(room) = LoadedRoom::load_pack(&pack_path) {
+            let mut bridge = AudioBridge::start(&room, None, None, None, None, -6.0, true);
+            assert!((bridge.scene.sources[0].gain_db - g_vtx).abs() < 1e-6);
+
+            let idx_4367 = bridge
+                .speaker_catalog
+                .iter()
+                .position(|s| s.visual_kind == SpeakerVisualKind::Jbl4367)
+                .expect("目录应含 JBL 4367");
+            let idx_l100 = bridge
+                .speaker_catalog
+                .iter()
+                .position(|s| s.visual_kind == SpeakerVisualKind::JblL100ClassicMkii)
+                .expect("目录应含 JBL L100");
+
+            bridge.select_speaker(idx_4367);
+            assert!((bridge.scene.sources[0].gain_db - g_4367).abs() < 1e-6);
+            bridge.select_speaker(idx_l100);
+            assert!((bridge.scene.sources[0].gain_db - g_l100).abs() < 1e-6);
+        }
     }
 }

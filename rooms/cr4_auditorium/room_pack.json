@@ -20,24 +20,28 @@
     {
       "id": "seat_mp1",
       "label": "中央皇帝位 (MP1)",
+      "label_en": "Sweet Spot (MP1)",
       "pos_rart": [8.5, 0.0, -0.139],
       "facing_yaw_deg": 180.0
     },
     {
       "id": "seat_front",
       "label": "前排中座 (Row 2)",
+      "label_en": "Front Center (Row 2)",
       "pos_rart": [5.2, 0.0, -0.473],
       "facing_yaw_deg": 180.0
     },
     {
       "id": "seat_left",
       "label": "左侧近舞台席 (Left)",
+      "label_en": "Stage Left Seat",
       "pos_rart": [7.5, -4.2, -0.240],
       "facing_yaw_deg": 151.0
     },
     {
       "id": "seat_right",
       "label": "右侧偏厅席 (Right)",
+      "label_en": "Stage Right Seat",
       "pos_rart": [7.5, 4.2, -0.240],
       "facing_yaw_deg": 209.0
     }
@@ -45,21 +49,21 @@
   "default_sources": [
     {
       "id": "stage_left",
-      "label": "舞台左声道音箱 (L)",
+      "label": "Stage Left Speaker (L)",
       "pos_rart": [0.0, -4.9, 0.76],
       "aim_rart": [0.866326, 0.499479, 0.0],
-      "directivity": "../../assets/speakers/jbl_l100_classic_mkii",
+      "directivity": "../../assets/speakers/jbl_vtx_a8_b18_array",
       "gain_db": 0.0,
-      "audio_file": "../../../261204-space-audio/assets/hr03_01_stereo.wav"
+      "audio_file": "../../assets/audio/string_quartet_beethoven_op18_no6.flac"
     },
     {
       "id": "stage_right",
-      "label": "舞台右声道音箱 (R)",
+      "label": "Stage Right Speaker (R)",
       "pos_rart": [0.0, 4.9, 0.76],
       "aim_rart": [0.866326, -0.499479, 0.0],
-      "directivity": "../../assets/speakers/jbl_l100_classic_mkii",
+      "directivity": "../../assets/speakers/jbl_vtx_a8_b18_array",
       "gain_db": 0.0,
-      "audio_file": "../../../261204-space-audio/assets/hr03_01_stereo.wav"
+      "audio_file": "../../assets/audio/string_quartet_beethoven_op18_no6.flac"
     }
   ],
   "lighting": {

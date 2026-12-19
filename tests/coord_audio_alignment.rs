@@ -604,4 +604,85 @@ fn profile_cr4_192k_line_array_cpu_budget() {
         "48k->192k 架构下 4 路 VTX 线阵含热切换平均 RT CPU 应 <45%，实测 {cpu_pct:.1}%"
     );
     assert_eq!(xruns, 0, "含漫游与切音箱热切换不应产生任何 Xrun，实测 {xruns}");
+
+    // ── 对比验证 WASM 性能优化档位（1(2) 超低快路径 + 1(3) FOA 早反合流）──
+    let mut eng_native = MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+        &bundle,
+        &cache,
+        &scene,
+        &hrtf,
+        48_000.0,
+        128,
+        &dirs,
+        &dsp,
+        q_init,
+        rart_spatial::RenderProfile::native_full(),
+    )
+    .unwrap();
+    let mut eng_wasm = MultiSourceEngine::new_with_cache_dsp_pose_and_profile(
+        &bundle,
+        &cache,
+        &scene,
+        &hrtf,
+        48_000.0,
+        128,
+        &dirs,
+        &dsp,
+        q_init,
+        rart_spatial::RenderProfile::wasm_optimized(),
+    )
+    .unwrap();
+
+    // 确定性宽带噪声 + 80 Hz 低频混合测试信号
+    let mut st = 0xCAFE_BABEu64;
+    let mut dry = vec![0.0f32; 128];
+    for (k, v) in dry.iter_mut().enumerate() {
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        let noise = ((st.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32;
+        let sub = (2.0 * std::f32::consts::PI * 75.0 * k as f32 / 48_000.0).sin();
+        *v = 0.25 * noise + 0.35 * sub;
+    }
+    let inputs: [&[f32]; 4] = [&dry, &dry, &dry, &dry];
+    let (mut nl, mut nr) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+    let (mut wl, mut wr) = (vec![0.0f32; 128], vec![0.0f32; 128]);
+
+    // 预热
+    for _ in 0..8 {
+        eng_native.render_block_into(&inputs, q_init, &mut nl, &mut nr);
+        eng_wasm.render_block_into(&inputs, q_init, &mut wl, &mut wr);
+    }
+
+    let n_bench = 80usize;
+    let t_n = std::time::Instant::now();
+    let mut e_nat = 0.0f64;
+    for i in 0..n_bench {
+        let qi = RartQuat::from_ypr_deg(180.0 + (i as f64) * 1.5, 0.0, 0.0);
+        eng_native.render_block_into(&inputs, qi, &mut nl, &mut nr);
+        e_nat += nl.iter().zip(&nr).map(|(&a, &b)| (a * a + b * b) as f64).sum::<f64>();
+    }
+    let us_nat = t_n.elapsed().as_micros() as f64 / n_bench as f64;
+
+    let t_w = std::time::Instant::now();
+    let mut e_wasm = 0.0f64;
+    for i in 0..n_bench {
+        let qi = RartQuat::from_ypr_deg(180.0 + (i as f64) * 1.5, 0.0, 0.0);
+        eng_wasm.render_block_into(&inputs, qi, &mut wl, &mut wr);
+        e_wasm += wl.iter().zip(&wr).map(|(&a, &b)| (a * a + b * b) as f64).sum::<f64>();
+    }
+    let us_wasm = t_w.elapsed().as_micros() as f64 / n_bench as f64;
+    let diff_db = (10.0 * (e_wasm / e_nat.max(1e-30)).log10()).abs();
+    println!(
+        "[WASM OPT 1(2)+1(3) BENCH] CR4 4-src Line Array @ 48kHz/128: NativeFull={us_nat:.1} µs/blk vs WasmOpt(1(2)+1(3))={us_wasm:.1} µs/blk ({:.2}× faster) | ΔE={diff_db:.2} dB",
+        us_nat / us_wasm.max(0.1)
+    );
+    assert!(
+        us_wasm < us_nat * 0.75,
+        "WASM 1(2)+1(3) 优化档位耗时应显著低于全逐路基线: wasm={us_wasm:.1} µs vs native={us_nat:.1} µs"
+    );
+    assert!(
+        diff_db < 3.0,
+        "WASM 1(2)+1(3) 优化档位与原生全精度总能量偏差应 <3 dB，实测 {diff_db:.2} dB"
+    );
 }

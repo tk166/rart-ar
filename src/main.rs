@@ -23,7 +23,7 @@ use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryE
 use crate::audio::{sync_audio_system, AudioBridge};
 use crate::coords::rart_to_bevy_vec3;
 use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
-use crate::materials::ProceduralMaterialLibrary;
+use crate::materials::{spawn_wall_signage_murals, ProceduralMaterialLibrary};
 use crate::player::{
     player_look_system, player_move_and_seat_system, spawn_player, spawn_seat_markers, PlayerState,
 };
@@ -34,7 +34,7 @@ use crate::speakers::{sync_speaker_props_system, SpeakerPropsSyncState};
 use crate::stereo::{
     sync_stereo_and_quality_system, QualityPreset, StereoConfig, StereoMode,
 };
-use crate::ui::{hud_ui_system, HudState};
+use crate::ui::{hud_ui_system, HudState, UiLang};
 
 struct CliArgs {
     room: Option<PathBuf>,
@@ -48,6 +48,7 @@ struct CliArgs {
     no_audio: bool,
     stereo_mode: StereoMode,
     fullscreen: bool,
+    monitor: Option<usize>,
     ipd_mm: f32,
     focus_dist_m: f32,
     quality: QualityPreset,
@@ -63,14 +64,27 @@ impl Default for CliArgs {
             audio: None,
             speaker: None,
             device: None,
-            gain_db: -6.0,
+            gain_db: -1.0,
             no_audio: false,
             stereo_mode: StereoMode::Mono,
             fullscreen: false,
+            monitor: None,
             ipd_mm: 63.0,
             focus_dist_m: 3.5,
             quality: QualityPreset::Balanced,
         }
+    }
+}
+
+/// 跨平台规范化 Bevy `AssetServer` 资产路径（修复 Windows 反斜杠 `\` 导致 `AssetPath` 拒绝加载的问题）。
+pub fn normalize_bevy_asset_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if let Some(pos) = raw.find("/assets/") {
+        raw[pos + "/assets/".len()..].to_string()
+    } else if let Some(stripped) = raw.strip_prefix("assets/") {
+        stripped.to_string()
+    } else {
+        raw
     }
 }
 
@@ -84,9 +98,9 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                     "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
                      Usage:\n\
                        rart-ar [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
-                               [--hrtf <x.sahrf>] [--audio <dry.wav>] [--speaker <dir|csv|omni>]\n\
-                               [--device <name>] [--gain-db -6.0] [--no-audio]\n\
-                               [--sbs | --sbs-half] [--fullscreen] [--ipd 63.0] [--focus 3.5]\n\
+                               [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
+                               [--device <name>] [--gain-db -1.0] [--no-audio]\n\
+                               [--sbs | --sbs-half] [--fullscreen] [--monitor <idx>] [--ipd 63.0] [--focus 3.5]\n\
                                [--quality low|balanced|high]\n"
                 );
                 std::process::exit(0);
@@ -114,6 +128,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--sbs" => args.stereo_mode = StereoMode::SbsFull,
             "--sbs-half" => args.stereo_mode = StereoMode::SbsHalf,
             "--fullscreen" => args.fullscreen = true,
+            "--monitor" => {
+                let v = it.next().ok_or("--monitor 缺少显示器编号")?;
+                args.monitor = Some(v.parse::<usize>().map_err(|_| format!("无效 --monitor: {v}"))?);
+            }
             "--ipd" => {
                 let v = it.next().ok_or("--ipd 缺少数值")?;
                 args.ipd_mm = v.parse::<f32>().map_err(|_| format!("无效 --ipd: {v}"))?.clamp(50.0, 78.0);
@@ -186,7 +204,9 @@ fn main() {
     let hud_state = HudState {
         visible: true,
         show_wireframe: true,
-        room_title: format!("{} · {}", loaded_room.pack.name.zh, loaded_room.pack.name.en),
+        lang: UiLang::En,
+        room_title_en: loaded_room.pack.name.en.clone(),
+        room_title_zh: loaded_room.pack.name.zh.clone(),
         room_volume_m3: loaded_room.bundle.topology.volume_m3,
         room_triangles: loaded_room.bundle.geometry.num_triangles(),
         t60_summary,
@@ -198,6 +218,7 @@ fn main() {
     stereo_cfg.focus_dist_m = cli.focus_dist_m;
     stereo_cfg.quality = cli.quality;
     stereo_cfg.fullscreen = cli.fullscreen;
+    stereo_cfg.monitor_index = cli.monitor;
 
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.04, 0.04, 0.05)))
@@ -277,7 +298,7 @@ fn setup_scene_system(
     // 1. 若房间包带有 Blender visual.glb，则加载高精 PBR 模型；否则使用程序化建筑 PBR 材质三件套渲染
     if let Some(glb_path) = &loaded.visual_glb_path {
         let scene_handle: Handle<WorldAsset> =
-            asset_server.load(format!("{}#Scene0", glb_path.display()));
+            asset_server.load(format!("{}#Scene0", normalize_bevy_asset_path(glb_path)));
         commands.spawn((
             Name::new("RoomVisualGlb"),
             WorldAssetRoot(scene_handle),
@@ -306,6 +327,8 @@ fn setup_scene_system(
                 MeshMaterial3d(mat),
             ));
         }
+        // 在左右主侧墙叠加建筑标识超图形（左墙：素材名称；右墙：素材来源与测量标准）
+        spawn_wall_signage_murals(&mut commands, &loaded.bundle, &mut meshes, &mut images, &mut materials);
     }
 
     // 2. Avian3D 静态三角网格碰撞体（直接复用声学网格防穿墙，同时铺一层兜底隐形地面防止网格开放边掉落）
@@ -373,6 +396,25 @@ fn draw_gizmos_system(
             Isometry3d::new(p, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
             0.42,
             col,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_gain_is_minus_one_db_and_asset_paths_normalize_cross_platform() {
+        let args = CliArgs::default();
+        assert!((args.gain_db - (-1.0)).abs() < 1e-6, "默认 Gain 应为 -1.0 dB");
+        assert_eq!(
+            normalize_bevy_asset_path(std::path::Path::new(r"C:\prj\rart-ar\assets\speakers\l100\model.glb")),
+            "speakers/l100/model.glb"
+        );
+        assert_eq!(
+            normalize_bevy_asset_path(std::path::Path::new("assets/speakers/l100/model.glb")),
+            "speakers/l100/model.glb"
         );
     }
 }
