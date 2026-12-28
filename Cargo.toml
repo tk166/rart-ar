@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 # Core RART acoustics (100% pure Rust across macOS / Linux / Windows / WASM)
-rart-core = { path = "../261211-rart-core", default-features = false, features = ["render", "hrtf", "pose", "runtime"] }
+rart-core = { git = "https://github.com/tk166/rart-core.git", branch = "main", default-features = false, features = ["render", "hrtf", "pose", "runtime"] }
 
 # Locked Bevy 0.20 ecosystem (wgpu 30) — cross-platform core features
 bevy = { version = "0.20", default-features = false, features = [
@@ -40,7 +40,7 @@ claxon = "0.4"
 
 # Native desktop targets (macOS / Linux / Windows): enable multi-threading + cpal real-time audio
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rart-spatial = { path = "../261211-rart-spatial", features = ["realtime"] }
+rart-spatial = { git = "https://github.com/tk166/rart-spatial-renderer.git", branch = "main", features = ["realtime"] }
 bevy = { version = "0.20", default-features = false, features = ["multi_threaded"] }
 
 # Linux desktop: support both X11 and native Wayland (HiDPI & AR glasses display)
@@ -49,7 +49,7 @@ bevy = { version = "0.20", default-features = false, features = ["x11", "wayland
 
 # Browser WASM target: pure Rust DSP core with 1(2) Sub-LF + 1(3) FOA enabled by default (no cpal / OS threads)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rart-spatial = { path = "../261211-rart-spatial", default-features = false }
+rart-spatial = { git = "https://github.com/tk166/rart-spatial-renderer.git", branch = "main", default-features = false }
 
 [features]
 default = []
