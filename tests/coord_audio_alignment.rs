@@ -94,20 +94,24 @@ fn band_energy_db(x: &[f32], fs: f64, f_lo: f64, f_hi: f64) -> f64 {
 #[test]
 fn cr4_visual_and_binaural_audio_coordinates_are_strictly_aligned() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let bundle_path = manifest_dir.join("../261204-space-audio/assets/cr4_v2.sabundle");
+    let bundle_path = manifest_dir.join("../rart-showcase/web/assets/cr4_v2.sabundle");
     let hrtf_path =
-        manifest_dir.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
-    let scene_path = manifest_dir.join("../261204-space-audio/assets/cr4_scene.json");
-    if !bundle_path.exists() || !hrtf_path.exists() || !scene_path.exists() {
-        return;
-    }
-
+        manifest_dir.join("../rart-showcase/web/assets/sadie2_d1_az30_el15.sahrf");
     let bundle = Bundle::read(&bundle_path).unwrap();
     let hrtf = Map::from_file(&hrtf_path).unwrap();
-    let scene = Scene::from_json_file(&scene_path).unwrap();
+    // Match audio.rs: MP1 coordinates are at the floor, not the listener’s ears.
+    let pack: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(manifest_dir.join("rooms/cr4_auditorium/room_pack.json")).unwrap(),
+    ).unwrap();
+    let mut listener: [f64; 3] = serde_json::from_value(pack["seats"][0]["pos_rart"].clone()).unwrap();
+    listener[2] += pack["eye_height_seated_m"].as_f64().unwrap();
     let same_scene = Scene {
-        listener: scene.listener,
-        sources: vec![scene.sources[0].clone()],
+        listener,
+        sources: vec![Source {
+            name: "stage_center".into(),
+            pos: [0.0, 0.0, 1.38],
+            gain_db: 0.0,
+        }],
     };
 
     for &fs in &[48_000.0f64, 192_000.0f64] {
@@ -284,11 +288,8 @@ fn real_jbl_speakers_load_and_raise_cr4_row2_drr() {
     assert!(di_l100[5] > 5.0 && di_l100[2] > 4.0, "L100 DI 异常: {di_l100:?}");
     assert!(di_4367[3] > 6.5 && di_4367[5] > 7.5, "4367 DI 异常: {di_4367:?}");
 
-    let bundle_path = manifest.join("../261204-space-audio/assets/cr4_v2.sabundle");
-    let hrtf_path = manifest.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
-    if !bundle_path.exists() || !hrtf_path.exists() {
-        return;
-    }
+    let bundle_path = manifest.join("../rart-showcase/web/assets/cr4_v2.sabundle");
+    let hrtf_path = manifest.join("../rart-showcase/web/assets/sadie2_d1_az30_el15.sahrf");
 
     let bundle = Bundle::read(&bundle_path).expect("read cr4_v2");
     let hrtf = Map::parse(&std::fs::read(&hrtf_path).expect("read hrtf")).expect("parse hrtf");
@@ -428,13 +429,10 @@ fn profile_cr4_192k_line_array_cpu_budget() {
     use std::time::Instant;
 
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let bundle_path = manifest.join("../261204-space-audio/assets/cr4_v2.sabundle");
-    let hrtf_path = manifest.join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf");
+    let bundle_path = manifest.join("../rart-showcase/web/assets/cr4_v2.sabundle");
+    let hrtf_path = manifest.join("../rart-showcase/web/assets/sadie2_d1_az30_el15.sahrf");
     let arr_path = manifest.join("assets/speakers/jbl_vtx_a8_b18_array/directivity.json");
     let sub_path = manifest.join("assets/speakers/jbl_vtx_a8_b18_array/sub_cardioid.json");
-    if !bundle_path.exists() || !hrtf_path.exists() || !arr_path.exists() {
-        return;
-    }
 
     let bundle = Bundle::read(&bundle_path).unwrap();
     let hrtf = Map::parse(&std::fs::read(&hrtf_path).unwrap()).unwrap();

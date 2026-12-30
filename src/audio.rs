@@ -1013,7 +1013,7 @@ fn resolve_hrtf_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     let candidates = [
         PathBuf::from("assets/sadie2_d1_az30_el15.sahrf"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../261211-rart-spatial/tests/assets/sadie2_d1_az30_el15.sahrf"),
+            .join("../rart-showcase/web/assets/sadie2_d1_az30_el15.sahrf"),
     ];
     for c in candidates {
         if c.exists() {

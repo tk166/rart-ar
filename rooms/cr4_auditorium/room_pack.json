@@ -5,7 +5,7 @@
     "zh": "BRAS CR4 大礼堂",
     "en": "BRAS CR4 Auditorium"
   },
-  "acoustics_bundle": "../../../261204-space-audio/assets/cr4_v2.sabundle",
+  "acoustics_bundle": "../../../rart-showcase/web/assets/cr4_v2.sabundle",
   "visual_glb": null,
   "visual_gsplat": null,
   "visual_to_acoustic_offset_m": [0.0, 0.0, 0.0],
