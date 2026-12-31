@@ -20,6 +20,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use rart_core::bundle::Bundle;
 
 use crate::coords::rart_to_bevy_vec3;
+use crate::room_pack::RoomPack;
 
 const TEX_SIZE: usize = 256;
 
@@ -109,6 +110,14 @@ fn resolve_asset_rel(rel: &str) -> Option<PathBuf> {
     let cwd = PathBuf::from(rel);
     if cwd.exists() {
         return Some(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let beside_exe = exe_dir.join(rel);
+            if beside_exe.exists() {
+                return Some(beside_exe);
+            }
+        }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
     if manifest.exists() {
@@ -428,13 +437,19 @@ fn detect_stage_back_wall_plane(bundle: &Bundle) -> Option<([f64; 3], f64)> {
 }
 
 /// 在左右主侧墙与舞台中央后墙生成透明叠加的博物馆级建筑标识超图形（使用 `emissive_texture` 对齐 showcase 锐利观感）。
+/// 仅对 `cr4_auditorium` 房间包启用专属标识贴图，避免在通用 `.sabundle` 房间错贴到无关墙面。
 pub fn spawn_wall_signage_murals(
     commands: &mut Commands,
+    pack: &RoomPack,
     bundle: &Bundle,
     meshes: &mut Assets<Mesh>,
     images: &mut Assets<Image>,
     materials: &mut Assets<StandardMaterial>,
 ) {
+    if !pack.id.eq_ignore_ascii_case("cr4_auditorium") {
+        return;
+    }
+
     if let Some((left_wall, right_wall)) = detect_side_wall_planes(bundle) {
         let specs = [
             (
@@ -491,36 +506,43 @@ pub fn spawn_wall_signage_murals(
     // 舞台中央后墙 RART Native AR 专属徽标贴图（与 showcase 舞台中央贴图同版式同精修猫头）
     if let Some((n, d)) = detect_stage_back_wall_plane(bundle) {
         let rel_tex = "assets/textures/wall_stage_center_native.png";
-        if let Some(tex_path) = resolve_asset_rel(rel_tex) {
-            if let Ok(img) = decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) {
-                let tex_h = images.add(img);
-                let stage_z = crate::room_pack::floor_z_below(bundle, -5.0, 0.0, 2.0).unwrap_or(0.0);
-                let w_m = 2.28f32;
-                let h_m = 3.04f32;
-                let cz = stage_z + 0.52 + (h_m as f64) * 0.5;
-                let cy = 0.0;
-                let x_wall = (d - n[1] * cy - n[2] * cz) / n[0];
-                let proud = 0.038;
-                let center_rart = [x_wall + n[0] * proud, cy + n[1] * proud, cz + n[2] * proud];
-                let mesh = build_wall_signage_mesh(center_rart, n, w_m, h_m);
-                let mat = materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    base_color_texture: Some(tex_h.clone()),
-                    emissive: LinearRgba::rgb(0.42, 0.39, 0.34),
-                    emissive_texture: Some(tex_h),
-                    perceptual_roughness: 0.72,
-                    metallic: 0.08,
-                    alpha_mode: AlphaMode::Blend,
-                    double_sided: false,
-                    ..default()
-                });
-                commands.spawn((
-                    Name::new("WallSignage_StageCenter_Native"),
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(mat),
-                ));
+        let Some(tex_path) = resolve_asset_rel(rel_tex) else {
+            eprintln!("[rart-ar materials] 未找到舞台中央标识贴图: {rel_tex}");
+            return;
+        };
+        let img = match decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) {
+            Ok(img) => img,
+            Err(e) => {
+                eprintln!("[rart-ar materials] 解码舞台中央标识贴图失败: {} ({e})", tex_path.display());
+                return;
             }
-        }
+        };
+        let tex_h = images.add(img);
+        let stage_z = crate::room_pack::floor_z_below(bundle, -5.0, 0.0, 2.0).unwrap_or(0.0);
+        let w_m = 2.28f32;
+        let h_m = 3.04f32;
+        let cz = stage_z + 0.52 + (h_m as f64) * 0.5;
+        let cy = 0.0;
+        let x_wall = (d - n[1] * cy - n[2] * cz) / n[0];
+        let proud = 0.038;
+        let center_rart = [x_wall + n[0] * proud, cy + n[1] * proud, cz + n[2] * proud];
+        let mesh = build_wall_signage_mesh(center_rart, n, w_m, h_m);
+        let mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(tex_h.clone()),
+            emissive: LinearRgba::rgb(0.42, 0.39, 0.34),
+            emissive_texture: Some(tex_h),
+            perceptual_roughness: 0.72,
+            metallic: 0.08,
+            alpha_mode: AlphaMode::Blend,
+            double_sided: false,
+            ..default()
+        });
+        commands.spawn((
+            Name::new("WallSignage_StageCenter_Native"),
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mat),
+        ));
     }
 }
 
@@ -919,6 +941,15 @@ mod tests {
             assert_eq!(img.height(), 1000);
         }
 
+        let stage_mural_rel = "assets/textures/wall_stage_center_native.png";
+        let stage_mural_path =
+            resolve_asset_rel(stage_mural_rel).expect("缺少舞台中央标识贴图");
+        let stage_mural_img =
+            decode_image_file(&stage_mural_path, true, ImageAddressMode::ClampToEdge)
+                .expect("解码舞台中央标识贴图失败");
+        assert_eq!(stage_mural_img.width(), 1200);
+        assert_eq!(stage_mural_img.height(), 1600);
+
         // 若本地存在 CR4 声学包，校验左右墙面平面提取与正视无镜像几何绕序
         let pack_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
@@ -956,6 +987,37 @@ mod tests {
                     "墙面文字读字方向必须与听者右侧一致（零镜像）"
                 );
             }
+
+            // 同步校验舞台中央后墙平面拟合与正视朝向 MP1（无镜像、无穿模）
+            let (sn, sd) =
+                detect_stage_back_wall_plane(&room.bundle).expect("应能自动拟合 CR4 舞台中央声学面板");
+            assert!(sn[0] > 0.90, "舞台背墙法向应指向观众席 +X，实得 {:?}", sn);
+            let stage_z = crate::room_pack::floor_z_below(&room.bundle, -5.0, 0.0, 2.0).unwrap_or(0.0);
+            let cz = stage_z + 0.52 + 1.52;
+            let x_wall = (sd - sn[2] * cz) / sn[0];
+            let c_stage = [x_wall + sn[0] * 0.038, sn[1] * 0.038, cz + sn[2] * 0.038];
+            let smesh = build_wall_signage_mesh(c_stage, sn, 2.28, 3.04);
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(spos)) =
+                smesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!("缺少舞台壁画顶点");
+            };
+            let stl = Vec3::from_array(spos[0]);
+            let str_ = Vec3::from_array(spos[1]);
+            let sbl = Vec3::from_array(spos[3]);
+            let su = (str_ - stl).normalize();
+            let sup = (stl - sbl).normalize();
+            let sface_n = su.cross(sup).normalize();
+            let scenter = 0.25 * (stl + str_ + Vec3::from_array(spos[2]) + sbl);
+            assert!(
+                sface_n.dot((mp1_bevy - scenter).normalize()) > 0.9,
+                "舞台中央壁画正面应严格朝向观众席 MP1"
+            );
+            let sview_right = (-sface_n).cross(Vec3::Y).normalize();
+            assert!(
+                su.dot(sview_right) > 0.999,
+                "舞台中央壁画文字读字方向必须与听者右侧一致（零镜像）"
+            );
         }
     }
 }

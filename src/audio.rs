@@ -149,6 +149,19 @@ pub struct AudioBridge {
     last_perf_log_at: Instant,
 }
 
+/// 主输出增益安全范围（与 HUD 推子一致，上限 +20 dB 配合软限幅/过载指示）。
+pub const MASTER_GAIN_MIN_DB: f32 = -36.0;
+pub const MASTER_GAIN_MAX_DB: f32 = 20.0;
+
+#[inline]
+pub fn clamp_master_gain_db(gain_db: f32) -> f32 {
+    if gain_db.is_finite() {
+        gain_db.clamp(MASTER_GAIN_MIN_DB, MASTER_GAIN_MAX_DB)
+    } else {
+        -1.0
+    }
+}
+
 impl AudioBridge {
     /// 启动实时空间音频会话（找不到 WAV 时自动合成内置立体声测试和弦，保证零依赖即开即响）。
     pub fn start(
@@ -160,6 +173,7 @@ impl AudioBridge {
         gain_db: f32,
         no_audio: bool,
     ) -> Self {
+        let gain_db = clamp_master_gain_db(gain_db);
         let initial_listener = room.pack.initial_scene().listener;
         let (lo, _) = bundle_bbox_rart(&room.bundle);
         let fallback_floor_z = lo[2];
@@ -293,9 +307,10 @@ impl AudioBridge {
     }
 
     pub fn set_master_gain_db(&mut self, gain_db: f32) {
-        self.master_gain_db = gain_db;
+        let clamped = clamp_master_gain_db(gain_db);
+        self.master_gain_db = clamped;
         if let Some(s) = &self.session {
-            s.set_master_gain_db(gain_db);
+            s.set_master_gain_db(clamped);
         }
     }
 
@@ -976,8 +991,14 @@ fn start_session_inner(
             .map_err(|e| format!("解析 HRTF 文件 {} 失败: {e}", hrtf_file.display()))?,
     );
 
-    let init_q = rart_core::pose::math::Quat::from_ypr_deg(room.pack.default_spawn.yaw_deg, 0.0, 0.0);
-    let gain_lin = 10.0f32.powf(gain_db / 20.0);
+    let init_yaw_deg = room
+        .pack
+        .seats
+        .first()
+        .map(|s| s.facing_yaw_deg)
+        .unwrap_or(room.pack.default_spawn.yaw_deg);
+    let init_q = rart_core::pose::math::Quat::from_ypr_deg(init_yaw_deg, 0.0, 0.0);
+    let gain_lin = 10.0f32.powf(clamp_master_gain_db(gain_db) / 20.0);
 
     let session = SpatialSession::start(SpatialSessionConfig {
         device_name,

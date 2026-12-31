@@ -52,6 +52,21 @@ pub struct StageSpotLight;
 #[derive(Component)]
 pub struct StageSpotSecondaryLight;
 
+/// 仅当房间包明确为 `cr4_auditorium` 且几何包围盒与 CR4 世界坐标系匹配时启用专属精调布光，
+/// 避免将 CR4 固定世界坐标灯光错误套用到其他大尺度 `.sabundle` 房间。
+fn is_cr4_bespoke_layout(pack: &RoomPack, lo_rart: [f64; 3], hi_rart: [f64; 3]) -> bool {
+    let len_x = (hi_rart[0] - lo_rart[0]).abs();
+    let span_y = (hi_rart[1] - lo_rart[1]).abs();
+    pack.id.eq_ignore_ascii_case("cr4_auditorium")
+        && len_x > 20.0
+        && span_y > 14.0
+        && hi_rart[2] > 10.5
+        && lo_rart[0] < -4.0
+        && hi_rart[0] > 10.0
+        && lo_rart[1] < -6.0
+        && hi_rart[1] > 6.0
+}
+
 /// 按房间包围盒与主声源位置生成分层音乐厅/室内建筑灯光（对齐 `rart-showcase` 暖金建筑布光，适配室内 `Exposure { ev100: 7.5 }`）。
 pub fn spawn_room_lighting(
     commands: &mut Commands,
@@ -101,9 +116,9 @@ pub fn spawn_room_lighting(
             .looking_at(center_bevy, Vec3::Y),
     ));
 
-    // 3. 舞台左右对称双聚光主灯（与 showcase 对齐，在礼堂内部直接打亮实木舞台、线阵与双箱）
-    let is_cr4_scale = len_x > 20.0 && span_y > 14.0;
-    if is_cr4_scale {
+    // 3. 舞台左右对称双聚光主灯（CR4 使用与 showcase 对齐的精调灯位；其他任意房间按包围盒与声源自适应）
+    let is_cr4_layout = is_cr4_bespoke_layout(pack, lo_rart, hi_rart);
+    if is_cr4_layout {
         let spot_l_pos = Vec3::new(5.0, 10.5, -4.5);
         let spot_l_tgt = Vec3::new(3.5, 0.8, 0.2);
         commands.spawn((
@@ -193,21 +208,33 @@ pub fn spawn_room_lighting(
             ));
         }
     } else {
-        // 通用任意 `.sabundle` 房间自适应布光
+        // 通用任意 `.sabundle` 房间自适应布光（所有灯位严格约束在房间包围盒内部，适配任意原点与层高）
+        let spot_y = (ceiling_y - 0.8).clamp(floor_y + 1.8, (ceiling_y - 0.35).max(floor_y + 1.8));
         if let Some(src0) = pack.default_sources.first() {
-            let src_bevy = rart_to_bevy_vec3(src0.pos_rart);
-            let spot_pos = Vec3::new(
-                src_bevy.x,
-                (ceiling_y - 0.8).max(src_bevy.y + 2.8),
-                src_bevy.z - 2.2,
-            );
+            let src_rart = src0.pos_rart;
+            // 向房间几何中心方向偏移一点作为聚光灯悬吊点，确保位于厅内
+            let dx = center_rart[0] - src_rart[0];
+            let dy = center_rart[1] - src_rart[1];
+            let d = (dx * dx + dy * dy).sqrt();
+            let step = (0.18 * len_x).clamp(1.2, 3.2).min(d * 0.5);
+            let (sx, sy) = if d > 1e-4 {
+                (src_rart[0] + dx / d * step, src_rart[1] + dy / d * step)
+            } else {
+                (src_rart[0], src_rart[1])
+            };
+            let spot_pos = rart_to_bevy_vec3([
+                sx.clamp(lo_rart[0] + 0.5, hi_rart[0] - 0.5),
+                sy.clamp(lo_rart[1] + 0.5, hi_rart[1] - 0.5),
+                spot_y as f64,
+            ]);
+            let src_bevy = rart_to_bevy_vec3(src_rart);
             commands.spawn((
                 Name::new("StageKeySpotLight"),
                 StageSpotLight,
                 SpotLight {
                     color: Color::srgb(1.0, 0.91, 0.76),
                     intensity: 2_600_000.0 * scale,
-                    range: 36.0,
+                    range: (len_x.max(span_y) as f32 * 1.4).clamp(18.0, 48.0),
                     radius: 0.35,
                     inner_angle: 0.36,
                     outer_angle: 0.85,
@@ -222,13 +249,14 @@ pub fn spawn_room_lighting(
             lo_rart[0] + 0.55 * len_x,
             lo_rart[0] + 0.80 * len_x,
         ];
+        let range = (len_x.max(span_y) as f32 * 1.35).clamp(18.0, 46.0);
         for (i, rx) in xs.iter().enumerate() {
             let p = rart_to_bevy_vec3([*rx, center_rart[1], light_y as f64]);
             commands.spawn((
                 Name::new(format!("CeilingCanopyLight_{i}")),
                 PointLight {
                     intensity: 750_000.0 * scale,
-                    range: 36.0,
+                    range,
                     radius: 0.45,
                     color: Color::srgb(1.0, 0.93, 0.82),
                     shadow_maps_enabled: false,
@@ -275,5 +303,38 @@ pub fn sync_quality_lights_system(
     let spot2_sh = stereo.quality.key_dir_shadows();
     for mut l in &mut q_spot2 {
         l.shadow_maps_enabled = spot2_sh;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn bespoke_cr4_lighting_requires_cr4_id_and_matching_bounds() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let cr4_pack = RoomPack::from_json_file(&p).expect("load CR4 pack");
+        assert!(is_cr4_bespoke_layout(
+            &cr4_pack,
+            [-7.5, -10.5, 0.0],
+            [20.5, 10.5, 12.2]
+        ));
+
+        // 同样大尺度但非 CR4 的其他礼堂不得命中 CR4 硬编码世界坐标
+        let mut other_pack = cr4_pack.clone();
+        other_pack.id = "custom_concert_hall".into();
+        assert!(!is_cr4_bespoke_layout(
+            &other_pack,
+            [0.0, 0.0, 0.0],
+            [28.0, 20.0, 12.0]
+        ));
+
+        // 层高不足 10.5 m 时也不得使用 CR4 固定灯位
+        assert!(!is_cr4_bespoke_layout(
+            &cr4_pack,
+            [-7.5, -10.5, 0.0],
+            [20.5, 10.5, 8.0]
+        ));
     }
 }

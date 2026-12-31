@@ -122,7 +122,14 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--device" => args.device = Some(it.next().ok_or("--device 缺少设备名称")?),
             "--gain-db" => {
                 let v = it.next().ok_or("--gain-db 缺少数值")?;
-                args.gain_db = v.parse().map_err(|_| format!("无效 --gain-db: {v}"))?;
+                let parsed: f32 = v.parse().map_err(|_| format!("无效 --gain-db: {v}"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("无效 --gain-db（必须为有限数值）: {v}"));
+                }
+                args.gain_db = parsed.clamp(
+                    crate::audio::MASTER_GAIN_MIN_DB,
+                    crate::audio::MASTER_GAIN_MAX_DB,
+                );
             }
             "--no-audio" => args.no_audio = true,
             "--sbs" => args.stereo_mode = StereoMode::SbsFull,
@@ -210,6 +217,7 @@ fn main() {
         room_volume_m3: loaded_room.bundle.topology.volume_m3,
         room_triangles: loaded_room.bundle.geometry.num_triangles(),
         t60_summary,
+        clipped_baseline: 0,
     };
     let player_state =
         PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
@@ -328,8 +336,15 @@ fn setup_scene_system(
                 MeshMaterial3d(mat),
             ));
         }
-        // 在左右主侧墙叠加建筑标识超图形（左墙：素材名称；右墙：素材来源与测量标准）
-        spawn_wall_signage_murals(&mut commands, &loaded.bundle, &mut meshes, &mut images, &mut materials);
+        // 在左右主侧墙与舞台中央后墙叠加建筑标识超图形（仅针对匹配的 CR4 房间）
+        spawn_wall_signage_murals(
+            &mut commands,
+            &loaded.pack,
+            &loaded.bundle,
+            &mut meshes,
+            &mut images,
+            &mut materials,
+        );
     }
 
     // 2. Avian3D 静态三角网格碰撞体（直接复用声学网格防穿墙，同时铺一层兜底隐形地面防止网格开放边掉落）

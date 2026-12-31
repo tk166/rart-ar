@@ -537,6 +537,342 @@ pub fn floor_z_below(bundle: &Bundle, x: f64, y: f64, max_z: f64) -> Option<f64>
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HorizontalTri {
+    v0: [f64; 3],
+    e1: [f64; 3],
+    e2: [f64; 3],
+    det_xy: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerticalTri {
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64,
+}
+
+/// 预构建的 2D XY 均匀网格索引：将漫游时的台阶地面查询、净空检测与薄墙阻挡检测从每帧 `O(N_tri)` 降至均摊 `O(1)`。
+#[derive(Debug, Clone)]
+pub struct FloorWalkGrid {
+    cell_size: f64,
+    origin_x: f64,
+    origin_y: f64,
+    nx: usize,
+    ny: usize,
+    horiz_tris: Vec<HorizontalTri>,
+    horiz_cells: Vec<Vec<u32>>,
+    vert_tris: Vec<VerticalTri>,
+    vert_cells: Vec<Vec<u32>>,
+}
+
+impl FloorWalkGrid {
+    pub fn build(bundle: &Bundle) -> Self {
+        Self::from_raw_mesh(&bundle.geometry.vertices, &bundle.geometry.triangles)
+    }
+
+    pub fn from_raw_mesh(vertices: &[f32], triangles: &[u32]) -> Self {
+        const CELL_SIZE: f64 = 1.0;
+        let nv = vertices.len() / 3;
+        let nt = triangles.len() / 3;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for i in 0..nv {
+            for k in 0..3 {
+                let v = vertices[i * 3 + k] as f64;
+                if v < lo[k] {
+                    lo[k] = v;
+                }
+                if v > hi[k] {
+                    hi[k] = v;
+                }
+            }
+        }
+        if !lo[0].is_finite() {
+            lo = [0.0; 3];
+            hi = [1.0; 3];
+        }
+        let origin_x = lo[0] - 0.5;
+        let origin_y = lo[1] - 0.5;
+        let nx = (((hi[0] - origin_x + 0.5) / CELL_SIZE).ceil().max(1.0) as usize).min(512);
+        let ny = (((hi[1] - origin_y + 0.5) / CELL_SIZE).ceil().max(1.0) as usize).min(512);
+        let eff_cell_x = ((hi[0] - origin_x + 0.5) / nx as f64).max(CELL_SIZE);
+        let eff_cell_y = ((hi[1] - origin_y + 0.5) / ny as f64).max(CELL_SIZE);
+        let cell_size = eff_cell_x.max(eff_cell_y);
+        let nx = (((hi[0] - origin_x + 0.5) / cell_size).ceil().max(1.0) as usize).min(512);
+        let ny = (((hi[1] - origin_y + 0.5) / cell_size).ceil().max(1.0) as usize).min(512);
+
+        let mut horiz_tris = Vec::new();
+        let mut horiz_cells = vec![Vec::<u32>::new(); nx * ny];
+        let mut vert_tris = Vec::new();
+        let mut vert_cells = vec![Vec::<u32>::new(); nx * ny];
+
+        let cell_range = |v_min: f64, v_max: f64, orig: f64, n: usize| -> (usize, usize) {
+            let lo_i = (((v_min - orig) / cell_size).floor() as isize).clamp(0, n as isize - 1) as usize;
+            let hi_i = (((v_max - orig) / cell_size).floor() as isize).clamp(0, n as isize - 1) as usize;
+            (lo_i, hi_i)
+        };
+
+        for t in 0..nt {
+            let i0 = triangles[t * 3] as usize;
+            let i1 = triangles[t * 3 + 1] as usize;
+            let i2 = triangles[t * 3 + 2] as usize;
+            if i0 >= nv || i1 >= nv || i2 >= nv {
+                continue;
+            }
+            let v0 = [
+                vertices[i0 * 3] as f64,
+                vertices[i0 * 3 + 1] as f64,
+                vertices[i0 * 3 + 2] as f64,
+            ];
+            let v1 = [
+                vertices[i1 * 3] as f64,
+                vertices[i1 * 3 + 1] as f64,
+                vertices[i1 * 3 + 2] as f64,
+            ];
+            let v2 = [
+                vertices[i2 * 3] as f64,
+                vertices[i2 * 3 + 1] as f64,
+                vertices[i2 * 3 + 2] as f64,
+            ];
+            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            let nx_v = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny_v = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz_v = e1[0] * e2[1] - e1[1] * e2[0];
+            let n_len = (nx_v * nx_v + ny_v * ny_v + nz_v * nz_v).sqrt();
+            if n_len < 1e-9 {
+                continue;
+            }
+            let abs_nz = (nz_v / n_len).abs();
+            let min_x = v0[0].min(v1[0]).min(v2[0]);
+            let max_x = v0[0].max(v1[0]).max(v2[0]);
+            let min_y = v0[1].min(v1[1]).min(v2[1]);
+            let max_y = v0[1].max(v1[1]).max(v2[1]);
+            let (ix0, ix1) = cell_range(min_x, max_x, origin_x, nx);
+            let (iy0, iy1) = cell_range(min_y, max_y, origin_y, ny);
+
+            if abs_nz >= 0.35 {
+                let det_xy = e1[0] * e2[1] - e1[1] * e2[0];
+                if det_xy.abs() >= 1e-12 {
+                    let idx = horiz_tris.len() as u32;
+                    horiz_tris.push(HorizontalTri {
+                        v0,
+                        e1,
+                        e2,
+                        det_xy,
+                        min_x,
+                        max_x,
+                        min_y,
+                        max_y,
+                    });
+                    for iy in iy0..=iy1 {
+                        for ix in ix0..=ix1 {
+                            horiz_cells[iy * nx + ix].push(idx);
+                        }
+                    }
+                }
+            }
+            if abs_nz < 0.70 {
+                let min_z = v0[2].min(v1[2]).min(v2[2]);
+                let max_z = v0[2].max(v1[2]).max(v2[2]);
+                let idx = vert_tris.len() as u32;
+                vert_tris.push(VerticalTri {
+                    v0,
+                    v1,
+                    v2,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    min_z,
+                    max_z,
+                });
+                for iy in iy0..=iy1 {
+                    for ix in ix0..=ix1 {
+                        vert_cells[iy * nx + ix].push(idx);
+                    }
+                }
+            }
+        }
+
+        Self {
+            cell_size,
+            origin_x,
+            origin_y,
+            nx,
+            ny,
+            horiz_tris,
+            horiz_cells,
+            vert_tris,
+            vert_cells,
+        }
+    }
+
+    #[inline]
+    fn cell_index(&self, x: f64, y: f64) -> Option<usize> {
+        let ix = ((x - self.origin_x) / self.cell_size).floor() as isize;
+        let iy = ((y - self.origin_y) / self.cell_size).floor() as isize;
+        if ix < 0 || iy < 0 || ix >= self.nx as isize || iy >= self.ny as isize {
+            return None;
+        }
+        Some(iy as usize * self.nx + ix as usize)
+    }
+
+    #[inline]
+    fn eval_horiz_z(tri: &HorizontalTri, x: f64, y: f64) -> Option<f64> {
+        if x < tri.min_x - 1e-6 || x > tri.max_x + 1e-6 || y < tri.min_y - 1e-6 || y > tri.max_y + 1e-6 {
+            return None;
+        }
+        let dx = x - tri.v0[0];
+        let dy = y - tri.v0[1];
+        let u = (dx * tri.e2[1] - dy * tri.e2[0]) / tri.det_xy;
+        let v = (tri.e1[0] * dy - tri.e1[1] * dx) / tri.det_xy;
+        if u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6 {
+            Some(tri.v0[2] + u * tri.e1[2] + v * tri.e2[2])
+        } else {
+            None
+        }
+    }
+
+    /// 均摊 `O(1)` 查询 `(x, y)` 处 `z <= max_z + 0.05` 的最高地面高程（与 `floor_z_below` 语义一致）。
+    pub fn floor_z_below(&self, x: f64, y: f64, max_z: f64) -> Option<f64> {
+        let ci = self.cell_index(x, y)?;
+        let mut best_z = f64::NEG_INFINITY;
+        for &ti in &self.horiz_cells[ci] {
+            let tri = &self.horiz_tris[ti as usize];
+            if let Some(z) = Self::eval_horiz_z(tri, x, y) {
+                if z <= max_z + 0.05 && z > best_z {
+                    best_z = z;
+                }
+            }
+        }
+        best_z.is_finite().then_some(best_z)
+    }
+
+    /// 查询 `(x, y)` 处高于 `min_z` 的最低顶棚/悬挑面高程。
+    pub fn ceiling_z_above(&self, x: f64, y: f64, min_z: f64) -> Option<f64> {
+        let ci = self.cell_index(x, y)?;
+        let mut lowest_z = f64::INFINITY;
+        for &ti in &self.horiz_cells[ci] {
+            let tri = &self.horiz_tris[ti as usize];
+            if let Some(z) = Self::eval_horiz_z(tri, x, y) {
+                if z > min_z + 0.08 && z < lowest_z {
+                    lowest_z = z;
+                }
+            }
+        }
+        lowest_z.is_finite().then_some(lowest_z)
+    }
+
+    /// 校验目标立足点上方是否具备足够站立净空（避免在低矮悬挑下强行抬升穿顶）。
+    pub fn has_headroom(&self, x: f64, y: f64, floor_z: f64, required_h: f64) -> bool {
+        match self.ceiling_z_above(x, y, floor_z) {
+            Some(ceil_z) => ceil_z - floor_z >= required_h,
+            None => true,
+        }
+    }
+
+    /// 检测从 `p0_xy` 到 `p1_xy` 在高度带 `[z_lo, z_hi]` 内是否存在近竖直阻挡面（薄墙/隔板/扶手）。
+    pub fn has_vertical_blocker(&self, p0_xy: [f64; 2], p1_xy: [f64; 2], z_lo: f64, z_hi: f64) -> bool {
+        if z_hi <= z_lo {
+            return false;
+        }
+        let seg_min_x = p0_xy[0].min(p1_xy[0]);
+        let seg_max_x = p0_xy[0].max(p1_xy[0]);
+        let seg_min_y = p0_xy[1].min(p1_xy[1]);
+        let seg_max_y = p0_xy[1].max(p1_xy[1]);
+
+        let ix0 = (((seg_min_x - self.origin_x) / self.cell_size).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let ix1 = (((seg_max_x - self.origin_x) / self.cell_size).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let iy0 = (((seg_min_y - self.origin_y) / self.cell_size).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        let iy1 = (((seg_max_y - self.origin_y) / self.cell_size).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+
+        let span = z_hi - z_lo;
+        let probe_zs = [z_lo + 0.15 * span, z_lo + 0.65 * span];
+        let dir = [p1_xy[0] - p0_xy[0], p1_xy[1] - p0_xy[1], 0.0];
+
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                for &ti in &self.vert_cells[iy * self.nx + ix] {
+                    let tri = &self.vert_tris[ti as usize];
+                    if tri.max_z < z_lo || tri.min_z > z_hi {
+                        continue;
+                    }
+                    if tri.max_x < seg_min_x - 1e-5
+                        || tri.min_x > seg_max_x + 1e-5
+                        || tri.max_y < seg_min_y - 1e-5
+                        || tri.min_y > seg_max_y + 1e-5
+                    {
+                        continue;
+                    }
+                    for &pz in &probe_zs {
+                        if pz < tri.min_z - 1e-5 || pz > tri.max_z + 1e-5 {
+                            continue;
+                        }
+                        let orig = [p0_xy[0], p0_xy[1], pz];
+                        if segment_hits_triangle(orig, dir, tri.v0, tri.v1, tri.v2) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn segment_hits_triangle(
+    orig: [f64; 3],
+    dir: [f64; 3],
+    v0: [f64; 3],
+    v1: [f64; 3],
+    v2: [f64; 3],
+) -> bool {
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+    let p = [
+        dir[1] * e2[2] - dir[2] * e2[1],
+        dir[2] * e2[0] - dir[0] * e2[2],
+        dir[0] * e2[1] - dir[1] * e2[0],
+    ];
+    let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if det.abs() < 1e-12 {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = [orig[0] - v0[0], orig[1] - v0[1], orig[2] - v0[2]];
+    let u = (tvec[0] * p[0] + tvec[1] * p[1] + tvec[2] * p[2]) * inv_det;
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return false;
+    }
+    let q = [
+        tvec[1] * e1[2] - tvec[2] * e1[1],
+        tvec[2] * e1[0] - tvec[0] * e1[2],
+        tvec[0] * e1[1] - tvec[1] * e1[0],
+    ];
+    let v = (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]) * inv_det;
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return false;
+    }
+    let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv_det;
+    (1e-5..=1.0 - 1e-5).contains(&t)
+}
+
 /// 计算默认声源的几何中心（单声源时即声源位置，立体声双箱时为舞台声像中心）。
 pub fn sources_centroid_rart(sources: &[SourceSpec]) -> Option<[f64; 3]> {
     if sources.is_empty() {
@@ -577,6 +913,58 @@ mod tests {
             assert!(total_tris > 100, "CR4 网格三角形数量应 > 100，实际 {total_tris}");
             let (col_v, col_i) = collision_trimesh(&loaded.bundle);
             assert!(!col_v.is_empty() && !col_i.is_empty(), "碰撞网格不应为空");
+
+            // 验证 FloorWalkGrid 与暴力扫描 floor_z_below 在代表点位上完全一致
+            let grid = FloorWalkGrid::build(&loaded.bundle);
+            for (x, y, max_z) in [
+                (8.5, 0.0, 2.0),
+                (-5.0, 0.0, 2.0),
+                (14.0, 0.0, 4.0),
+                (0.0, 0.0, 2.0),
+            ] {
+                let ref_z = floor_z_below(&loaded.bundle, x, y, max_z);
+                let grid_z = grid.floor_z_below(x, y, max_z);
+                match (ref_z, grid_z) {
+                    (Some(a), Some(b)) => assert!((a - b).abs() < 1e-6, "grid({b}) != brute({a}) at ({x},{y})"),
+                    (None, None) => {}
+                    _ => panic!("grid={grid_z:?} != brute={ref_z:?} at ({x},{y})"),
+                }
+            }
         }
+    }
+
+    #[test]
+    fn floor_walk_grid_detects_vertical_wall_blocker_and_low_headroom() {
+        // 构造合成几何：
+        // - 地板 z=0 (x∈[0,4], y∈[-2,2])
+        // - 台阶 z=0.3 (x∈[1.0,4.0], y∈[-2,2])
+        // - x=0.8 处薄隔墙 z∈[0, 2.2]（应阻挡从 x=0.5 跨步到 x=1.2）
+        // - x∈[2.0, 3.0] 处低净空悬挑 z=1.5（净空 1.2m < 1.7m 应拒绝抬升）
+        let vertices = vec![
+            // 0..4: floor z=0
+            0.0f32, -2.0, 0.0, 4.0, -2.0, 0.0, 4.0, 2.0, 0.0, 0.0, 2.0, 0.0,
+            // 4..8: step z=0.3
+            1.0, -2.0, 0.3, 4.0, -2.0, 0.3, 4.0, 2.0, 0.3, 1.0, 2.0, 0.3,
+            // 8..12: thin wall at x=0.8, y∈[-1,1], z∈[0, 2.2]
+            0.8, -1.0, 0.0, 0.8, 1.0, 0.0, 0.8, 1.0, 2.2, 0.8, -1.0, 2.2,
+            // 12..16: low overhang at z=1.5, x∈[2.0, 3.0], y∈[-1,1]
+            2.0, -1.0, 1.5, 3.0, -1.0, 1.5, 3.0, 1.0, 1.5, 2.0, 1.0, 1.5,
+        ];
+        let triangles = vec![
+            0u32, 1, 2, 0, 2, 3,
+            4, 5, 6, 4, 6, 7,
+            8, 9, 10, 8, 10, 11,
+            12, 13, 14, 12, 14, 15,
+        ];
+
+        let grid = FloorWalkGrid::from_raw_mesh(&vertices, &triangles);
+        assert!((grid.floor_z_below(1.2, 0.0, 0.8).unwrap() - 0.3).abs() < 1e-6);
+        // 穿过 x=0.8 薄隔墙应判阻挡
+        assert!(grid.has_vertical_blocker([0.5, 0.0], [1.2, 0.0], 0.38, 1.95));
+        // 绕开隔墙（y=1.5）则无阻挡
+        assert!(!grid.has_vertical_blocker([0.5, 1.5], [1.2, 1.5], 0.38, 1.95));
+        // 低净空区（z=1.5，距台阶 1.2 m < 1.7 m）拒绝抬升，开阔区允许
+        assert!(!grid.has_headroom(2.5, 0.0, 0.3, 1.7));
+        assert!(grid.has_headroom(1.5, 0.0, 0.3, 1.7));
     }
 }

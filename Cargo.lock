@@ -5022,7 +5022,7 @@ dependencies = [
 [[package]]
 name = "rart-spatial"
 version = "0.1.0"
-source = "git+https://github.com/tk166/rart-spatial-renderer.git?branch=main#fc7dac3b57b63b697613738c3dc12db8be09bc95"
+source = "git+https://github.com/tk166/rart-spatial-renderer.git?branch=main#976315d9c9cd090f92b36b9a43a86d0fc1025314"
 dependencies = [
  "cpal",
  "rart-core",

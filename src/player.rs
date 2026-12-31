@@ -1,7 +1,7 @@
 //! 第一人称 `Avian3D` 胶囊体漫游控制器与座位交互系统（`PLAN25 §5.3`）。
 //!
 //! - `W / A / S / D`：按当前水平朝向移动（`Shift` 慢速微调），通过 `Avian3D` 胶囊体防穿墙；
-//! - 鼠标右键拖拽：自由环视（同步驱动相机与 `rart-spatial` 双耳 HRTF）；
+//! - 鼠标左键/右键拖拽：自由环视（同步驱动相机与 `rart-spatial` 双耳 HRTF，HUD 上按下不穿透）；
 //! - `F` 键：靠近任意 `SeatSpec` 座位时 0.35 s 平滑落座（眼高 1.65 m → 1.15 m、锁定重力、面向舞台），
 //!   再按 `F` 或移动 `WASD` 平滑起身；
 //! - `R` 键：快速归零朝向主声源方向。
@@ -22,7 +22,7 @@ use crate::coords::{
     rart_to_bevy_vec3,
 };
 use crate::lighting::interior_fog;
-use crate::room_pack::{floor_z_below, RoomPack};
+use crate::room_pack::{FloorWalkGrid, RoomPack};
 use crate::stereo::{
     LeftEyeCamera, MonoCamera, OffAxisProjection, RightEyeCamera, Scene3dCamera, StereoConfig,
 };
@@ -77,8 +77,10 @@ pub struct PlayerState {
     pub head_quat_rart: RartQuat,
     /// 房间包元数据（用于座位与初始出生点查询）。
     pub pack: RoomPack,
-    /// 可选房间声学几何（用于侧楼梯/看台平滑台阶抬升，避免胶囊体卡台阶）。
-    pub bundle: Option<Arc<Bundle>>,
+    /// 预构建的 2D 台阶/障碍空间索引（用于侧楼梯/看台 O(1) 抬升及薄墙/净空校验）。
+    floor_grid: Option<FloorWalkGrid>,
+    /// 锁存“本次鼠标拖拽是否从 3D 视口内发起”，避免点击/拖拽 HUD 非控件区域穿透旋转镜头。
+    pub look_drag_active: bool,
     /// 标记是否刚完成一次落座/起身（提示音频层立即触发声学更新）。
     pub seat_just_changed: bool,
 }
@@ -113,13 +115,14 @@ impl PlayerState {
             eye_pos_rart,
             head_quat_rart,
             pack,
-            bundle: None,
+            floor_grid: None,
+            look_drag_active: false,
             seat_just_changed: false,
         }
     }
 
     pub fn with_bundle(mut self, bundle: Arc<Bundle>) -> Self {
-        self.bundle = Some(bundle);
+        self.floor_grid = Some(FloorWalkGrid::build(&bundle));
         self
     }
 
@@ -306,7 +309,7 @@ pub fn spawn_seat_markers(
     }
 }
 
-/// 鼠标右键拖拽环视 + 方向键调整偏航/俯仰（`Left/Right` 调 Yaw，`Up/Down` 调 Pitch）+ `R` 键归零。
+/// 鼠标左/右键拖拽环视 + 方向键调整偏航/俯仰（`Left/Right` 调 Yaw，`Up/Down` 调 Pitch）+ `R` 键归零。
 pub fn player_look_system(
     time: Res<Time>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
@@ -316,19 +319,31 @@ pub fn player_look_system(
     mut state: ResMut<PlayerState>,
     mut q_cam: Query<&mut Transform, With<PlayerCamera>>,
 ) {
-    let egui_wants_ptr = contexts
+    let (egui_over_or_wants_ptr, egui_using_ptr, egui_wants_kb) = contexts
         .ctx_mut()
-        .map(|c| c.egui_wants_pointer_input())
-        .unwrap_or(false);
-    let egui_wants_kb = contexts
-        .ctx_mut()
-        .map(|c| c.egui_wants_keyboard_input())
-        .unwrap_or(false);
+        .map(|c| {
+            (
+                c.is_pointer_over_egui() || c.egui_wants_pointer_input(),
+                c.egui_is_using_pointer(),
+                c.egui_wants_keyboard_input(),
+            )
+        })
+        .unwrap_or((false, false, false));
 
-    // 同时支持左键与右键拖拽环视（Mac 触控板与鼠标均友好，悬停在 HUD 上时自动让渡给 egui）
-    if !egui_wants_ptr
-        && (mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right))
-    {
+    let any_look_pressed =
+        mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right);
+    let any_look_just_pressed =
+        mouse_btn.just_pressed(MouseButton::Left) || mouse_btn.just_pressed(MouseButton::Right);
+
+    // 仅当按下瞬时指针不在 HUD/egui 区域内时才开启本次视角拖拽，防止点击/拖过 HUD 空白区穿透旋转 3D 镜头
+    if any_look_just_pressed && !egui_over_or_wants_ptr {
+        state.look_drag_active = true;
+    }
+    if !any_look_pressed || egui_using_ptr {
+        state.look_drag_active = false;
+    }
+
+    if state.look_drag_active {
         let delta = mouse_motion.delta;
         if delta.length_squared() > 0.0 {
             let sens = 0.0036;
@@ -513,15 +528,25 @@ pub fn player_move_and_seat_system(
             linvel.x = v.x;
             linvel.z = v.z;
 
-            // 平滑台阶爬升辅助（对齐 showcase 侧楼梯登顶二层看台体验，防止 Avian3D 胶囊体卡在楼梯竖面）
-            if let Some(bundle) = state.bundle.as_deref() {
+            // 平滑台阶爬升辅助（使用预构建 FloorWalkGrid O(1) 查询，并校验薄墙阻挡与上方站立净空）
+            if let Some(grid) = state.floor_grid.as_ref() {
                 let foot_bevy = body_tf.translation - Vec3::Y * CAPSULE_HALF_HEIGHT;
                 let foot_rart = bevy_to_rart_vec3(foot_bevy);
                 let ahead_bevy = foot_bevy + dir_n * 0.38;
                 let ahead_rart = bevy_to_rart_vec3(ahead_bevy);
-                if let Some(ahead_z) = floor_z_below(bundle, ahead_rart[0], ahead_rart[1], foot_rart[2] + 0.45) {
+                if let Some(ahead_z) = grid.floor_z_below(ahead_rart[0], ahead_rart[1], foot_rart[2] + 0.45) {
                     let step_up = (ahead_z - foot_rart[2]) as f32;
-                    if step_up > 0.03 && step_up <= 0.42 {
+                    let required_headroom = (CAPSULE_HALF_HEIGHT * 2.0 + 0.05) as f64;
+                    if step_up > 0.03
+                        && step_up <= 0.42
+                        && grid.has_headroom(ahead_rart[0], ahead_rart[1], ahead_z, required_headroom)
+                        && !grid.has_vertical_blocker(
+                            [foot_rart[0], foot_rart[1]],
+                            [ahead_rart[0], ahead_rart[1]],
+                            ahead_z + 0.08,
+                            ahead_z + required_headroom,
+                        )
+                    {
                         let target_body_y = ahead_z as f32 + CAPSULE_HALF_HEIGHT + 0.03;
                         let blend = (time.delta_secs() * 14.0).min(1.0);
                         body_tf.translation.y += (target_body_y - body_tf.translation.y) * blend;

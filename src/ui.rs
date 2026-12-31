@@ -92,6 +92,8 @@ pub struct HudState {
     pub room_volume_m3: f64,
     pub room_triangles: usize,
     pub t60_summary: [f64; 6],
+    /// 点击 "Reset Peak" 时记录的过载/限幅样本基线，用于 HUD 增量展示。
+    pub clipped_baseline: u64,
 }
 
 impl HudState {
@@ -347,6 +349,7 @@ pub fn hud_ui_system(
                     budget_us,
                     cpu_pct,
                     xruns,
+                    clipped_total,
                     swaps,
                     rebuild_ms,
                     rebuild_err,
@@ -368,6 +371,7 @@ pub fn hud_ui_system(
                         st.last_budget_us.load(Ordering::Relaxed),
                         st.avg_cpu_load_pct(),
                         st.xruns.load(Ordering::Relaxed),
+                        st.clipped_samples.load(Ordering::Relaxed),
                         st.swaps_completed.load(Ordering::Relaxed),
                         s.last_rebuild_ms(),
                         s.last_rebuild_error(),
@@ -449,6 +453,7 @@ pub fn hud_ui_system(
                     {
                         if let Some(s) = &audio.session {
                             s.stats().reset_perf_peaks();
+                            hud.clipped_baseline = clipped_total;
                         }
                     }
                 });
@@ -502,10 +507,27 @@ pub fn hud_ui_system(
                     "RT Yaw: {:+.1}° | Out L/R: {:.1}/{:.1} dBFS (ILD {:+.1} dB {})",
                     audio_yaw_deg, rms_l_dbfs, rms_r_dbfs, ild_db, ild_side
                 ));
-                ui.label(format!(
-                    "Peak: {:.1} dBFS  |  Rebuild: {:.1} ms  |  Swaps: {}",
-                    peak_dbfs, rebuild_ms, swaps,
-                ));
+                let clipped_since_reset = clipped_total.saturating_sub(hud.clipped_baseline);
+                let clip_tag = if clipped_since_reset > 0 {
+                    format!(
+                        " [{} {}]",
+                        if is_zh { "限幅/过载" } else { "CLIP/LIM" },
+                        clipped_since_reset
+                    )
+                } else {
+                    String::new()
+                };
+                let peak_text = format!(
+                    "Peak: {:.1} dBFS{}  |  Rebuild: {:.1} ms  |  Swaps: {}",
+                    peak_dbfs, clip_tag, rebuild_ms, swaps,
+                );
+                if clipped_since_reset > 0 || peak_dbfs >= -0.1 {
+                    ui.colored_label(egui::Color32::from_rgb(248, 113, 113), peak_text);
+                } else if peak_dbfs >= -1.0 {
+                    ui.colored_label(egui::Color32::from_rgb(251, 191, 36), peak_text);
+                } else {
+                    ui.label(peak_text);
+                }
                 if let Some(err) = rebuild_err {
                     ui.colored_label(egui::Color32::from_rgb(251, 191, 36), err);
                 }
