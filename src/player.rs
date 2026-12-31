@@ -6,12 +6,15 @@
 //!   再按 `F` 或移动 `WASD` 平滑起身；
 //! - `R` 键：快速归零朝向主声源方向。
 
+use std::sync::Arc;
+
 use avian3d::prelude::*;
-use bevy::camera::CameraOutputMode;
+use bevy::camera::{CameraOutputMode, Exposure};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
+use rart_core::bundle::Bundle;
 use rart_core::pose::math::Quat as RartQuat;
 
 use crate::coords::{
@@ -19,7 +22,7 @@ use crate::coords::{
     rart_to_bevy_vec3,
 };
 use crate::lighting::interior_fog;
-use crate::room_pack::RoomPack;
+use crate::room_pack::{floor_z_below, RoomPack};
 use crate::stereo::{
     LeftEyeCamera, MonoCamera, OffAxisProjection, RightEyeCamera, Scene3dCamera, StereoConfig,
 };
@@ -74,36 +77,50 @@ pub struct PlayerState {
     pub head_quat_rart: RartQuat,
     /// 房间包元数据（用于座位与初始出生点查询）。
     pub pack: RoomPack,
+    /// 可选房间声学几何（用于侧楼梯/看台平滑台阶抬升，避免胶囊体卡台阶）。
+    pub bundle: Option<Arc<Bundle>>,
     /// 标记是否刚完成一次落座/起身（提示音频层立即触发声学更新）。
     pub seat_just_changed: bool,
 }
 
 impl PlayerState {
     pub fn from_pack(pack: RoomPack) -> Self {
-        let yaw_rad = pack.default_spawn.yaw_deg.to_radians() as f32;
         let eye_standing_m = pack.eye_height_standing_m as f32;
         let eye_seated_m = pack.eye_height_seated_m as f32;
+        // 与 rart-showcase 一致：若房间配置了听音座位，默认落座于皇帝位 (MP1)，按 WASD 或 F 立即起身漫游
+        let (seated_idx, init_floor, init_yaw_deg, init_eye_h) = if let Some(s0) = pack.seats.first() {
+            (Some(0), s0.pos_rart, s0.facing_yaw_deg, eye_seated_m)
+        } else {
+            (None, pack.default_spawn.pos_rart, pack.default_spawn.yaw_deg, eye_standing_m)
+        };
+        let yaw_rad = init_yaw_deg.to_radians() as f32;
         let eye_pos_rart = [
-            pack.default_spawn.pos_rart[0],
-            pack.default_spawn.pos_rart[1],
-            pack.default_spawn.pos_rart[2] + pack.eye_height_standing_m,
+            init_floor[0],
+            init_floor[1],
+            init_floor[2] + init_eye_h as f64,
         ];
-        let head_quat_rart = RartQuat::from_ypr_deg(pack.default_spawn.yaw_deg, 0.0, 0.0);
+        let head_quat_rart = RartQuat::from_ypr_deg(init_yaw_deg, 0.0, 0.0);
         Self {
             yaw_rad,
             pitch_rad: 0.0,
             eye_standing_m,
             eye_seated_m,
-            current_eye_height_m: eye_standing_m,
-            seated_idx: None,
+            current_eye_height_m: init_eye_h,
+            seated_idx,
             nearest_seat: None,
             transition: None,
             pending_seat_cmd: None,
             eye_pos_rart,
             head_quat_rart,
             pack,
+            bundle: None,
             seat_just_changed: false,
         }
+    }
+
+    pub fn with_bundle(mut self, bundle: Arc<Bundle>) -> Self {
+        self.bundle = Some(bundle);
+        self
     }
 
     /// 玩家脚底坐标 → `PlayerBody` 刚体中心在 Bevy 坐标系下的位置。
@@ -120,13 +137,24 @@ impl PlayerState {
 
 /// 生成玩家胶囊体、头部节点与 Mono / SBS 3D 双目相机树。
 pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &StereoConfig) {
-    let body_pos = PlayerState::body_pos_for_floor_rart(state.pack.default_spawn.pos_rart);
-    let cam_rot = bevy_quat_from_rart_yaw_deg(state.pack.default_spawn.yaw_deg);
-    let cam_local_y = state.local_eye_y(state.eye_standing_m);
+    let (init_floor, init_yaw_deg, init_eye_h, init_rb) = if let Some(idx) = state.seated_idx {
+        if let Some(s) = state.pack.seats.get(idx) {
+            (s.pos_rart, s.facing_yaw_deg, state.eye_seated_m, RigidBody::Kinematic)
+        } else {
+            (state.pack.default_spawn.pos_rart, state.pack.default_spawn.yaw_deg, state.eye_standing_m, RigidBody::Dynamic)
+        }
+    } else {
+        (state.pack.default_spawn.pos_rart, state.pack.default_spawn.yaw_deg, state.eye_standing_m, RigidBody::Dynamic)
+    };
+    let body_pos = PlayerState::body_pos_for_floor_rart(init_floor);
+    let cam_rot = bevy_quat_from_rart_yaw_deg(init_yaw_deg);
+    let cam_local_y = state.local_eye_y(init_eye_h);
     let is_sbs = stereo.mode.is_sbs();
     let half_ipd = (stereo.ipd_mm * 0.001) * 0.5;
     let msaa = stereo.quality.msaa();
     let fog = interior_fog(&state.pack);
+    // 室内音乐厅物理曝光（EV100=7.5，避免 Bevy 默认 BLENDER EV9.7 将室内压暗 2+ 档）
+    let indoor_exposure = Exposure { ev100: 7.5 };
 
     commands
         .spawn((
@@ -134,7 +162,7 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
             PlayerBody,
             Transform::from_translation(body_pos),
             Visibility::default(),
-            RigidBody::Dynamic,
+            init_rb,
             Collider::capsule(CAPSULE_RADIUS, CAPSULE_LENGTH),
             LockedAxes::ROTATION_LOCKED,
             LinearDamping(10.0),
@@ -168,7 +196,8 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                             far: 200.0,
                             ..default()
                         }),
-                        Tonemapping::TonyMcMapface,
+                        indoor_exposure,
+                        Tonemapping::AcesFitted,
                         DebandDither::Enabled,
                         fog.clone(),
                         msaa,
@@ -197,7 +226,8 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                             1.0,
                         )),
                         Transform::from_xyz(-half_ipd, 0.0, 0.0),
-                        Tonemapping::TonyMcMapface,
+                        indoor_exposure,
+                        Tonemapping::AcesFitted,
                         DebandDither::Enabled,
                         fog.clone(),
                         msaa,
@@ -226,7 +256,8 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
                             1.0,
                         )),
                         Transform::from_xyz(half_ipd, 0.0, 0.0),
-                        Tonemapping::TonyMcMapface,
+                        indoor_exposure,
+                        Tonemapping::AcesFitted,
                         DebandDither::Enabled,
                         fog,
                         msaa,
@@ -294,10 +325,13 @@ pub fn player_look_system(
         .map(|c| c.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    if !egui_wants_ptr && mouse_btn.pressed(MouseButton::Right) {
+    // 同时支持左键与右键拖拽环视（Mac 触控板与鼠标均友好，悬停在 HUD 上时自动让渡给 egui）
+    if !egui_wants_ptr
+        && (mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right))
+    {
         let delta = mouse_motion.delta;
         if delta.length_squared() > 0.0 {
-            let sens = 0.0032;
+            let sens = 0.0036;
             state.yaw_rad -= delta.x * sens;
             state.pitch_rad = (state.pitch_rad - delta.y * sens).clamp(-1.45, 1.45);
         }
@@ -469,14 +503,34 @@ pub fn player_move_and_seat_system(
             dir -= right;
         }
         let speed = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-            0.95
+            1.15
         } else {
-            2.8
+            3.2
         };
         if dir.length_squared() > 1e-6 {
-            let v = dir.normalize() * speed;
+            let dir_n = dir.normalize();
+            let v = dir_n * speed;
             linvel.x = v.x;
             linvel.z = v.z;
+
+            // 平滑台阶爬升辅助（对齐 showcase 侧楼梯登顶二层看台体验，防止 Avian3D 胶囊体卡在楼梯竖面）
+            if let Some(bundle) = state.bundle.as_deref() {
+                let foot_bevy = body_tf.translation - Vec3::Y * CAPSULE_HALF_HEIGHT;
+                let foot_rart = bevy_to_rart_vec3(foot_bevy);
+                let ahead_bevy = foot_bevy + dir_n * 0.38;
+                let ahead_rart = bevy_to_rart_vec3(ahead_bevy);
+                if let Some(ahead_z) = floor_z_below(bundle, ahead_rart[0], ahead_rart[1], foot_rart[2] + 0.45) {
+                    let step_up = (ahead_z - foot_rart[2]) as f32;
+                    if step_up > 0.03 && step_up <= 0.42 {
+                        let target_body_y = ahead_z as f32 + CAPSULE_HALF_HEIGHT + 0.03;
+                        let blend = (time.delta_secs() * 14.0).min(1.0);
+                        body_tf.translation.y += (target_body_y - body_tf.translation.y) * blend;
+                        if linvel.y < 0.0 {
+                            linvel.y = 0.0;
+                        }
+                    }
+                }
+            }
         } else {
             linvel.x *= 0.75;
             linvel.z *= 0.75;

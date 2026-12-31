@@ -211,7 +211,8 @@ fn main() {
         room_triangles: loaded_room.bundle.geometry.num_triangles(),
         t60_summary,
     };
-    let player_state = PlayerState::from_pack(loaded_room.pack.clone());
+    let player_state =
+        PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
     let mut stereo_cfg = StereoConfig::default();
     stereo_cfg.mode = cli.stereo_mode;
     stereo_cfg.ipd_mm = cli.ipd_mm;

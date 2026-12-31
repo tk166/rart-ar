@@ -342,9 +342,10 @@ pub fn build_wall_signage_mesh(
 ) -> Mesh {
     let c = rart_to_bevy_vec3(center_rart);
     let n = rart_to_bevy_vec3(inward_normal_rart).normalize_or(Vec3::X);
-    let up = Vec3::Y;
-    // 听者面对墙面（视线 = -n）时，屏幕向右读字方向为 (-n) × up = up × n
-    let right = up.cross(n).normalize_or(Vec3::Z);
+    // 听者面对墙面（视线 = -n）时，屏幕向右读字方向为 (-n) × Y = Y × n；
+    // 切平面向上方向严格取 n × right（使倾斜声学面板上下整幅贴合，不再穿模埋掉半截！）
+    let right = Vec3::Y.cross(n).normalize_or(Vec3::Z);
+    let up = n.cross(right).normalize_or(Vec3::Y);
     let hw = width_m * 0.5;
     let hh = height_m * 0.5;
 
@@ -371,7 +372,62 @@ pub fn build_wall_signage_mesh(
     mesh
 }
 
-/// 在左右主侧墙上生成透明叠加的博物馆级建筑标识超图形（左墙：素材名称；右墙：素材来源与测量标准）。
+/// 自动拟合舞台中央最靠前的前悬声学面板平面（法向指向观众席 `+X_rart`），防止贴图埋入后方夹层。
+fn detect_stage_back_wall_plane(bundle: &Bundle) -> Option<([f64; 3], f64)> {
+    let g = &bundle.geometry;
+    let nt = g.num_triangles();
+    let nv = g.vertices.len() / 3;
+    let mut best: Option<(f64, [f64; 3], f64)> = None;
+
+    for t in 0..nt {
+        let i0 = g.triangles[t * 3] as usize;
+        let i1 = g.triangles[t * 3 + 1] as usize;
+        let i2 = g.triangles[t * 3 + 2] as usize;
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            continue;
+        }
+        let v = |i: usize| {
+            [
+                g.vertices[i * 3] as f64,
+                g.vertices[i * 3 + 1] as f64,
+                g.vertices[i * 3 + 2] as f64,
+            ]
+        };
+        let (v0, v1, v2) = (v(i0), v(i1), v(i2));
+        let cx = (v0[0] + v1[0] + v2[0]) / 3.0;
+        let cy = (v0[1] + v1[1] + v2[1]) / 3.0;
+        if cx >= -5.5 || cy.abs() >= 1.5 {
+            continue;
+        }
+        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+        let cr = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if len < 1e-6 {
+            continue;
+        }
+        let area = 0.5 * len;
+        let mut n = [cr[0] / len, cr[1] / len, cr[2] / len];
+        if n[0].abs() <= 0.90 || n[1].abs() >= 0.05 {
+            continue;
+        }
+        if n[0] < 0.0 {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        let d = n[0] * v0[0] + n[1] * v0[1] + n[2] * v0[2];
+        let x_at_z2 = (d - n[2] * 2.0) / n[0];
+        if area > 1.0 && best.as_ref().map(|x| x_at_z2 > x.0).unwrap_or(true) {
+            best = Some((x_at_z2, n, d));
+        }
+    }
+    best.map(|(_, n, d)| (n, d))
+}
+
+/// 在左右主侧墙与舞台中央后墙生成透明叠加的博物馆级建筑标识超图形（使用 `emissive_texture` 对齐 showcase 锐利观感）。
 pub fn spawn_wall_signage_murals(
     commands: &mut Commands,
     bundle: &Bundle,
@@ -379,57 +435,92 @@ pub fn spawn_wall_signage_murals(
     images: &mut Assets<Image>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    let Some((left_wall, right_wall)) = detect_side_wall_planes(bundle) else {
-        return;
-    };
-    let specs = [
-        (
-            "WallSignage_Left_Title",
-            "assets/textures/wall_left_signage.png",
-            left_wall,
-        ),
-        (
-            "WallSignage_Right_SourceStandard",
-            "assets/textures/wall_right_signage.png",
-            right_wall,
-        ),
-    ];
+    if let Some((left_wall, right_wall)) = detect_side_wall_planes(bundle) {
+        let specs = [
+            (
+                "WallSignage_Left_Title",
+                "assets/textures/wall_left_signage.png",
+                left_wall,
+            ),
+            (
+                "WallSignage_Right_SourceStandard",
+                "assets/textures/wall_right_signage.png",
+                right_wall,
+            ),
+        ];
 
-    // 位于主观众席与舞台之间的中前区开阔上墙面（Z ∈ [5.85, 9.05]，完全避开 Z<=5.31 侧廊挡板且无任何遮挡）
-    let center_x_rart = 4.2;
-    let center_z_rart = 7.45;
-    let width_m = 7.68f32;
-    let height_m = 3.20f32;
-    let proud_m = 0.032f64;
+        // 位于主观众席与舞台之间的中前区开阔上墙面（Z ∈ [5.85, 9.05]，完全避开 Z<=5.31 侧廊挡板且无任何遮挡）
+        let center_x_rart = 4.2;
+        let center_z_rart = 7.45;
+        let width_m = 7.68f32;
+        let height_m = 3.20f32;
+        let proud_m = 0.036f64;
 
-    for (entity_name, rel_tex, wall) in specs {
-        let Some(tex_path) = resolve_asset_rel(rel_tex) else {
-            eprintln!("[rart-ar materials] 未找到墙面建筑标识贴图: {rel_tex}");
-            continue;
-        };
-        let Ok(img) = decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) else {
-            eprintln!("[rart-ar materials] 解码墙面建筑标识贴图失败: {}", tex_path.display());
-            continue;
-        };
-        let tex_h = images.add(img);
-        let center_rart = wall.point_at(center_x_rart, center_z_rart, proud_m);
-        let mesh = build_wall_signage_mesh(center_rart, wall.inward_normal_rart, width_m, height_m);
-        let mat = materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(tex_h),
-            // 轻微自发光确保建筑侧墙柔光下字体清晰可读，同时保留墙面光影层次
-            emissive: LinearRgba::rgb(0.18, 0.17, 0.15),
-            perceptual_roughness: 0.72,
-            metallic: 0.08,
-            alpha_mode: AlphaMode::Blend,
-            double_sided: false,
-            ..default()
-        });
-        commands.spawn((
-            Name::new(entity_name),
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(mat),
-        ));
+        for (entity_name, rel_tex, wall) in specs {
+            let Some(tex_path) = resolve_asset_rel(rel_tex) else {
+                eprintln!("[rart-ar materials] 未找到墙面建筑标识贴图: {rel_tex}");
+                continue;
+            };
+            let Ok(img) = decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) else {
+                eprintln!("[rart-ar materials] 解码墙面建筑标识贴图失败: {}", tex_path.display());
+                continue;
+            };
+            let tex_h = images.add(img);
+            let center_rart = wall.point_at(center_x_rart, center_z_rart, proud_m);
+            let mesh = build_wall_signage_mesh(center_rart, wall.inward_normal_rart, width_m, height_m);
+            let mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(tex_h.clone()),
+                // 绑定 emissive_texture 仅让字形/徽标自发光（零灰底），对齐 showcase `emissiveMap`
+                emissive: LinearRgba::rgb(0.42, 0.39, 0.34),
+                emissive_texture: Some(tex_h),
+                perceptual_roughness: 0.72,
+                metallic: 0.08,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: false,
+                ..default()
+            });
+            commands.spawn((
+                Name::new(entity_name),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(mat),
+            ));
+        }
+    }
+
+    // 舞台中央后墙 RART Native AR 专属徽标贴图（与 showcase 舞台中央贴图同版式同精修猫头）
+    if let Some((n, d)) = detect_stage_back_wall_plane(bundle) {
+        let rel_tex = "assets/textures/wall_stage_center_native.png";
+        if let Some(tex_path) = resolve_asset_rel(rel_tex) {
+            if let Ok(img) = decode_image_file(&tex_path, true, ImageAddressMode::ClampToEdge) {
+                let tex_h = images.add(img);
+                let stage_z = crate::room_pack::floor_z_below(bundle, -5.0, 0.0, 2.0).unwrap_or(0.0);
+                let w_m = 2.28f32;
+                let h_m = 3.04f32;
+                let cz = stage_z + 0.52 + (h_m as f64) * 0.5;
+                let cy = 0.0;
+                let x_wall = (d - n[1] * cy - n[2] * cz) / n[0];
+                let proud = 0.038;
+                let center_rart = [x_wall + n[0] * proud, cy + n[1] * proud, cz + n[2] * proud];
+                let mesh = build_wall_signage_mesh(center_rart, n, w_m, h_m);
+                let mat = materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(tex_h.clone()),
+                    emissive: LinearRgba::rgb(0.42, 0.39, 0.34),
+                    emissive_texture: Some(tex_h),
+                    perceptual_roughness: 0.72,
+                    metallic: 0.08,
+                    alpha_mode: AlphaMode::Blend,
+                    double_sided: false,
+                    ..default()
+                });
+                commands.spawn((
+                    Name::new("WallSignage_StageCenter_Native"),
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(mat),
+                ));
+            }
+        }
     }
 }
 

@@ -158,13 +158,21 @@ impl RoomPack {
         }
     }
 
-    /// 构造初始 `rart_spatial::Scene`（听者位于默认出生点站姿眼高处）。
+    /// 构造初始 `rart_spatial::Scene`（若配置了听音座位则与 `PlayerState` 一致，默认坐于 MP1 坐姿眼高处）。
     pub fn initial_scene(&self) -> Scene {
-        let listener = [
-            self.default_spawn.pos_rart[0],
-            self.default_spawn.pos_rart[1],
-            self.default_spawn.pos_rart[2] + self.eye_height_standing_m,
-        ];
+        let listener = if let Some(s0) = self.seats.first() {
+            [
+                s0.pos_rart[0],
+                s0.pos_rart[1],
+                s0.pos_rart[2] + self.eye_height_seated_m,
+            ]
+        } else {
+            [
+                self.default_spawn.pos_rart[0],
+                self.default_spawn.pos_rart[1],
+                self.default_spawn.pos_rart[2] + self.eye_height_standing_m,
+            ]
+        };
         let sources: Vec<Source> = self
             .default_sources
             .iter()

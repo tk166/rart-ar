@@ -44,15 +44,15 @@ impl Default for LightingSpec {
     }
 }
 
-/// 标记随画质预设开关阴影的舞台主聚光灯。
+/// 标记随画质预设开关阴影的舞台主聚光灯（Balanced/High 均开阴影）。
 #[derive(Component)]
 pub struct StageSpotLight;
 
-/// 标记随画质预设（High）开关阴影的天窗方向主光。
+/// 标记随画质预设（High）开关阴影的舞台副聚光灯。
 #[derive(Component)]
-pub struct KeyDirectionalLight;
+pub struct StageSpotSecondaryLight;
 
-/// 按房间包围盒与主声源位置生成分层音乐厅/室内建筑灯光。
+/// 按房间包围盒与主声源位置生成分层音乐厅/室内建筑灯光（对齐 `rart-showcase` 暖金建筑布光，适配室内 `Exposure { ev100: 7.5 }`）。
 pub fn spawn_room_lighting(
     commands: &mut Commands,
     pack: &RoomPack,
@@ -74,107 +74,173 @@ pub fn spawn_room_lighting(
     let span_y = (hi_rart[1] - lo_rart[1]).abs().max(4.0);
     let ceiling_y = hi_rart[2] as f32;
     let floor_y = lo_rart[2] as f32;
-    let light_y = (ceiling_y - 1.2).max(floor_y + 2.6);
+    let light_y = (ceiling_y - 1.1).max(floor_y + 2.6);
 
-    // 1. 柔和暖灰环境底光（避免阴影死黑，同时保留充足立体明暗对比）
+    // 1. 柔和暖白室内环境底光（类似 Three.js HemisphereLight 托起暗部细节，无死黑）
     let ambient_color = if is_studio {
-        Color::srgb(0.84, 0.88, 0.95)
+        Color::srgb(0.90, 0.93, 0.98)
     } else {
-        Color::srgb(0.95, 0.89, 0.82)
+        Color::srgb(1.0, 0.945, 0.863)
     };
     commands.insert_resource(GlobalAmbientLight {
         color: ambient_color,
-        brightness: spec.ambient_brightness * scale,
+        brightness: (spec.ambient_brightness * 0.62) * scale,
         ..default()
     });
 
-    // 2. 侧上方斜射建筑主方向光（拉出竖向木格栅与砖墙的法线凹凸质感）
+    // 2. 柔和大尺度建筑顶补方向光（不投射阴影，避免封闭礼堂屋顶在 High 画质下将厅内整片遮黑）
     commands.spawn((
-        Name::new("KeyDirectionalLight"),
-        KeyDirectionalLight,
+        Name::new("ArchitecturalFillLight"),
         DirectionalLight {
-            illuminance: (if is_studio { 3200.0 } else { 2600.0 }) * scale,
-            shadow_maps_enabled: stereo.quality.key_dir_shadows(),
-            color: Color::srgb(1.0, 0.94, 0.86),
+            illuminance: (if is_studio { 420.0 } else { 320.0 }) * scale,
+            shadow_maps_enabled: false,
+            color: Color::srgb(1.0, 0.94, 0.85),
             ..default()
         },
-        Transform::from_xyz(center_bevy.x + 8.0, ceiling_y + 10.0, center_bevy.z + 6.0)
+        Transform::from_xyz(center_bevy.x + 6.0, ceiling_y + 8.0, center_bevy.z - 4.0)
             .looking_at(center_bevy, Vec3::Y),
     ));
 
-    // 3. 舞台焦点暖色聚光灯（打亮主声源与实木舞台，形成音乐厅核心视觉锚点）
-    if let Some(src0) = pack.default_sources.first() {
-        let src_bevy = rart_to_bevy_vec3(src0.pos_rart);
-        let spot_pos = Vec3::new(
-            src_bevy.x,
-            (ceiling_y - 1.0).max(src_bevy.y + 3.2),
-            src_bevy.z - 2.6,
-        );
+    // 3. 舞台左右对称双聚光主灯（与 showcase 对齐，在礼堂内部直接打亮实木舞台、线阵与双箱）
+    let is_cr4_scale = len_x > 20.0 && span_y > 14.0;
+    if is_cr4_scale {
+        let spot_l_pos = Vec3::new(5.0, 10.5, -4.5);
+        let spot_l_tgt = Vec3::new(3.5, 0.8, 0.2);
         commands.spawn((
-            Name::new("StageKeySpotLight"),
+            Name::new("StageKeySpotLight_L"),
             StageSpotLight,
             SpotLight {
-                color: Color::srgb(1.0, 0.90, 0.74),
-                intensity: 14_000_000.0 * scale,
-                range: 36.0,
-                radius: 0.35,
-                inner_angle: 0.32,
-                outer_angle: 0.72,
+                color: Color::srgb(1.0, 0.906, 0.761),
+                intensity: 3_200_000.0 * scale,
+                range: 38.0,
+                radius: 0.40,
+                inner_angle: 0.42,
+                outer_angle: 0.96,
                 shadow_maps_enabled: stereo.quality.stage_shadows(),
                 ..default()
             },
-            Transform::from_translation(spot_pos).looking_at(src_bevy, Vec3::Y),
+            Transform::from_translation(spot_l_pos).looking_at(spot_l_tgt, Vec3::Y),
         ));
-    }
 
-    // 4. 吊顶建筑暖白灯阵（沿大厅纵轴均匀布设 3 盏顶灯 + 2 盏侧墙暖调洗墙灯）
-    let xs = [
-        lo_rart[0] + 0.24 * len_x,
-        lo_rart[0] + 0.52 * len_x,
-        lo_rart[0] + 0.78 * len_x,
-    ];
-    for (i, rx) in xs.iter().enumerate() {
-        let p = rart_to_bevy_vec3([*rx, center_rart[1], light_y as f64]);
-        let intensity = if i == 0 {
-            3_600_000.0 * scale
-        } else {
-            2_400_000.0 * scale
-        };
+        let spot_r_pos = Vec3::new(-5.0, 10.5, -4.5);
+        let spot_r_tgt = Vec3::new(-3.5, 0.8, 0.2);
         commands.spawn((
-            Name::new(format!("CeilingCanopyLight_{i}")),
-            PointLight {
-                intensity,
-                range: 42.0,
-                radius: 0.45,
-                color: Color::srgb(1.0, 0.92, 0.80),
-                shadow_maps_enabled: false,
+            Name::new("StageKeySpotLight_R"),
+            StageSpotSecondaryLight,
+            SpotLight {
+                color: Color::srgb(1.0, 0.906, 0.761),
+                intensity: 3_200_000.0 * scale,
+                range: 38.0,
+                radius: 0.40,
+                inner_angle: 0.42,
+                outer_angle: 0.96,
+                shadow_maps_enabled: stereo.quality.key_dir_shadows(),
                 ..default()
             },
-            Transform::from_translation(p),
+            Transform::from_translation(spot_r_pos).looking_at(spot_r_tgt, Vec3::Y),
         ));
-    }
 
-    // 左右侧墙暖色洗墙灯（突出侧墙木饰面与砖墙的立体纵深，SBS 3D 下极富层次）
-    let wall_y_off = (span_y * 0.36).min(10.0);
-    let wall_z = (floor_y + 4.2).min(light_y - 0.5) as f64;
-    for (side_name, sy) in [("LeftWallWash", wall_y_off), ("RightWallWash", -wall_y_off)] {
-        let p = rart_to_bevy_vec3([center_rart[0], center_rart[1] + sy, wall_z]);
-        commands.spawn((
-            Name::new(side_name),
-            PointLight {
-                intensity: 1_500_000.0 * scale,
-                range: 28.0,
-                radius: 0.35,
-                color: Color::srgb(1.0, 0.84, 0.66),
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::from_translation(p),
-        ));
+        // 4. 礼堂内部暖白吊顶主灯 + 左右侧墙标识精准洗墙灯 + 舞台后墙暖补光（完全对齐 showcase 布局）
+        let pts: [(&str, Vec3, Color, f32, f32); 5] = [
+            (
+                "CeilingLight_Front",
+                Vec3::new(0.0, 9.8, -5.0),
+                Color::srgb(1.0, 0.941, 0.847),
+                850_000.0 * scale,
+                34.0,
+            ),
+            (
+                "CeilingLight_Rear",
+                Vec3::new(0.0, 10.2, -13.0),
+                Color::srgb(1.0, 0.914, 0.800),
+                800_000.0 * scale,
+                36.0,
+            ),
+            (
+                "LeftMuralWallWash",
+                Vec3::new(9.5, 8.6, -4.2),
+                Color::srgb(1.0, 0.933, 0.839),
+                640_000.0 * scale,
+                24.0,
+            ),
+            (
+                "RightMuralWallWash",
+                Vec3::new(-9.5, 8.6, -4.2),
+                Color::srgb(1.0, 0.933, 0.839),
+                640_000.0 * scale,
+                24.0,
+            ),
+            (
+                "StageRearWarmFill",
+                Vec3::new(0.0, 6.5, 3.5),
+                Color::srgb(1.0, 0.894, 0.741),
+                680_000.0 * scale,
+                24.0,
+            ),
+        ];
+        for (name, pos, color, intensity, range) in pts {
+            commands.spawn((
+                Name::new(name),
+                PointLight {
+                    intensity,
+                    range,
+                    radius: 0.45,
+                    color,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(pos),
+            ));
+        }
+    } else {
+        // 通用任意 `.sabundle` 房间自适应布光
+        if let Some(src0) = pack.default_sources.first() {
+            let src_bevy = rart_to_bevy_vec3(src0.pos_rart);
+            let spot_pos = Vec3::new(
+                src_bevy.x,
+                (ceiling_y - 0.8).max(src_bevy.y + 2.8),
+                src_bevy.z - 2.2,
+            );
+            commands.spawn((
+                Name::new("StageKeySpotLight"),
+                StageSpotLight,
+                SpotLight {
+                    color: Color::srgb(1.0, 0.91, 0.76),
+                    intensity: 2_600_000.0 * scale,
+                    range: 36.0,
+                    radius: 0.35,
+                    inner_angle: 0.36,
+                    outer_angle: 0.85,
+                    shadow_maps_enabled: stereo.quality.stage_shadows(),
+                    ..default()
+                },
+                Transform::from_translation(spot_pos).looking_at(src_bevy, Vec3::Y),
+            ));
+        }
+        let xs = [
+            lo_rart[0] + 0.25 * len_x,
+            lo_rart[0] + 0.55 * len_x,
+            lo_rart[0] + 0.80 * len_x,
+        ];
+        for (i, rx) in xs.iter().enumerate() {
+            let p = rart_to_bevy_vec3([*rx, center_rart[1], light_y as f64]);
+            commands.spawn((
+                Name::new(format!("CeilingCanopyLight_{i}")),
+                PointLight {
+                    intensity: 750_000.0 * scale,
+                    range: 36.0,
+                    radius: 0.45,
+                    color: Color::srgb(1.0, 0.93, 0.82),
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_translation(p),
+            ));
+        }
     }
 }
 
-/// 构造室内柔和空气透视雾组件（增强大礼堂 30 m 纵深立体感）。
+/// 构造轻量指数空气透视雾（严格对齐 showcase `FogExp2(0x12100f, 0.0085)`，保留 30 m 纵深而不发灰发暗）。
 pub fn interior_fog(pack: &RoomPack) -> DistanceFog {
     if !pack.lighting.fog_enabled {
         return DistanceFog {
@@ -187,20 +253,17 @@ pub fn interior_fog(pack: &RoomPack) -> DistanceFog {
         };
     }
     DistanceFog {
-        color: Color::srgba(0.09, 0.08, 0.08, 0.72),
-        falloff: FogFalloff::Linear {
-            start: 10.0,
-            end: 58.0,
-        },
+        color: Color::srgba(0.071, 0.063, 0.059, 1.0),
+        falloff: FogFalloff::Exponential { density: 0.0085 },
         ..default()
     }
 }
 
-/// 随画质预设动态开关舞台与主方向光实时阴影。
+/// 随画质预设动态开关舞台主/副聚光灯实时阴影。
 pub fn sync_quality_lights_system(
     stereo: Res<StereoConfig>,
-    mut q_spot: Query<&mut SpotLight, With<StageSpotLight>>,
-    mut q_dir: Query<&mut DirectionalLight, With<KeyDirectionalLight>>,
+    mut q_spot: Query<&mut SpotLight, (With<StageSpotLight>, Without<StageSpotSecondaryLight>)>,
+    mut q_spot2: Query<&mut SpotLight, (With<StageSpotSecondaryLight>, Without<StageSpotLight>)>,
 ) {
     if !stereo.is_changed() {
         return;
@@ -209,8 +272,8 @@ pub fn sync_quality_lights_system(
     for mut l in &mut q_spot {
         l.shadow_maps_enabled = spot_sh;
     }
-    let dir_sh = stereo.quality.key_dir_shadows();
-    for mut l in &mut q_dir {
-        l.shadow_maps_enabled = dir_sh;
+    let spot2_sh = stereo.quality.key_dir_shadows();
+    for mut l in &mut q_spot2 {
+        l.shadow_maps_enabled = spot2_sh;
     }
 }

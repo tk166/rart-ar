@@ -183,9 +183,12 @@ pub fn hud_ui_system(
         return;
     }
 
+    let max_hud_h = (ctx.content_rect().height() - 28.0).max(240.0);
     egui::Window::new("RART AR")
         .default_pos([14.0, 14.0])
-        .default_width(340.0)
+        .default_width(348.0)
+        .max_height(max_hud_h)
+        .vscroll(true)
         .resizable(true)
         .show(ctx, |ui| {
             // 顶部栏：房间标题 + 右侧 EN / 中文 语言切换按钮
@@ -466,7 +469,7 @@ pub fn hud_ui_system(
                 let mut gain = audio.master_gain_db;
                 if ui
                     .add(
-                        egui::Slider::new(&mut gain, -36.0..=6.0)
+                        egui::Slider::new(&mut gain, -36.0..=20.0)
                             .text(if is_zh { "主增益 (dB)" } else { "Gain (dB)" }),
                     )
                     .changed()
@@ -774,9 +777,9 @@ pub fn hud_ui_system(
                 },
             );
             ui.small(if is_zh {
-                "WASD: 漫游 · Shift: 微调 · 方向键/右键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD"
+                "WASD: 漫游 · Shift: 微调 · 拖拽/方向键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD"
             } else {
-                "WASD: Walk · Shift: Precision · Arrows/RMB: Look · F: Sit · F10: SBS 3D · F11: Fullscreen · H: HUD"
+                "WASD: Walk · Shift: Precision · Drag/Arrows: Look · F: Sit · F10: SBS 3D · F11: Fullscreen · H: HUD"
             });
         });
 }
