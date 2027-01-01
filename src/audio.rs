@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
+use bevy_egui::EguiContexts;
 use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
 use rart_core::render::directivity::Directivity;
@@ -22,7 +23,17 @@ use rart_spatial::{
 };
 
 use crate::player::PlayerState;
-use crate::room_pack::{bundle_bbox_rart, floor_z_below, sources_centroid_rart, LoadedRoom, RoomPack};
+use crate::project::{
+    ProjectAudioRouting, ProjectRoomRef, ProjectTrackerConfig, RartProject,
+    PROJECT_SCHEMA_VERSION,
+};
+use crate::rigs::{
+    aim_rig_at_target, evaluate_rig_kinematics, generate_template_rigs, EvaluatedRig,
+    MountAssembly, SpeakerRigNode, ITU_916_RIG_CHANNELS,
+};
+use crate::room_pack::{
+    bundle_bbox_rart, floor_z_below, sources_centroid_rart, LoadedRoom, RoomPack, SeatSpec,
+};
 use crate::speakers::{
     GrilleStyle, SpeakerLayoutMode, SpeakerPlacement, SpeakerRole, SpeakerVisualKind,
     SubCardioidMode,
@@ -59,7 +70,7 @@ impl SpeakerEntry {
 }
 
 /// 多源头追驱动模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HeadTrackerMode {
     ExternalMouse,
     Rp2040Serial,
@@ -83,7 +94,7 @@ impl HeadTrackerMode {
 }
 
 /// 音频信号源选择（本地干声曲目 vs 实时虚拟声卡多声道输入）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AudioInputSource {
     LocalTrack,
     LiveVirtualAudio,
@@ -129,7 +140,7 @@ pub const LINE_ARRAY_MIN_TRIM_HEIGHT_M: f32 = 3.25;
 pub const LINE_ARRAY_MAX_TRIM_HEIGHT_M: f32 = 7.00;
 
 /// 线阵列实时 DSP 与吊装控制台参数（LR4 分频点、超低增益、高频空气感 PEQ、心形超低模式、吊装高度）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LineArrayDspParams {
     pub sub_mode: SubCardioidMode,
     pub crossover_hz: f32,
@@ -196,6 +207,10 @@ pub struct AudioBridge {
     pub array_trim_height_m: f32,
     pub last_sub_delay_ms: f64,
     pub placements: Vec<SpeakerPlacement>,
+    /// Phase 2B 参数化扬声器装配列表（单源驱动声学、3D 建模与支架硬件）。
+    pub rigs: Vec<SpeakerRigNode>,
+    /// 是否已由装配编辑器自定义修改过扬声器装配（true 时以 `rigs` 为绝对真源）。
+    pub custom_rigs_active: bool,
     pub visual_revision: u64,
     // ── 多源头追管理状态 ──
     pub tracker_mode: HeadTrackerMode,
@@ -224,6 +239,8 @@ pub struct AudioBridge {
     stage_anchor_rart: [f64; 3],
     stage_fwd_rart: [f64; 2],
     mp1_target_rart: [f64; 3],
+    mp1_floor_z_rart: f64,
+    eye_height_seated_m: f64,
     base_gain_db: f64,
     base_tracks_channels: Vec<TrackAudio>,
     base_tracks_stereo: [TrackAudio; 2],
@@ -272,6 +289,12 @@ impl AudioBridge {
             derive_stage_config(room, fallback_floor_z);
         let small_speaker_geometry = (small_spacing_m, small_toe_in_deg);
         let line_array_geometry = (LINE_ARRAY_DEFAULT_SPACING_M, LINE_ARRAY_DEFAULT_TOE_IN_DEG);
+        let mp1_floor_z_rart = room
+            .pack
+            .seats
+            .first()
+            .map(|s| s.pos_rart[2])
+            .unwrap_or(fallback_floor_z);
         let mp1_target_rart = room
             .pack
             .seats
@@ -336,6 +359,19 @@ impl AudioBridge {
         let channel_routes: [Option<u8>; MAX_LIVE_SOURCES] =
             std::array::from_fn(|i| Some(i as u8));
 
+        let initial_rigs = generate_template_rigs(
+            &room.bundle,
+            fallback_floor_z,
+            stage_anchor_rart,
+            stage_fwd_rart,
+            mp1_target_rart,
+            layout_mode,
+            stereo_spacing_m,
+            toe_in_deg,
+            base_gain_db + active_spk.visual_kind.relative_preamp_db(),
+            active_spk.visual_kind,
+            Some(speaker_entry_key(active_spk)),
+        );
         let mut bridge = Self {
             session: None,
             init_error: None,
@@ -358,6 +394,8 @@ impl AudioBridge {
             array_trim_height_m: dsp_params.trim_height_m,
             last_sub_delay_ms: stage.sub_delay_ms,
             placements: stage.placements,
+            rigs: initial_rigs,
+            custom_rigs_active: false,
             visual_revision: 1,
             tracker_mode: HeadTrackerMode::ExternalMouse,
             tracker_ui_mode: HeadTrackerMode::ExternalMouse,
@@ -383,6 +421,8 @@ impl AudioBridge {
             stage_anchor_rart,
             stage_fwd_rart,
             mp1_target_rart,
+            mp1_floor_z_rart,
+            eye_height_seated_m: room.pack.eye_height_seated_m,
             base_gain_db,
             base_tracks_channels,
             base_tracks_stereo,
@@ -776,6 +816,9 @@ impl AudioBridge {
         }
         let sanitized = input_ch.filter(|&c| (c as usize) < MAX_LIVE_SOURCES);
         self.channel_routes[src_idx] = sanitized;
+        if let Some(rig) = self.rigs.get_mut(src_idx) {
+            rig.channel_route = sanitized;
+        }
         if let Some(session) = &self.session {
             session.set_channel_route(src_idx, sanitized);
         }
@@ -830,13 +873,401 @@ impl AudioBridge {
         self.rebuild_stage_sources(0.100, was_line_array != will_be_line_array);
     }
 
-    /// 切换舞台/房间布局（立体声 2.0 / 单声道 1.0 / 5.1 环绕 / 7.1.4 全景声）。
+    /// 切换舞台/房间布局（立体声 2.0 / 单声道 1.0 / 5.1 环绕 / 7.1.4 / 9.1.6 全景声）。
     pub fn set_layout_mode(&mut self, mode: SpeakerLayoutMode) {
-        if self.layout_mode == mode {
+        if self.layout_mode == mode && !self.custom_rigs_active {
             return;
         }
         self.layout_mode = mode;
+        self.custom_rigs_active = false;
         self.rebuild_stage_sources(0.100, true);
+    }
+
+    pub fn mp1_target_rart(&self) -> [f64; 3] {
+        self.mp1_target_rart
+    }
+
+    pub fn mp1_floor_z_rart(&self) -> f64 {
+        self.mp1_floor_z_rart
+    }
+
+    pub fn stage_anchor_rart(&self) -> [f64; 3] {
+        self.stage_anchor_rart
+    }
+
+    pub fn stage_fwd_rart(&self) -> [f64; 2] {
+        self.stage_fwd_rart
+    }
+
+    /// 判断当前是否应由参数化 `rigs` 管线渲染 3D 箱体与支架硬件（非自定义线阵模式保留 J 型吊挂线阵外观）。
+    pub fn is_parametric_rigs_mode(&self) -> bool {
+        if self.rigs.is_empty() {
+            return false;
+        }
+        if self.custom_rigs_active || self.layout_mode.is_surround() {
+            return true;
+        }
+        !self
+            .active_speaker()
+            .map(|s| s.is_line_array_rig())
+            .unwrap_or(false)
+    }
+
+    /// 返回全部参数化装配节点的实时运动学求值结果。
+    pub fn evaluated_rigs(&self) -> Vec<EvaluatedRig> {
+        self.rigs.iter().map(evaluate_rig_kinematics).collect()
+    }
+
+    /// 仅同步视觉 `placements` 并递增 `visual_revision`（拖拽期 60–120 fps 零音频抖动刷新）。
+    pub fn sync_rigs_visual_only(&mut self) {
+        self.placements = self
+            .rigs
+            .iter()
+            .map(|r| {
+                let ev = evaluate_rig_kinematics(r);
+                SpeakerPlacement {
+                    id: ev.id,
+                    role: ev.role,
+                    floor_pos_rart: ev.floor_pos_rart,
+                    acoustic_pos_rart: ev.acoustic_pos_rart,
+                    aim_rart: ev.aim_rart,
+                }
+            })
+            .collect();
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    /// 将权威 `self.rigs` 同步至 `placements`、`Scene.sources`、指向性、逐路 DSP 与音频引擎。
+    pub fn sync_rigs_to_audio(&mut self, crossfade_s: f64) {
+        if self.rigs.is_empty() {
+            return;
+        }
+        let prev_n_src = self.scene.sources.len();
+        let active_spk = self.active_speaker().cloned();
+        let default_dir = active_spk
+            .as_ref()
+            .map(|s| s.directivity.clone())
+            .unwrap_or_else(Directivity::omni);
+        let default_lfe_dir = active_spk
+            .as_ref()
+            .and_then(|s| s.sub_std_directivity.clone())
+            .unwrap_or_else(Directivity::omni);
+        let lfe_dsp = SourceDspSpec {
+            crossover: CrossoverFilter::Lr4LowPass(120.0),
+            peq: Vec::new(),
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            invert_polarity: false,
+        };
+
+        let mut placements = Vec::with_capacity(self.rigs.len());
+        let mut sources = Vec::with_capacity(self.rigs.len());
+        let mut directivities = Vec::with_capacity(self.rigs.len());
+        let mut source_dsp = Vec::with_capacity(self.rigs.len());
+
+        for (i, rig) in self.rigs.iter().enumerate() {
+            let ev = evaluate_rig_kinematics(rig);
+            let rig_spk = rig
+                .speaker_key
+                .as_deref()
+                .and_then(|k| self.find_speaker_by_key(k))
+                .and_then(|idx| self.speaker_catalog.get(idx));
+
+            let (spk_dir, dsp) = if rig.role == SpeakerRole::CompactSubwoofer {
+                let d = rig_spk
+                    .and_then(|s| s.sub_std_directivity.clone())
+                    .unwrap_or_else(|| default_lfe_dir.clone());
+                (d, lfe_dsp.clone())
+            } else {
+                let d = rig_spk
+                    .map(|s| s.directivity.clone())
+                    .unwrap_or_else(|| default_dir.clone());
+                (d, SourceDspSpec::bypass())
+            };
+
+            placements.push(SpeakerPlacement {
+                id: ev.id.clone(),
+                role: ev.role,
+                floor_pos_rart: ev.floor_pos_rart,
+                acoustic_pos_rart: ev.acoustic_pos_rart,
+                aim_rart: ev.aim_rart,
+            });
+            sources.push(Source {
+                name: ev.id,
+                pos: ev.acoustic_pos_rart,
+                gain_db: rig.gain_db,
+            });
+            directivities.push((spk_dir, ev.aim_rart));
+            source_dsp.push(dsp);
+
+            if i < MAX_LIVE_SOURCES {
+                let route = rig.channel_route.filter(|&c| (c as usize) < MAX_LIVE_SOURCES);
+                self.channel_routes[i] = route;
+                if let Some(session) = &self.session {
+                    session.set_channel_route(i, route);
+                }
+            }
+        }
+
+        let new_n_src = sources.len();
+        self.placements = placements;
+        self.scene.sources = sources;
+        self.source_directivities = directivities;
+        self.source_dsp = source_dsp;
+        self.last_sub_delay_ms = 0.0;
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+
+        if let Some(s) = &self.session {
+            let tracks = if new_n_src != prev_n_src || self.custom_rigs_active {
+                Some(build_tracks_for_rig_count(
+                    new_n_src,
+                    self.layout_mode,
+                    self.custom_rigs_active,
+                    &self.base_tracks_channels,
+                    &self.base_tracks_stereo,
+                    &self.base_track_mono,
+                ))
+            } else {
+                None
+            };
+            let _ = s.request_full_update(SceneUpdateRequest {
+                scene: Some(self.scene.clone()),
+                directivities: Some(self.source_directivities.clone()),
+                source_dsp: Some(self.source_dsp.clone()),
+                tracks,
+                crossfade_s,
+            });
+        }
+    }
+
+    /// 重置为当前布局模板（丢弃自定义修改并重新生成标准参数化装配）。
+    pub fn reset_rigs_to_template(&mut self) {
+        self.custom_rigs_active = false;
+        self.rebuild_stage_sources(0.100, true);
+    }
+
+    /// 新增一只自定义扬声器（全频监听或超低音），自动分配最低未占用路由通道并立即刷新声学。
+    #[allow(dead_code)]
+    pub fn add_rig(&mut self, mount: MountAssembly, role: SpeakerRole) -> Option<usize> {
+        let idx = self.add_rig_uncommitted(mount, role)?;
+        self.sync_rigs_to_audio(0.080);
+        Some(idx)
+    }
+
+    /// 新增一只自定义扬声器但延迟触发音频重建（供调用方先执行房间表面约束后再单次提交 `sync_rigs_to_audio`）。
+    pub fn add_rig_uncommitted(&mut self, mount: MountAssembly, role: SpeakerRole) -> Option<usize> {
+        if self.rigs.len() >= MAX_LIVE_SOURCES {
+            return None;
+        }
+        let active_spk = self.active_speaker();
+        let raw_kind = active_spk
+            .map(|s| s.visual_kind)
+            .unwrap_or(SpeakerVisualKind::GenericMonitor);
+        let visual_kind = if raw_kind == SpeakerVisualKind::JblVtxA8B18LineArray {
+            SpeakerVisualKind::GenericMonitor
+        } else {
+            raw_kind
+        };
+        let speaker_key = active_spk.map(speaker_entry_key);
+        let gain_db = self.base_gain_db + visual_kind.relative_preamp_db();
+
+        let prefix = match role {
+            SpeakerRole::CompactSubwoofer => "SUB",
+            SpeakerRole::HeightMonitor => "TOP",
+            _ => "MON",
+        };
+        let mut seq = self.rigs.len() + 1;
+        let id = loop {
+            let cand = format!("{prefix}_{seq}");
+            if !self.rigs.iter().any(|r| r.id == cand) {
+                break cand;
+            }
+            seq += 1;
+        };
+
+        // 选取 0..MAX_LIVE_SOURCES 中最低未占用输入通道，避免删后新增产生重复通道映射
+        let mut used = [false; MAX_LIVE_SOURCES];
+        for r in &self.rigs {
+            if let Some(ch) = r.channel_route {
+                if (ch as usize) < MAX_LIVE_SOURCES {
+                    used[ch as usize] = true;
+                }
+            }
+        }
+        let next_route = (0..MAX_LIVE_SOURCES)
+            .find(|&c| !used[c])
+            .map(|c| c as u8);
+
+        let idx = self.rigs.len();
+        let mut rig = SpeakerRigNode {
+            id: id.clone(),
+            label: id,
+            role,
+            visual_kind,
+            speaker_key,
+            gain_db,
+            channel_route: next_route,
+            mirror_pair_id: None,
+            mount,
+        };
+        aim_rig_at_target(&mut rig, self.mp1_target_rart);
+        if role == SpeakerRole::CompactSubwoofer {
+            if let MountAssembly::FreeMount { pitch_deg, .. } = &mut rig.mount {
+                *pitch_deg = 0.0;
+            }
+        }
+        self.rigs.push(rig);
+        self.custom_rigs_active = true;
+        Some(idx)
+    }
+
+    /// 删除指定索引的扬声器（至少保留 1 只声源），并自动清理已失效的镜像配对引用。
+    pub fn remove_rig(&mut self, idx: usize) -> bool {
+        if self.rigs.len() <= 1 || idx >= self.rigs.len() {
+            return false;
+        }
+        let removed_id = self.rigs.remove(idx).id;
+        for r in &mut self.rigs {
+            if r.mirror_pair_id.as_deref() == Some(removed_id.as_str()) {
+                r.mirror_pair_id = None;
+            }
+        }
+        self.custom_rigs_active = true;
+        self.sync_rigs_to_audio(0.080);
+        true
+    }
+
+    /// 将所有扬声器声学轴一键对准皇帝位 MP1 坐姿耳高（遵守各类支架物理限位）。
+    pub fn aim_all_rigs_at_mp1(&mut self) {
+        let target = self.mp1_target_rart;
+        for rig in &mut self.rigs {
+            aim_rig_at_target(rig, target);
+            if rig.role == SpeakerRole::CompactSubwoofer {
+                if let MountAssembly::FreeMount { pitch_deg, .. } = &mut rig.mount {
+                    *pitch_deg = 0.0;
+                }
+            }
+        }
+        self.custom_rigs_active = true;
+        self.sync_rigs_to_audio(0.080);
+    }
+
+    /// 导出完整的 `rart_project.json` v1 工程快照。
+    pub fn export_project(&self, room: &LoadedRoom, seats: &[SeatSpec]) -> RartProject {
+        let active_key = self
+            .active_speaker()
+            .map(speaker_entry_key)
+            .unwrap_or_else(|| "omni".into());
+        let room_pack_path = {
+            let p = room.base_dir.join("room_pack.json");
+            p.exists().then(|| p.to_string_lossy().into_owned())
+        };
+        RartProject {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            room: ProjectRoomRef {
+                room_pack_path,
+                bundle_path: room.bundle_path.to_string_lossy().into_owned(),
+                room_id: room.pack.id.clone(),
+                unit_scale: 1.0,
+                y_up_to_z_up: false,
+            },
+            layout_mode: self.layout_mode,
+            active_speaker_key: active_key,
+            grille_style: self.grille_style,
+            stereo_spacing_m: self.stereo_spacing_m,
+            toe_in_deg: self.toe_in_deg,
+            line_array_dsp: LineArrayDspParams {
+                sub_mode: self.sub_cardioid_mode,
+                crossover_hz: self.crossover_hz,
+                sub_trim_db: self.sub_trim_db,
+                hf_air_db: self.hf_air_db,
+                trim_height_m: self.array_trim_height_m,
+            },
+            speaker_rigs: self.rigs.clone(),
+            custom_rigs_active: self.custom_rigs_active,
+            seats: seats.to_vec(),
+            audio_routing: ProjectAudioRouting {
+                input_source: self.input_source,
+                selected_input_device: self.selected_input_device.clone(),
+                requested_input_channels: self.requested_input_channels,
+                master_gain_db: self.master_gain_db,
+                channel_routes: self.channel_routes.to_vec(),
+            },
+            tracker: ProjectTrackerConfig {
+                mode: self.tracker_mode,
+                serial_port: self.selected_serial_port.clone(),
+                opentrack_bind_addr: self.opentrack_bind_addr.clone(),
+            },
+            face_material_overrides: Vec::new(),
+            acoustic_elements: Vec::new(),
+        }
+    }
+
+    /// 加载并应用 `RartProject` 快照（完整恢复全部参数化装配、音箱选型、DSP、座位、输入源与路由矩阵）。
+    pub fn apply_project(&mut self, proj: &RartProject, seats: &mut Vec<SeatSpec>) {
+        if !proj.seats.is_empty() {
+            *seats = proj.seats.clone();
+            if let Some(s0) = seats.first() {
+                self.mp1_floor_z_rart = s0.pos_rart[2];
+                self.mp1_target_rart = [
+                    s0.pos_rart[0],
+                    s0.pos_rart[1],
+                    s0.pos_rart[2] + self.eye_height_seated_m,
+                ];
+            }
+        }
+        if let Some(spk_idx) = self.find_speaker_by_key(&proj.active_speaker_key) {
+            self.active_speaker_idx = spk_idx;
+        }
+        self.layout_mode = proj.layout_mode;
+        self.grille_style = proj.grille_style;
+        self.stereo_spacing_m = proj.stereo_spacing_m.clamp(1.5, 15.0);
+        self.toe_in_deg = proj.toe_in_deg.clamp(0.0, 45.0);
+        self.sub_cardioid_mode = proj.line_array_dsp.sub_mode;
+        self.crossover_hz = proj.line_array_dsp.crossover_hz.clamp(55.0, 140.0);
+        self.sub_trim_db = proj.line_array_dsp.sub_trim_db.clamp(-9.0, 12.0);
+        self.hf_air_db = proj.line_array_dsp.hf_air_db.clamp(-6.0, 6.0);
+        self.array_trim_height_m = proj
+            .line_array_dsp
+            .trim_height_m
+            .clamp(LINE_ARRAY_MIN_TRIM_HEIGHT_M, LINE_ARRAY_MAX_TRIM_HEIGHT_M);
+        self.set_master_gain_db(proj.audio_routing.master_gain_db);
+        self.set_input_source(proj.audio_routing.input_source);
+        self.selected_input_device = proj.audio_routing.selected_input_device.clone();
+        self.requested_input_channels = proj.audio_routing.requested_input_channels;
+
+        let routes = proj.audio_routing.routes_array();
+        self.channel_routes = routes;
+        self.selected_serial_port = proj.tracker.serial_port.clone();
+        self.opentrack_bind_addr = proj.tracker.opentrack_bind_addr.clone();
+        self.tracker_ui_mode = proj.tracker.mode;
+
+        self.rigs = proj.speaker_rigs.clone();
+        for (i, rig) in self.rigs.iter_mut().enumerate() {
+            if i < MAX_LIVE_SOURCES {
+                let rig_route = rig.channel_route.filter(|&c| (c as usize) < MAX_LIVE_SOURCES);
+                rig.channel_route = rig_route.or(routes[i]);
+                self.channel_routes[i] = rig.channel_route;
+            }
+        }
+        self.custom_rigs_active = proj.custom_rigs_active;
+
+        if self.custom_rigs_active && !self.rigs.is_empty() {
+            self.sync_rigs_to_audio(0.080);
+        } else {
+            self.rebuild_stage_sources(0.080, true);
+        }
+    }
+
+    pub fn find_speaker_by_key(&self, key: &str) -> Option<usize> {
+        let key_lc = key.trim().to_ascii_lowercase();
+        if key_lc.is_empty() {
+            return None;
+        }
+        self.speaker_catalog.iter().position(|e| {
+            speaker_entry_key(e).eq_ignore_ascii_case(&key_lc)
+                || e.label_en.eq_ignore_ascii_case(&key_lc)
+        })
     }
 
     /// 实时调节立体声箱距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步。
@@ -917,6 +1348,29 @@ impl AudioBridge {
             hf_air_db: self.hf_air_db,
             trim_height_m: self.array_trim_height_m,
         };
+
+        // 若当前为环绕/全景声模板（5.1 / 7.1.4 / 9.1.6），统一经参数化 rigs 单源求值生成声源与支架；
+        // 若为 2.0 / 1.0，则同时同步刷新 `self.rigs` 以保持装配编辑器与模板一致。
+        let generated_rigs = generate_template_rigs(
+            &self.bundle,
+            self.fallback_floor_z,
+            self.stage_anchor_rart,
+            self.stage_fwd_rart,
+            self.mp1_target_rart,
+            self.layout_mode,
+            self.stereo_spacing_m,
+            self.toe_in_deg,
+            self.base_gain_db + active_spk.visual_kind.relative_preamp_db(),
+            active_spk.visual_kind,
+            Some(speaker_entry_key(&active_spk)),
+        );
+        self.rigs = generated_rigs;
+
+        if self.layout_mode.is_surround() {
+            self.sync_rigs_to_audio(crossfade_s);
+            return;
+        }
+
         let stage = compute_stage_placements(
             &self.bundle,
             self.fallback_floor_z,
@@ -1009,11 +1463,14 @@ pub fn build_tracks_for_stage(
                 vec![mono.clone()]
             }
         }
-        SpeakerLayoutMode::Surround51 | SpeakerLayoutMode::Atmos714 => {
-            let n_target = if layout_mode == SpeakerLayoutMode::Surround51 {
-                6
-            } else {
-                12
+        SpeakerLayoutMode::Surround51
+        | SpeakerLayoutMode::Atmos714
+        | SpeakerLayoutMode::Atmos916 => {
+            let n_target = match layout_mode {
+                SpeakerLayoutMode::Surround51 => 6,
+                SpeakerLayoutMode::Atmos714 => 12,
+                SpeakerLayoutMode::Atmos916 => 16,
+                _ => unreachable!(),
             };
             let fs = stereo[0].fs.max(mono.fs).max(48_000.0);
             if channels.len() >= n_target {
@@ -1032,6 +1489,59 @@ pub fn build_tracks_for_stage(
                 out
             }
         }
+    }
+}
+
+/// 为任意数量（`1..=MAX_LIVE_SOURCES`）的自定义扬声器装配生成音轨列表，确保新增音箱绝不静音。
+pub fn build_tracks_for_rig_count(
+    n_target: usize,
+    layout_mode: SpeakerLayoutMode,
+    custom_rigs_active: bool,
+    channels: &[TrackAudio],
+    stereo: &[TrackAudio; 2],
+    mono: &TrackAudio,
+) -> Vec<TrackAudio> {
+    if n_target == 0 {
+        return Vec::new();
+    }
+    if !custom_rigs_active {
+        return build_tracks_for_stage(layout_mode, false, channels, stereo, mono);
+    }
+    if channels.len() >= n_target {
+        return channels[..n_target].to_vec();
+    }
+    let mut out = Vec::with_capacity(n_target);
+    for i in 0..n_target {
+        if i < channels.len() {
+            out.push(channels[i].clone());
+        } else if n_target == 1 {
+            out.push(mono.clone());
+        } else if i == 0 {
+            out.push(stereo[0].clone());
+        } else if i == 1 {
+            out.push(stereo[1].clone());
+        } else {
+            out.push(mono.clone());
+        }
+    }
+    out
+}
+
+/// 返回音箱目录条目的规范化标识键（供 `rart_project.json` 持久化与恢复）。
+pub fn speaker_entry_key(entry: &SpeakerEntry) -> String {
+    if let Some(ref p) = entry.canonical_key {
+        if let Some(stem) = p
+            .file_stem()
+            .or_else(|| p.file_name())
+            .and_then(|s| s.to_str())
+        {
+            return stem.to_string();
+        }
+    }
+    if entry.visual_kind == SpeakerVisualKind::OmniSphere {
+        "omni".into()
+    } else {
+        entry.label_en.clone()
     }
 }
 
@@ -1158,10 +1668,14 @@ pub fn compute_stage_placements(
     let mut sub_delay_ms = 0.0f64;
 
     if layout_mode.is_surround() {
-        let specs = if layout_mode == SpeakerLayoutMode::Surround51 {
-            ITU_51_CHANNELS
-        } else {
-            ITU_714_CHANNELS
+        let specs: Vec<(&str, f64, f64, bool, bool)> = match layout_mode {
+            SpeakerLayoutMode::Surround51 => ITU_51_CHANNELS.to_vec(),
+            SpeakerLayoutMode::Atmos714 => ITU_714_CHANNELS.to_vec(),
+            SpeakerLayoutMode::Atmos916 => ITU_916_RIG_CHANNELS
+                .iter()
+                .map(|&(id, az, el, lfe, h, _)| (id, az, el, lfe, h))
+                .collect(),
+            _ => unreachable!(),
         };
         let (lo, hi) = bundle_bbox_rart(bundle);
         // 听者正前方（朝向舞台）为 -stage_fwd；右手 Z-up 下听者右侧 = [l_fwd_y, -l_fwd_x]
@@ -1186,7 +1700,7 @@ pub fn compute_stage_placements(
             invert_polarity: false,
         };
 
-        for &(ch_id, az_deg, el_deg, is_lfe, is_height) in specs {
+        for &(ch_id, az_deg, el_deg, is_lfe, is_height) in &specs {
             let az = az_deg.to_radians();
             let el = el_deg.to_radians();
             let r_h = radius * el.cos();
@@ -1284,7 +1798,9 @@ pub fn compute_stage_placements(
             let aim_r = [fx * ct + left_dir[0] * st, fy * ct + left_dir[1] * st];
             vec![("left", lx, ly, aim_l), ("right", rx, ry, aim_r)]
         }
-        SpeakerLayoutMode::Surround51 | SpeakerLayoutMode::Atmos714 => unreachable!(),
+        SpeakerLayoutMode::Surround51
+        | SpeakerLayoutMode::Atmos714
+        | SpeakerLayoutMode::Atmos916 => unreachable!(),
     };
 
     if active_spk.is_line_array_rig() {
@@ -1953,10 +2469,15 @@ fn synth_test_stereo_arpeggio(fs: f64, dur_s: f64) -> (Vec<f32>, Vec<f32>, Vec<f
 /// 三段式连续漫游音频同步（`PLAN25 Phase 1.5`）。
 pub fn sync_audio_system(
     keys: Res<ButtonInput<KeyCode>>,
+    mut contexts: EguiContexts,
     player: Res<PlayerState>,
     mut audio: NonSendMut<AudioBridge>,
 ) {
-    if keys.just_pressed(KeyCode::Space) {
+    let egui_wants_kb = contexts
+        .ctx_mut()
+        .map(|c| c.egui_wants_keyboard_input())
+        .unwrap_or(false);
+    if !egui_wants_kb && keys.just_pressed(KeyCode::Space) {
         let next = !audio.playing;
         audio.set_playing(next);
     }
@@ -2533,5 +3054,250 @@ mod tests {
             pick_preferred_virtual_input_device(&mock_devs).as_deref(),
             Some("CABLE Output (VB-Audio Virtual Cable)")
         );
+    }
+
+    /// Phase 2 Gate 3: 9.1.6（16 路混合支架 FloorStand/WallBracket/CeilingRig/FreeMount + 镜像 + 瞄准 MP1）
+    /// 保存至 `rart_project.json` 后重新加载重建，断言全部 16 路 `Scene.sources`、`directivities`、`source_dsp` 与 `placements` 逐位一致！
+    #[test]
+    fn project_save_load_916_mixed_mounts_is_bit_exact() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败");
+
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -3.5, true);
+        let l100_idx = bridge
+            .speaker_catalog
+            .iter()
+            .position(|s| s.visual_kind == SpeakerVisualKind::JblL100ClassicMkii)
+            .expect("目录应含 JBL L100");
+        bridge.select_speaker(l100_idx);
+        bridge.set_layout_mode(SpeakerLayoutMode::Atmos916);
+        assert_eq!(bridge.rigs.len(), 16, "9.1.6 模板必须生成 16 只扬声器");
+        assert_eq!(bridge.scene.sources.len(), 16);
+
+        // 构造全部 4 种支架混合场景：
+        // - FloorStand (FL/FR/C/LW/RW/LRS/RRS)
+        // - WallBracket (LS 改壁挂并镜像到 RS)
+        // - CeilingRig (TFL/TFR/TML/TMR/TRL/TRR)
+        // - FreeMount (LFE)
+        let ls_idx = bridge.rigs.iter().position(|r| r.id == "LS").unwrap();
+        let rs_idx = bridge.rigs.iter().position(|r| r.id == "RS").unwrap();
+        bridge.rigs[ls_idx].mount = MountAssembly::WallBracket {
+            anchor_rart: [8.5, -6.5, 2.2],
+            wall_normal_rart: [0.0, 1.0, 0.0],
+            arm_length_m: 0.42,
+            pan_deg: 18.0,
+            tilt_deg: -16.0,
+        };
+        bridge.rigs[ls_idx].gain_db = -2.25;
+        let ls_clone = bridge.rigs[ls_idx].clone();
+        let anchor = bridge.stage_anchor_rart();
+        let fwd = bridge.stage_fwd_rart();
+        crate::rigs::mirror_rig_across_stage(&ls_clone, &mut bridge.rigs[rs_idx], anchor, fwd);
+
+        // 自定义调整高度通道吊装长度 + 一键瞄准 MP1
+        let tfl_idx = bridge.rigs.iter().position(|r| r.id == "TFL").unwrap();
+        if let MountAssembly::CeilingRig { drop_length_m, .. } = &mut bridge.rigs[tfl_idx].mount {
+            *drop_length_m = 1.65;
+        }
+        bridge.aim_all_rigs_at_mp1();
+
+        // 确认 4 类支架齐全
+        assert!(bridge
+            .rigs
+            .iter()
+            .any(|r| matches!(r.mount, MountAssembly::FloorStand { .. })));
+        assert!(bridge
+            .rigs
+            .iter()
+            .any(|r| matches!(r.mount, MountAssembly::WallBracket { .. })));
+        assert!(bridge
+            .rigs
+            .iter()
+            .any(|r| matches!(r.mount, MountAssembly::CeilingRig { .. })));
+        assert!(bridge
+            .rigs
+            .iter()
+            .any(|r| matches!(r.mount, MountAssembly::FreeMount { .. })));
+
+        // 保存至临时 rart_project.json
+        let tmp_path = std::env::temp_dir().join("rart_ar_phase2b_gate3_916.json");
+        let exported = bridge.export_project(&room, &room.pack.seats);
+        exported
+            .save_to_file(&tmp_path)
+            .expect("保存 rart_project.json 失败");
+
+        // 全新 AudioBridge 重新加载并重建
+        let loaded_proj =
+            RartProject::load_from_file(&tmp_path).expect("加载 rart_project.json 失败");
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(loaded_proj, exported, "RartProject JSON 往返必须完全一致");
+
+        let mut bridge2 = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let mut seats2 = room.pack.seats.clone();
+        bridge2.apply_project(&loaded_proj, &mut seats2);
+
+        // 断言 16 路 Scene.sources、directivities、source_dsp 与 placements 全部逐位一致（Bit-Exact）！
+        assert_eq!(bridge2.scene.sources.len(), 16);
+        assert_eq!(bridge2.source_directivities.len(), 16);
+        assert_eq!(bridge2.source_dsp.len(), 16);
+        assert_eq!(bridge2.placements.len(), 16);
+
+        for i in 0..16 {
+            let s1 = &bridge.scene.sources[i];
+            let s2 = &bridge2.scene.sources[i];
+            assert_eq!(s1.name, s2.name);
+            assert_eq!(s1.gain_db.to_bits(), s2.gain_db.to_bits(), "source[{i}].gain_db mismatch");
+            for k in 0..3 {
+                assert_eq!(
+                    s1.pos[k].to_bits(),
+                    s2.pos[k].to_bits(),
+                    "source[{i}].pos[{k}] not bit-exact"
+                );
+            }
+
+            let (d1, a1) = &bridge.source_directivities[i];
+            let (d2, a2) = &bridge2.source_directivities[i];
+            assert_eq!(d1.source, d2.source);
+            assert_eq!(d1.directivity_index_db(), d2.directivity_index_db());
+            for k in 0..3 {
+                assert_eq!(
+                    a1[k].to_bits(),
+                    a2[k].to_bits(),
+                    "directivity[{i}].aim[{k}] not bit-exact"
+                );
+            }
+
+            let dsp1 = &bridge.source_dsp[i];
+            let dsp2 = &bridge2.source_dsp[i];
+            assert_eq!(format!("{dsp1:?}"), format!("{dsp2:?}"), "source_dsp[{i}] mismatch");
+
+            let p1 = &bridge.placements[i];
+            let p2 = &bridge2.placements[i];
+            assert_eq!(p1.id, p2.id);
+            assert_eq!(p1.role, p2.role);
+            for k in 0..3 {
+                assert_eq!(p1.floor_pos_rart[k].to_bits(), p2.floor_pos_rart[k].to_bits());
+                assert_eq!(
+                    p1.acoustic_pos_rart[k].to_bits(),
+                    p2.acoustic_pos_rart[k].to_bits()
+                );
+                assert_eq!(p1.aim_rart[k].to_bits(), p2.aim_rart[k].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn rig_channel_routes_stay_consistent_across_delete_add_and_sync() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败");
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -3.0, true);
+        bridge.set_layout_mode(SpeakerLayoutMode::Surround51);
+        assert_eq!(bridge.rigs.len(), 6);
+
+        // 删除索引 2（C，原路由 Ch2）后再新增 1 只音箱，应自动复用最低空闲通道 Some(2)，绝不重复！
+        assert!(bridge.remove_rig(2));
+        let added_idx = bridge
+            .add_rig(
+                MountAssembly::FloorStand {
+                    anchor_rart: [4.0, 0.0, 0.0],
+                    stand_height_m: 0.85,
+                    yaw_deg: 0.0,
+                    tilt_deg: 0.0,
+                    base_radius_m: 0.24,
+                },
+                SpeakerRole::FullRange,
+            )
+            .expect("新增音箱应成功");
+        assert_eq!(
+            bridge.rigs[added_idx].channel_route,
+            Some(2),
+            "删后新增应分配最低未使用通道 Some(2)"
+        );
+        let mut seen = std::collections::HashSet::new();
+        for rig in &bridge.rigs {
+            let ch = rig.channel_route.expect("6 只音箱均应有有效通道");
+            assert!(seen.insert(ch), "检测到重复 channel_route: {ch}");
+        }
+
+        // 通过路由矩阵修改后，再次触发 sync_rigs_to_audio 不得覆盖路由！
+        bridge.set_channel_route(0, Some(7));
+        bridge.set_channel_route(1, None);
+        bridge.sync_rigs_to_audio(0.050);
+        assert_eq!(bridge.channel_route(0), Some(7));
+        assert_eq!(bridge.rigs[0].channel_route, Some(7));
+        assert_eq!(bridge.channel_route(1), None);
+        assert_eq!(bridge.rigs[1].channel_route, None);
+
+        // 重置 1:1 映射后，再次 sync_rigs_to_audio 仍保持 1:1
+        bridge.reset_channel_routes_identity();
+        bridge.sync_rigs_to_audio(0.050);
+        for (i, rig) in bridge.rigs.iter().enumerate() {
+            assert_eq!(rig.channel_route, Some(i as u8));
+            assert_eq!(bridge.channel_route(i), Some(i as u8));
+        }
+    }
+
+    #[test]
+    fn apply_project_restores_mp1_target_and_input_source_and_validation_rejects_invalid() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败");
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -2.0, true);
+        bridge.set_layout_mode(SpeakerLayoutMode::Surround51);
+
+        let mut custom_seats = room.pack.seats.clone();
+        custom_seats[0].pos_rart = [10.2, 1.5, 0.25];
+        let mut proj = bridge.export_project(&room, &custom_seats);
+        proj.audio_routing.input_source = AudioInputSource::LiveVirtualAudio;
+        proj.audio_routing.selected_input_device = Some("VirtualBus 16ch".into());
+
+        let mut bridge2 = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let mut seats2 = room.pack.seats.clone();
+        bridge2.apply_project(&proj, &mut seats2);
+
+        assert!((bridge2.mp1_floor_z_rart() - 0.25).abs() < 1e-12);
+        let want_mp1 = [10.2, 1.5, 0.25 + room.pack.eye_height_seated_m];
+        for k in 0..3 {
+            assert!(
+                (bridge2.mp1_target_rart()[k] - want_mp1[k]).abs() < 1e-12,
+                "mp1_target_rart[{k}] 未随座位同步更新: got={} want={}",
+                bridge2.mp1_target_rart()[k],
+                want_mp1[k]
+            );
+        }
+        assert_eq!(bridge2.input_source, AudioInputSource::LiveVirtualAudio);
+        assert_eq!(
+            bridge2.selected_input_device.as_deref(),
+            Some("VirtualBus 16ch")
+        );
+
+        // 校验 load_from_file 拒绝 > MAX_LIVE_SOURCES (25 只扬声器)
+        let mut too_many = proj.clone();
+        while too_many.speaker_rigs.len() <= MAX_LIVE_SOURCES {
+            let mut extra = proj.speaker_rigs[0].clone();
+            extra.id = format!("EXTRA_{}", too_many.speaker_rigs.len());
+            too_many.speaker_rigs.push(extra);
+        }
+        let tmp_bad = std::env::temp_dir().join("rart_ar_phase2b_too_many_rigs.json");
+        too_many.save_to_file(&tmp_bad).expect("写出非法测试工程");
+        let load_res = RartProject::load_from_file(&tmp_bad);
+        let _ = std::fs::remove_file(&tmp_bad);
+        assert!(
+            load_res.is_err(),
+            "超过 MAX_LIVE_SOURCES (24) 的工程文件必须被拒绝"
+        );
+
+        // 校验 custom_rigs_active=true 且 speaker_rigs 为空时被拒绝
+        let mut empty_custom = proj.clone();
+        empty_custom.custom_rigs_active = true;
+        empty_custom.speaker_rigs.clear();
+        assert!(empty_custom.validate().is_err());
+
+        // 校验非有限浮点（NaN / Inf）被拒绝
+        let mut nan_proj = proj.clone();
+        nan_proj.speaker_rigs[0].gain_db = f64::NAN;
+        assert!(nan_proj.validate().is_err());
     }
 }

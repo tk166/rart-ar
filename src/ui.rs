@@ -4,13 +4,28 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use avian3d::prelude::*;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use rart_spatial::{CalibrationStatus, PitchAxisCalibrationStatus, MAX_LIVE_SOURCES};
 
 use crate::audio::{AudioBridge, AudioInputSource, HeadTrackerMode};
+use crate::constraints::{constrain_rig_to_room, GameLayer};
+use crate::coords::bevy_to_rart_vec3;
+use crate::editor::{mirror_selected_partner, AssemblyEditorState, EditorGizmoMode};
 use crate::player::PlayerState;
+use crate::project::RartProject;
+use crate::rigs::{
+    cabinet_extents_m, evaluate_rig_kinematics, min_wall_arm_length, yaw_tilt_deg_from_aim_rart,
+    MountAssembly, CEILING_DROP_MAX_M, CEILING_DROP_MIN_M, CEILING_TILT_MAX_DEG,
+    CEILING_TILT_MIN_DEG, FLOOR_STAND_BASE_RADIUS_MAX_M, FLOOR_STAND_BASE_RADIUS_MIN_M,
+    FLOOR_STAND_HEIGHT_MAX_M, FLOOR_STAND_HEIGHT_MIN_M, FLOOR_STAND_TILT_MAX_DEG,
+    FLOOR_STAND_TILT_MIN_DEG, WALL_ARM_MAX_M, WALL_PAN_MAX_DEG, WALL_PAN_MIN_DEG,
+    WALL_TILT_MAX_DEG, WALL_TILT_MIN_DEG,
+};
+use crate::speakers::SpeakerRole;
 use crate::stereo::{QualityPreset, StereoConfig, StereoMode};
+use crate::StartupRoom;
 
 /// 跨平台系统 CJK 字体候选路径（免仓库内嵌大字体文件，按优先级回退）。
 const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
@@ -107,22 +122,25 @@ impl HudState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hud_ui_system(
     mut font_ready: Local<bool>,
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
+    room: Res<StartupRoom>,
     mut hud: ResMut<HudState>,
     mut player: ResMut<PlayerState>,
     mut stereo: ResMut<StereoConfig>,
+    mut editor: ResMut<AssemblyEditorState>,
+    spatial_query: SpatialQuery,
     mut audio: NonSendMut<AudioBridge>,
 ) {
-    if keys.just_pressed(KeyCode::KeyH) {
-        hud.visible = !hud.visible;
-    }
-
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    if !ctx.egui_wants_keyboard_input() && keys.just_pressed(KeyCode::KeyH) {
+        hud.visible = !hud.visible;
+    }
     if !*font_ready {
         install_cjk_fonts(ctx);
         *font_ready = true;
@@ -712,6 +730,7 @@ pub fn hud_ui_system(
                         crate::speakers::SpeakerLayoutMode::MonoCenter,
                         crate::speakers::SpeakerLayoutMode::Surround51,
                         crate::speakers::SpeakerLayoutMode::Atmos714,
+                        crate::speakers::SpeakerLayoutMode::Atmos916,
                     ] {
                         if ui
                             .selectable_label(next_layout == m, m.label(is_zh))
@@ -735,7 +754,13 @@ pub fn hud_ui_system(
                         (crate::speakers::SpeakerLayoutMode::Atmos714, true) => {
                             "Atmos 7.1.4 (12声道: 7地面 + LFE 120Hz LPF + 4高度，共享 FOA 加速)"
                         }
-                        _ => "Atmos 7.1.4 (12ch: 7 bed + LFE 120Hz LPF + 4 height, shared FOA)",
+                        (crate::speakers::SpeakerLayoutMode::Atmos714, false) => {
+                            "Atmos 7.1.4 (12ch: 7 bed + LFE 120Hz LPF + 4 height, shared FOA)"
+                        }
+                        (crate::speakers::SpeakerLayoutMode::Atmos916, true) => {
+                            "Atmos 9.1.6 (16声道: 9地面 + LFE 120Hz LPF + 6高度，共享 FOA 加速)"
+                        }
+                        _ => "Atmos 9.1.6 (16ch: 9 bed + LFE 120Hz LPF + 6 height, shared FOA)",
                     };
                     ui.label(
                         egui::RichText::new(info_txt)
@@ -772,16 +797,22 @@ pub fn hud_ui_system(
                         })
                         .clicked()
                     {
-                        let target = player
-                            .pack
-                            .seats
-                            .first()
-                            .map(|s| s.pos_rart)
-                            .unwrap_or(player.pack.default_spawn.pos_rart);
+                        let target = audio.mp1_target_rart();
                         audio.aim_stereo_at_point(target);
                     }
                 }
             }
+
+            ui.separator();
+            draw_assembly_editor_ui(
+                ui,
+                &mut editor,
+                &mut audio,
+                &mut player,
+                &room.0,
+                &spatial_query,
+                is_zh,
+            );
 
             ui.separator();
             draw_head_tracking_ui(ui, &mut audio, &player, is_zh);
@@ -1508,6 +1539,616 @@ fn draw_head_tracking_ui(
         });
 }
 
+fn draw_assembly_editor_ui(
+    ui: &mut egui::Ui,
+    editor: &mut AssemblyEditorState,
+    audio: &mut AudioBridge,
+    player: &mut PlayerState,
+    room: &crate::room_pack::LoadedRoom,
+    spatial_query: &SpatialQuery,
+    is_zh: bool,
+) {
+    let hdr_title = if is_zh {
+        "扬声器装配与支架编辑 (Assembly Mode)"
+    } else {
+        "Assembly & Rig Editor (Phase 2)"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(hdr_title).strong())
+        .id_salt("assembly_rig_editor_section")
+        .default_open(editor.enabled)
+        .show(ui, |ui| {
+            // 1. 装配模式总开关
+            let was_enabled = editor.enabled;
+            let toggle_txt = if is_zh {
+                "启用装配编辑模式 (LMB 拾取/拖拽 · RMB 环视)"
+            } else {
+                "Assembly Mode (LMB: Pick/Gizmo · RMB: Look)"
+            };
+            ui.checkbox(&mut editor.enabled, toggle_txt);
+            if editor.enabled && !was_enabled && editor.selected_rig_idx.is_none() && !audio.rigs.is_empty() {
+                editor.selected_rig_idx = Some(0);
+            }
+            if !editor.enabled {
+                editor.surface_snap_armed = false;
+            }
+
+            if editor.enabled {
+                // 2. Gizmo 模式 + 吸附 + 镜像开关
+                ui.horizontal_wrapped(|ui| {
+                    for mode in [EditorGizmoMode::Translate, EditorGizmoMode::Rotate] {
+                        if ui
+                            .selectable_label(editor.gizmo_mode == mode, mode.label(is_zh))
+                            .clicked()
+                        {
+                            editor.gizmo_mode = mode;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut editor.snapping,
+                        if is_zh { "步进吸附 (5cm / 5°)" } else { "Snap (5cm / 5°)" },
+                    );
+                    ui.checkbox(
+                        &mut editor.mirror_edit,
+                        if is_zh { "左右镜像联动 (Mirror L/R)" } else { "Mirror L/R" },
+                    );
+                });
+
+                // 3. 快捷操作栏
+                let can_add_rig = audio.rigs.len() < MAX_LIVE_SOURCES;
+                let cap_tip = if is_zh {
+                    format!("已达实时声源上限（{MAX_LIVE_SOURCES} 只）")
+                } else {
+                    format!("Max live sources reached ({MAX_LIVE_SOURCES})")
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(if is_zh { "全部瞄准 MP1" } else { "Aim All → MP1" })
+                        .clicked()
+                    {
+                        audio.aim_all_rigs_at_mp1();
+                    }
+                    let add_mon_clicked = ui
+                        .add_enabled_ui(can_add_rig, |ui| {
+                            ui.small_button(if is_zh { "+ 添加监听" } else { "+ Add Monitor" })
+                        })
+                        .inner
+                        .on_disabled_hover_text(&cap_tip)
+                        .clicked();
+                    if add_mon_clicked {
+                        let mp1 = audio.mp1_target_rart();
+                        let fwd = audio.stage_fwd_rart();
+                        let anchor = [
+                            mp1[0] - fwd[0] * 2.5,
+                            mp1[1] - fwd[1] * 2.5,
+                            audio.mp1_floor_z_rart(),
+                        ];
+                        let mount = MountAssembly::FloorStand {
+                            anchor_rart: anchor,
+                            stand_height_m: 0.85,
+                            yaw_deg: 0.0,
+                            tilt_deg: 0.0,
+                            base_radius_m: 0.24,
+                        };
+                        if let Some(new_idx) =
+                            audio.add_rig_uncommitted(mount, SpeakerRole::FullRange)
+                        {
+                            constrain_rig_to_room(&mut audio.rigs[new_idx], None, spatial_query);
+                            audio.sync_rigs_to_audio(0.080);
+                            editor.selected_rig_idx = Some(new_idx);
+                        }
+                    }
+                    let add_sub_clicked = ui
+                        .add_enabled_ui(can_add_rig, |ui| {
+                            ui.small_button(if is_zh { "+ 添加超低" } else { "+ Add Sub" })
+                        })
+                        .inner
+                        .on_disabled_hover_text(&cap_tip)
+                        .clicked();
+                    if add_sub_clicked {
+                        let mp1 = audio.mp1_target_rart();
+                        let fwd = audio.stage_fwd_rart();
+                        let ac_pos = [
+                            mp1[0] - fwd[0] * 3.0,
+                            mp1[1] - fwd[1] * 3.0 + 1.0,
+                            audio.mp1_floor_z_rart() + 0.28,
+                        ];
+                        let mount = MountAssembly::FreeMount {
+                            acoustic_pos_rart: ac_pos,
+                            yaw_deg: 0.0,
+                            pitch_deg: 0.0,
+                            roll_deg: 0.0,
+                        };
+                        if let Some(new_idx) =
+                            audio.add_rig_uncommitted(mount, SpeakerRole::CompactSubwoofer)
+                        {
+                            constrain_rig_to_room(&mut audio.rigs[new_idx], None, spatial_query);
+                            audio.sync_rigs_to_audio(0.080);
+                            editor.selected_rig_idx = Some(new_idx);
+                        }
+                    }
+                    if ui
+                        .small_button(if is_zh { "恢复模板" } else { "Reset Template" })
+                        .clicked()
+                    {
+                        audio.reset_rigs_to_template();
+                        if !audio.rigs.is_empty() {
+                            editor.selected_rig_idx = Some(0);
+                        }
+                    }
+                });
+
+                if let Some(sel) = editor.selected_rig_idx {
+                    if sel < audio.rigs.len() {
+                        ui.horizontal_wrapped(|ui| {
+                            let snap_lbl = if editor.surface_snap_armed {
+                                if is_zh {
+                                    "● 吸附武装中（点击墙/地/顶）"
+                                } else {
+                                    "● Armed: Click Wall/Floor/Ceiling"
+                                }
+                            } else if is_zh {
+                                "吸附到房间表面"
+                            } else {
+                                "Snap Selected to Surface"
+                            };
+                            let btn = if editor.surface_snap_armed {
+                                egui::Button::new(
+                                    egui::RichText::new(snap_lbl)
+                                        .color(egui::Color32::from_rgb(251, 191, 36)),
+                                )
+                            } else {
+                                egui::Button::new(snap_lbl)
+                            };
+                            if ui.add(btn).clicked() {
+                                editor.surface_snap_armed = !editor.surface_snap_armed;
+                            }
+                            if audio.rigs.len() > 1
+                                && ui
+                                    .small_button(if is_zh { "删除选中" } else { "Delete Selected" })
+                                    .clicked()
+                            {
+                                if audio.remove_rig(sel) {
+                                    editor.selected_rig_idx = if audio.rigs.is_empty() {
+                                        None
+                                    } else {
+                                        Some(sel.min(audio.rigs.len() - 1))
+                                    };
+                                }
+                            }
+                        });
+                    }
+                }
+
+                // 4. 扬声器列表选择器
+                if !audio.rigs.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            format!("扬声器节点 ({}):", audio.rigs.len())
+                        } else {
+                            format!("Speaker Rigs ({}):", audio.rigs.len())
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, rig) in audio.rigs.iter().enumerate() {
+                            let tag = match rig.mount {
+                                MountAssembly::FloorStand { .. } => "F",
+                                MountAssembly::WallBracket { .. } => "W",
+                                MountAssembly::CeilingRig { .. } => "C",
+                                MountAssembly::FreeMount { .. } => "6D",
+                            };
+                            let ch_str = match rig.channel_route {
+                                Some(c) => format!("Ch{}", c + 1),
+                                None => "M".into(),
+                            };
+                            let chip = format!("{} [{}·{}]", rig.id, tag, ch_str);
+                            if ui
+                                .selectable_label(editor.selected_rig_idx == Some(idx), chip)
+                                .clicked()
+                            {
+                                editor.selected_rig_idx = Some(idx);
+                            }
+                        }
+                    });
+                }
+
+                // 5. 选中扬声器参数检查器
+                if let Some(sel) = editor.selected_rig_idx {
+                    if sel < audio.rigs.len() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let rig_id = audio.rigs[sel].id.clone();
+                        let cur_tag = audio.rigs[sel].mount.kind_tag();
+                        let cur_mount_lbl = audio.rigs[sel].mount.kind_label(is_zh);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {rig_id} ({cur_mount_lbl})",
+                                if is_zh { "当前选中" } else { "Inspector" }
+                            ))
+                            .strong()
+                            .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+
+                        // 支架类型切换（切换时自动基于 SpatialQuery 吸附到地板/最近墙面/天花）
+                        let mut desired_mount_kind: Option<&'static str> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (tag, en, zh) in [
+                                ("FloorStand", "Floor Stand", "落地架"),
+                                ("WallBracket", "Wall Bracket", "壁挂架"),
+                                ("CeilingRig", "Ceiling Rig", "天花吊"),
+                                ("FreeMount", "Free Mount", "自由"),
+                            ] {
+                                let lbl = if is_zh { zh } else { en };
+                                if ui.selectable_label(cur_tag == tag, lbl).clicked() && cur_tag != tag {
+                                    desired_mount_kind = Some(tag);
+                                }
+                            }
+                        });
+
+                        let mut modified = false;
+                        if let Some(new_kind) = desired_mount_kind {
+                            let prev_ev = evaluate_rig_kinematics(&audio.rigs[sel]);
+                            let ac_bevy = prev_ev.cabinet_transform_bevy.translation;
+                            let (yaw, tilt) = yaw_tilt_deg_from_aim_rart(prev_ev.aim_rart);
+                            let extents =
+                                cabinet_extents_m(audio.rigs[sel].visual_kind, audio.rigs[sel].role);
+                            let filter = SpatialQueryFilter::from_mask(GameLayer::RoomShell);
+
+                            audio.rigs[sel].mount = match new_kind {
+                                "FloorStand" => {
+                                    let anchor_bevy = spatial_query
+                                        .cast_ray(ac_bevy + Vec3::Y * 0.5, Dir3::NEG_Y, 15.0, false, &filter)
+                                        .map(|h| ac_bevy + Vec3::Y * (0.5 - h.distance))
+                                        .unwrap_or(prev_ev.anchor_bevy);
+                                    MountAssembly::FloorStand {
+                                        anchor_rart: bevy_to_rart_vec3(anchor_bevy),
+                                        stand_height_m: 0.85,
+                                        yaw_deg: yaw as f32,
+                                        tilt_deg: (tilt as f32)
+                                            .clamp(FLOOR_STAND_TILT_MIN_DEG, FLOOR_STAND_TILT_MAX_DEG),
+                                        base_radius_m: 0.24,
+                                    }
+                                }
+                                "WallBracket" => {
+                                    // 探测 8 个水平方向找到最近墙面自动贴合
+                                    let mut best_wall: Option<(f32, Vec3, Vec3)> = None;
+                                    for k in 0..8 {
+                                        let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                                        let dv = Vec3::new(a.cos(), 0.0, a.sin());
+                                        if let Ok(d) = Dir3::new(dv) {
+                                            if let Some(h) =
+                                                spatial_query.cast_ray(ac_bevy, d, 25.0, false, &filter)
+                                            {
+                                                if h.normal.y.abs() < 0.72
+                                                    && best_wall.map_or(true, |(bd, _, _)| h.distance < bd)
+                                                {
+                                                    let mut hn = h.normal.normalize_or(-dv);
+                                                    if hn.dot(dv) > 0.0 {
+                                                        hn = -hn;
+                                                    }
+                                                    best_wall =
+                                                        Some((h.distance, ac_bevy + dv * h.distance, hn));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let (wpos, wn) = best_wall
+                                        .map(|(_, p, n)| (p, n))
+                                        .unwrap_or((ac_bevy, Vec3::NEG_Z));
+                                    let min_arm = min_wall_arm_length(extents, 0.0, -10.0);
+                                    MountAssembly::WallBracket {
+                                        anchor_rart: bevy_to_rart_vec3(wpos),
+                                        wall_normal_rart: bevy_to_rart_vec3(wn),
+                                        arm_length_m: (min_arm + 0.04).min(WALL_ARM_MAX_M),
+                                        pan_deg: 0.0,
+                                        tilt_deg: -10.0,
+                                    }
+                                }
+                                "CeilingRig" => {
+                                    let c_bevy = spatial_query
+                                        .cast_ray(ac_bevy, Dir3::Y, 20.0, false, &filter)
+                                        .map(|h| ac_bevy + Vec3::Y * h.distance)
+                                        .unwrap_or(ac_bevy + Vec3::Y * 2.0);
+                                    let drop = (c_bevy.y - ac_bevy.y - extents[1] * 0.5)
+                                        .clamp(CEILING_DROP_MIN_M, CEILING_DROP_MAX_M);
+                                    MountAssembly::CeilingRig {
+                                        ceiling_anchor_rart: bevy_to_rart_vec3(c_bevy),
+                                        drop_length_m: drop,
+                                        yaw_deg: yaw as f32,
+                                        tilt_deg: (tilt as f32)
+                                            .clamp(CEILING_TILT_MIN_DEG, CEILING_TILT_MAX_DEG),
+                                        dual_wire: true,
+                                    }
+                                }
+                                _ => MountAssembly::FreeMount {
+                                    acoustic_pos_rart: prev_ev.acoustic_pos_rart,
+                                    yaw_deg: yaw as f32,
+                                    pitch_deg: (tilt as f32).clamp(-85.0, 85.0),
+                                    roll_deg: 0.0,
+                                },
+                            };
+                            modified = true;
+                        }
+
+                        // 按当前安装件显示精确参数滑块
+                        let extents =
+                            cabinet_extents_m(audio.rigs[sel].visual_kind, audio.rigs[sel].role);
+                        let prev_ac_bevy = evaluate_rig_kinematics(&audio.rigs[sel])
+                            .cabinet_transform_bevy
+                            .translation;
+
+                        match &mut audio.rigs[sel].mount {
+                            MountAssembly::FloorStand {
+                                stand_height_m,
+                                yaw_deg,
+                                tilt_deg,
+                                base_radius_m,
+                                ..
+                            } => {
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            stand_height_m,
+                                            FLOOR_STAND_HEIGHT_MIN_M..=FLOOR_STAND_HEIGHT_MAX_M,
+                                        )
+                                        .text(if is_zh { "支架高度 (m)" } else { "Stand Height (m)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(yaw_deg, -180.0..=180.0)
+                                            .text(if is_zh { "偏航 Yaw (°)" } else { "Yaw (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            tilt_deg,
+                                            FLOOR_STAND_TILT_MIN_DEG..=FLOOR_STAND_TILT_MAX_DEG,
+                                        )
+                                        .text(if is_zh { "俯仰 Tilt (°)" } else { "Tilt (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            base_radius_m,
+                                            FLOOR_STAND_BASE_RADIUS_MIN_M
+                                                ..=FLOOR_STAND_BASE_RADIUS_MAX_M,
+                                        )
+                                        .text(if is_zh { "底座半径 (m)" } else { "Base Radius (m)" }),
+                                    )
+                                    .changed();
+                            }
+                            MountAssembly::WallBracket {
+                                arm_length_m,
+                                pan_deg,
+                                tilt_deg,
+                                ..
+                            } => {
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            pan_deg,
+                                            WALL_PAN_MIN_DEG..=WALL_PAN_MAX_DEG,
+                                        )
+                                        .text(if is_zh { "水平偏转 Pan (°)" } else { "Pan (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            tilt_deg,
+                                            WALL_TILT_MIN_DEG..=WALL_TILT_MAX_DEG,
+                                        )
+                                        .text(if is_zh { "俯仰 Tilt (°)" } else { "Tilt (°)" }),
+                                    )
+                                    .changed();
+                                let min_arm = min_wall_arm_length(extents, *pan_deg, *tilt_deg);
+                                if *arm_length_m < min_arm {
+                                    *arm_length_m = min_arm;
+                                }
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(arm_length_m, min_arm..=WALL_ARM_MAX_M)
+                                            .text(if is_zh { "悬臂长度 (m)" } else { "Arm Length (m)" }),
+                                    )
+                                    .changed();
+                            }
+                            MountAssembly::CeilingRig {
+                                drop_length_m,
+                                yaw_deg,
+                                tilt_deg,
+                                dual_wire,
+                                ..
+                            } => {
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            drop_length_m,
+                                            CEILING_DROP_MIN_M..=CEILING_DROP_MAX_M,
+                                        )
+                                        .text(if is_zh { "吊杆/钢索长 (m)" } else { "Drop Length (m)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(yaw_deg, -180.0..=180.0)
+                                            .text(if is_zh { "偏航 Yaw (°)" } else { "Yaw (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            tilt_deg,
+                                            CEILING_TILT_MIN_DEG..=CEILING_TILT_MAX_DEG,
+                                        )
+                                        .text(if is_zh { "俯仰 Tilt (°)" } else { "Tilt (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .checkbox(
+                                        dual_wire,
+                                        if is_zh { "双钢索防旋转吊装" } else { "Dual Steel Wire" },
+                                    )
+                                    .changed();
+                            }
+                            MountAssembly::FreeMount {
+                                acoustic_pos_rart,
+                                yaw_deg,
+                                pitch_deg,
+                                roll_deg,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label("RART XYZ:");
+                                    for axis in 0..3 {
+                                        modified |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut acoustic_pos_rart[axis])
+                                                    .speed(0.02)
+                                                    .max_decimals(2),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(yaw_deg, -180.0..=180.0)
+                                            .text(if is_zh { "偏航 Yaw (°)" } else { "Yaw (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(pitch_deg, -85.0..=85.0)
+                                            .text(if is_zh { "俯仰 Pitch (°)" } else { "Pitch (°)" }),
+                                    )
+                                    .changed();
+                                modified |= ui
+                                    .add(
+                                        egui::Slider::new(roll_deg, -180.0..=180.0)
+                                            .text(if is_zh { "横滚 Roll (°)" } else { "Roll (°)" }),
+                                    )
+                                    .changed();
+                            }
+                        }
+
+                        // 增益与角色调节
+                        let mut gain_f32 = audio.rigs[sel].gain_db as f32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut gain_f32, -24.0..=12.0)
+                                    .text(if is_zh { "声源增益 (dB)" } else { "Rig Gain (dB)" }),
+                            )
+                            .changed()
+                        {
+                            audio.rigs[sel].gain_db = gain_f32 as f64;
+                            modified = true;
+                        }
+                        let mut role = audio.rigs[sel].role;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if is_zh { "角色:" } else { "Role:" });
+                            for (r, en, zh) in [
+                                (SpeakerRole::FullRange, "FullRange", "全频"),
+                                (SpeakerRole::CompactSubwoofer, "Sub (120Hz)", "超低"),
+                                (SpeakerRole::HeightMonitor, "Height", "高度"),
+                            ] {
+                                if ui.selectable_label(role == r, if is_zh { zh } else { en }).clicked() {
+                                    role = r;
+                                }
+                            }
+                        });
+                        if role != audio.rigs[sel].role {
+                            audio.rigs[sel].role = role;
+                            modified = true;
+                        }
+
+                        if modified {
+                            constrain_rig_to_room(
+                                &mut audio.rigs[sel],
+                                Some(prev_ac_bevy),
+                                spatial_query,
+                            );
+                            if editor.mirror_edit {
+                                mirror_selected_partner(audio, sel, spatial_query);
+                            }
+                            audio.custom_rigs_active = true;
+                            audio.sync_rigs_to_audio(0.060);
+                        }
+                    }
+                }
+            }
+
+            // 6. rart_project.json 工程文件保存 / 加载
+            ui.add_space(4.0);
+            ui.separator();
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "工程文件 (rart_project.json):"
+                } else {
+                    "Project File (rart_project.json):"
+                })
+                .small()
+                .strong(),
+            );
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.project_path).desired_width(185.0),
+                );
+                if ui.button(if is_zh { "保存" } else { "Save" }).clicked() {
+                    let path = Path::new(editor.project_path.trim());
+                    let proj = audio.export_project(room, &player.pack.seats);
+                    match proj.save_to_file(path) {
+                        Ok(()) => {
+                            editor.project_status = Some(format!(
+                                "{} ({})",
+                                if is_zh { "已保存工程" } else { "Saved project" },
+                                path.display()
+                            ));
+                            editor.project_error = None;
+                        }
+                        Err(e) => {
+                            editor.project_error = Some(e);
+                            editor.project_status = None;
+                        }
+                    }
+                }
+                if ui.button(if is_zh { "加载" } else { "Load" }).clicked() {
+                    let path = Path::new(editor.project_path.trim());
+                    match RartProject::load_from_file(path) {
+                        Ok(proj) => {
+                            audio.apply_project(&proj, &mut player.pack.seats);
+                            editor.selected_rig_idx = if audio.rigs.is_empty() {
+                                None
+                            } else {
+                                Some(0)
+                            };
+                            editor.project_status = Some(format!(
+                                "{} ({} rigs)",
+                                if is_zh { "已加载工程" } else { "Loaded project" },
+                                audio.rigs.len()
+                            ));
+                            editor.project_error = None;
+                        }
+                        Err(e) => {
+                            editor.project_error = Some(e);
+                            editor.project_status = None;
+                        }
+                    }
+                }
+            });
+            if let Some(ref st) = editor.project_status {
+                ui.colored_label(egui::Color32::from_rgb(134, 239, 172), st);
+            }
+            if let Some(ref err) = editor.project_error {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
+        });
+}
+
 fn draw_seat_prompt_pill(ui: &mut egui::Ui, msg: &str) {
     egui::Frame::new()
         .fill(egui::Color32::from_rgba_unmultiplied(14, 20, 30, 220))
@@ -1577,6 +2218,9 @@ mod tests {
             crate::speakers::SpeakerLayoutMode::StereoPair.label(is_zh),
             crate::speakers::SpeakerLayoutMode::Surround51.label(is_zh),
             crate::speakers::SpeakerLayoutMode::Atmos714.label(is_zh),
+            crate::speakers::SpeakerLayoutMode::Atmos916.label(is_zh),
+            crate::editor::EditorGizmoMode::Translate.label(is_zh),
+            crate::editor::EditorGizmoMode::Rotate.label(is_zh),
             crate::audio::HeadTrackerMode::ExternalMouse.label(is_zh),
             crate::audio::HeadTrackerMode::Rp2040Serial.label(is_zh),
             crate::audio::HeadTrackerMode::OpenTrackUdp.label(is_zh),

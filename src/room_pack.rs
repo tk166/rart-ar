@@ -50,7 +50,7 @@ impl Default for SpawnSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SeatSpec {
     pub id: String,
     pub label: String,

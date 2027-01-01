@@ -33,9 +33,11 @@ bevy = { version = "0.20", default-features = false, features = [
 ] }
 bevy_egui = "0.43"
 avian3d = "0.8"
+transform-gizmo-egui = "0.11"
+mint = "0.5"
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 claxon = "0.4"
 
 # Native desktop targets (macOS / Linux / Windows): enable multi-threading + cpal real-time audio

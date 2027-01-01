@@ -12,12 +12,14 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioBridge;
 use crate::coords::rart_to_bevy_vec3;
+use crate::rigs::{EvaluatedRig, MountAssembly};
 
 /// 内置音箱视觉建模类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeakerVisualKind {
     OmniSphere,
     JblL100ClassicMkii,
@@ -93,7 +95,7 @@ impl SpeakerVisualKind {
 }
 
 /// 线阵超低音堆叠模式（标准双正向 B18 vs 心形 1 正 1 反 B18 Cardioid）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubCardioidMode {
     Standard,
     Cardioid,
@@ -111,7 +113,7 @@ impl SubCardioidMode {
 }
 
 /// 舞台声源在系统中的声学/视觉角色。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeakerRole {
     FullRange,
     LineArrayTop,
@@ -123,7 +125,7 @@ pub enum SpeakerRole {
 }
 
 /// JBL L100 Classic 经典 Quadrex 泡沫网罩状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GrilleStyle {
     Exposed,
     OrangeQuadrex,
@@ -144,7 +146,7 @@ impl GrilleStyle {
 }
 
 /// 舞台/房间声源摆位模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeakerLayoutMode {
     /// 真实大礼堂立体声左右摆位（含 Toe-in 内拗角，立体声 WAV 独立分左右声道渲染）。
     StereoPair,
@@ -154,6 +156,8 @@ pub enum SpeakerLayoutMode {
     Surround51,
     /// Dolby Atmos / ITU 7.1.4 沉浸式全景声（12 ch: FL/FR/C/LFE/LS/RS/LRS/RRS/TFL/TFR/TRL/TRR）。
     Atmos714,
+    /// Dolby Atmos / ITU 9.1.6 旗舰沉浸式全景声（16 ch: 9 地面 + LFE + 6 高度）。
+    Atmos916,
 }
 
 impl SpeakerLayoutMode {
@@ -163,15 +167,17 @@ impl SpeakerLayoutMode {
             (Self::MonoCenter, false) => "Mono Center (1.0)",
             (Self::Surround51, false) => "5.1 Surround (6ch)",
             (Self::Atmos714, false) => "7.1.4 Atmos (12ch)",
+            (Self::Atmos916, false) => "9.1.6 Atmos (16ch)",
             (Self::StereoPair, true) => "立体声双箱 (2.0)",
             (Self::MonoCenter, true) => "单声道中置 (1.0)",
             (Self::Surround51, true) => "5.1 环绕声 (6ch)",
             (Self::Atmos714, true) => "7.1.4 全景声 (12ch)",
+            (Self::Atmos916, true) => "9.1.6 全景声 (16ch)",
         }
     }
 
     pub fn is_surround(self) -> bool {
-        matches!(self, Self::Surround51 | Self::Atmos714)
+        matches!(self, Self::Surround51 | Self::Atmos714 | Self::Atmos916)
     }
 }
 
@@ -234,6 +240,96 @@ pub fn sync_speaker_props_system(
     let grille = audio.grille_style;
     let sub_mode = audio.sub_cardioid_mode;
     let mats = SpeakerMaterials::new(&mut materials);
+
+    // Phase 2B 参数化装配渲染路径：完整 3D Transform（俯仰/偏航/横滚与 aim_rart 误差 < 1e-5）+ 程序化支架硬件
+    if audio.is_parametric_rigs_mode() {
+        let evals = audio.evaluated_rigs();
+        for (rig, ev) in audio.rigs.iter().zip(evals.iter()) {
+            let cab_tf = Transform::from_translation(ev.obb_center_bevy)
+                .with_rotation(ev.obb_rotation_bevy);
+            let root_id = commands
+                .spawn((
+                    Name::new(format!("SpeakerProp_{}_{}", ev.id, ev.label)),
+                    SpeakerPropRoot,
+                    cab_tf,
+                    Visibility::default(),
+                ))
+                .id();
+
+            let mirror_x = if ev.id.contains("left")
+                || ev.id == "FL"
+                || ev.id == "LW"
+                || ev.id == "LS"
+                || ev.id == "LRS"
+                || ev.id == "TFL"
+                || ev.id == "TML"
+                || ev.id == "TRL"
+            {
+                -1.0
+            } else {
+                1.0
+            };
+
+            match ev.role {
+                SpeakerRole::CompactSubwoofer => {
+                    spawn_centered_compact_sub_children(&mut commands, root_id, &mut meshes, &mats);
+                }
+                SpeakerRole::HeightMonitor => {
+                    spawn_height_monitor_children(&mut commands, root_id, &mut meshes, &mats);
+                }
+                SpeakerRole::SubwooferStack => {
+                    spawn_vtx_b18_sub_stack_children(
+                        &mut commands,
+                        root_id,
+                        &mut meshes,
+                        &mats,
+                        sub_mode == SubCardioidMode::Cardioid,
+                    );
+                }
+                SpeakerRole::LineArrayTop | SpeakerRole::FullRange => match ev.visual_kind {
+                    SpeakerVisualKind::OmniSphere => {
+                        spawn_centered_omni_sphere_children(
+                            &mut commands,
+                            root_id,
+                            &mut meshes,
+                            &mats,
+                        );
+                    }
+                    SpeakerVisualKind::JblL100ClassicMkii => {
+                        spawn_jbl_l100_cabinet_body(
+                            &mut commands,
+                            root_id,
+                            &mut meshes,
+                            &mats,
+                            grille,
+                            mirror_x,
+                        );
+                    }
+                    SpeakerVisualKind::Jbl4367 => {
+                        spawn_centered_jbl_4367_cabinet(
+                            &mut commands,
+                            root_id,
+                            &mut meshes,
+                            &mats,
+                        );
+                    }
+                    SpeakerVisualKind::JblVtxA8B18LineArray
+                    | SpeakerVisualKind::GenericMonitor => {
+                        spawn_centered_generic_monitor_cabinet(
+                            &mut commands,
+                            root_id,
+                            &mut meshes,
+                            &mats,
+                        );
+                    }
+                },
+            }
+
+            // 按安装件类型绘制精确衔接于 anchor_bevy ↔ pivot_bevy ↔ 箱体的 PBR 支架硬件
+            spawn_mount_hardware(&mut commands, &mut meshes, &mats, &rig.mount, ev);
+        }
+        return;
+    }
 
     for pl in &audio.placements {
         let root_tf = if pl.role == SpeakerRole::HeightMonitor {
@@ -605,6 +701,22 @@ fn spawn_jbl_l100_children(
         ))
         .id();
     commands.entity(root).add_child(cab_root);
+
+    spawn_jbl_l100_cabinet_body(commands, cab_root, meshes, mats, grille, mirror_x);
+}
+
+/// JBL L100 Classic MKII 纯箱体（几何中心位于局部原点，`-Z` 为正前面板，适用于任意 3D 支架）。
+fn spawn_jbl_l100_cabinet_body(
+    commands: &mut Commands,
+    cab_root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+    grille: GrilleStyle,
+    mirror_x: f32,
+) {
+    let w = 0.3896f32;
+    let h = 0.6365f32;
+    let d = 0.3715f32;
 
     // 严格分层的 Z 坐标布局（零共面，彻底杜绝 Z-fighting）：
     // - 胡桃木主箱体：z ∈ [-d/2 + 0.032, +d/2]
@@ -1512,6 +1624,310 @@ fn spawn_height_monitor_children(
         mats.jbl_badge_orange.clone(),
         Transform::from_xyz(0.0, -h * 0.42, fz - 0.004),
     );
+}
+
+/// 居中 Omni 全向测量球（无自带落地柱，供参数化支架挂载）。
+fn spawn_centered_omni_sphere_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Sphere::new(0.20)),
+        mats.omni_orb.clone(),
+        Transform::IDENTITY,
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.24, 0.016)),
+        mats.brass.clone(),
+        Transform::IDENTITY,
+    );
+}
+
+/// 居中 JBL 4367 主箱体（几何中心位于局部原点，复用原始 1:1 真实建模平移 `-cy`）。
+fn spawn_centered_jbl_4367_cabinet(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let cy = 0.042 + 0.941 * 0.5;
+    let inner = commands
+        .spawn((Transform::from_xyz(0.0, -cy, 0.0), Visibility::default()))
+        .id();
+    commands.entity(root).add_child(inner);
+    spawn_jbl_4367_children(commands, inner, meshes, mats);
+}
+
+/// 居中通用监听箱体（几何中心位于局部原点，无内置脚架）。
+fn spawn_centered_generic_monitor_cabinet(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let w = 0.30f32;
+    let h = 0.50f32;
+    let d = 0.32f32;
+    let rot_face = Quat::from_rotation_x(FRAC_PI_2);
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w, h, d)),
+        mats.walnut.clone(),
+        Transform::IDENTITY,
+    );
+    let fz = -d * 0.5;
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.095, 0.009)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, -0.08, fz - 0.003).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cylinder::new(0.088, 0.006)),
+        mats.dark_cone.clone(),
+        Transform::from_xyz(0.0, -0.08, fz - 0.001).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cylinder::new(0.042, 0.006)),
+        mats.dark_steel.clone(),
+        Transform::from_xyz(0.0, 0.12, fz - 0.003).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Sphere::new(0.015)),
+        mats.titanium_dome.clone(),
+        Transform::from_xyz(0.0, 0.12, fz - 0.006).with_scale(Vec3::new(1.0, 1.0, 0.55)),
+    );
+}
+
+/// 居中紧凑超低音箱体（几何中心位于局部原点）。
+fn spawn_centered_compact_sub_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let cy = 0.016 + 0.52 * 0.5;
+    let inner = commands
+        .spawn((Transform::from_xyz(0.0, -cy, 0.0), Visibility::default()))
+        .id();
+    commands.entity(root).add_child(inner);
+    spawn_compact_sub_children(commands, inner, meshes, mats);
+}
+
+/// 按参数化安装硬件类型（`FloorStand` / `WallBracket` / `CeilingRig`）从单源运动学结果生成 PBR 支架几何。
+fn spawn_mount_hardware(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+    mount: &MountAssembly,
+    ev: &EvaluatedRig,
+) {
+    match mount {
+        MountAssembly::FloorStand { .. } => {
+            let hw_root = commands
+                .spawn((
+                    Name::new(format!("MountFloorStand_{}", ev.id)),
+                    SpeakerPropRoot,
+                    Transform::IDENTITY,
+                    Visibility::default(),
+                ))
+                .id();
+            let base_r = ev.base_radius_m.clamp(0.14, 0.45);
+            let base_h = 0.032f32;
+            // 加重圆形钢制底座
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cylinder::new(base_r, base_h)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(ev.anchor_bevy + Vec3::Y * (base_h * 0.5)),
+            );
+            // 竖直伸缩支撑立柱（精准连接底座顶面到托盘支点）
+            let pole_h = (ev.pivot_bevy.y - (ev.anchor_bevy.y + base_h)).max(0.08);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cylinder::new(0.022, pole_h)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(
+                    ev.anchor_bevy + Vec3::Y * (base_h + pole_h * 0.5),
+                ),
+            );
+            // 顶部倾斜托盘与俯仰铰链
+            let tray_w = (ev.obb_half_extents_bevy.x * 1.75).max(0.18);
+            let tray_d = (ev.obb_half_extents_bevy.z * 1.65).max(0.18);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cylinder::new(0.034, 0.045)),
+                mats.brushed_alu.clone(),
+                Transform::from_translation(ev.pivot_bevy),
+            );
+            let tray_pos = ev.obb_center_bevy
+                - ev.obb_rotation_bevy * Vec3::new(0.0, ev.obb_half_extents_bevy.y + 0.009, 0.0);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cuboid::new(tray_w, 0.018, tray_d)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(tray_pos).with_rotation(ev.obb_rotation_bevy),
+            );
+        }
+        MountAssembly::WallBracket { .. } => {
+            let hw_root = commands
+                .spawn((
+                    Name::new(format!("MountWallBracket_{}", ev.id)),
+                    SpeakerPropRoot,
+                    Transform::IDENTITY,
+                    Visibility::default(),
+                ))
+                .id();
+            let n = ev.wall_normal_bevy.unwrap_or(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+            let up = if n.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+            let flange_rot = Transform::IDENTITY.looking_to(n, up).rotation;
+            // 墙面安装法兰板（贴墙放置）
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cuboid::new(0.15, 0.20, 0.018)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(ev.anchor_bevy + n * 0.009).with_rotation(flange_rot),
+            );
+            // 4 枚固定膨胀螺栓
+            let bolt_mesh = meshes.add(Cylinder::new(0.007, 0.012));
+            for sx in [-0.052f32, 0.052] {
+                for sy in [-0.072f32, 0.072] {
+                    let bpos = ev.anchor_bevy + flange_rot * Vec3::new(sx, sy, -0.020);
+                    spawn_part(
+                        commands,
+                        hw_root,
+                        bolt_mesh.clone(),
+                        mats.brushed_alu.clone(),
+                        Transform::from_translation(bpos)
+                            .with_rotation(flange_rot * Quat::from_rotation_x(FRAC_PI_2)),
+                    );
+                }
+            }
+            // 墙面伸出悬臂与球形万向节
+            let arm_vec = ev.pivot_bevy - (ev.anchor_bevy + n * 0.018);
+            let arm_len = arm_vec.length().max(0.04);
+            let arm_dir = arm_vec.normalize_or(n);
+            let arm_rot = Quat::from_rotation_arc(Vec3::Y, arm_dir);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cylinder::new(0.018, arm_len)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(ev.anchor_bevy + n * 0.018 + arm_vec * 0.5)
+                    .with_rotation(arm_rot),
+            );
+            // 球头万向关节（位于箱体背面与臂端衔接处）
+            let rear_joint =
+                ev.obb_center_bevy + ev.obb_rotation_bevy * Vec3::new(0.0, 0.0, ev.obb_half_extents_bevy.z);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Sphere::new(0.036)),
+                mats.brushed_alu.clone(),
+                Transform::from_translation(rear_joint),
+            );
+        }
+        MountAssembly::CeilingRig { .. } => {
+            let hw_root = commands
+                .spawn((
+                    Name::new(format!("MountCeilingRig_{}", ev.id)),
+                    SpeakerPropRoot,
+                    Transform::IDENTITY,
+                    Visibility::default(),
+                ))
+                .id();
+            // 天花固定圆盘
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cylinder::new(0.085, 0.020)),
+                mats.dark_steel.clone(),
+                Transform::from_translation(ev.anchor_bevy - Vec3::Y * 0.010),
+            );
+            // 单钢索或双钢索吊装线
+            let wire_len = (ev.anchor_bevy.y - ev.pivot_bevy.y).max(0.06);
+            let wire_mesh = meshes.add(Cylinder::new(0.0055, wire_len));
+            let cab_right_horiz = {
+                let r = ev.obb_rotation_bevy * Vec3::X;
+                Vec3::new(r.x, 0.0, r.z).normalize_or(Vec3::X)
+            };
+            let yoke_half_w = ev.obb_half_extents_bevy.x + 0.025;
+            if ev.dual_wire {
+                for sx in [-1.0f32, 1.0] {
+                    let off = cab_right_horiz * (sx * yoke_half_w * 0.78);
+                    let mid = Vec3::new(
+                        ev.anchor_bevy.x + off.x,
+                        ev.pivot_bevy.y + wire_len * 0.5,
+                        ev.anchor_bevy.z + off.z,
+                    );
+                    spawn_part(
+                        commands,
+                        hw_root,
+                        wire_mesh.clone(),
+                        mats.brushed_alu.clone(),
+                        Transform::from_translation(mid),
+                    );
+                }
+            } else {
+                let mid = Vec3::new(
+                    ev.anchor_bevy.x,
+                    ev.pivot_bevy.y + wire_len * 0.5,
+                    ev.anchor_bevy.z,
+                );
+                spawn_part(
+                    commands,
+                    hw_root,
+                    wire_mesh,
+                    mats.brushed_alu.clone(),
+                    Transform::from_translation(mid),
+                );
+            }
+            // 顶部横梁 U 型吊轭 + 两侧吊臂
+            let yoke_yaw = Quat::from_rotation_arc(Vec3::X, cab_right_horiz);
+            spawn_part(
+                commands,
+                hw_root,
+                meshes.add(Cuboid::new(yoke_half_w * 2.0, 0.022, 0.032)),
+                mats.brushed_alu.clone(),
+                Transform::from_translation(ev.pivot_bevy).with_rotation(yoke_yaw),
+            );
+            let arm_drop = (ev.pivot_bevy.y - ev.obb_center_bevy.y).max(0.08);
+            let arm_mesh = meshes.add(Cuboid::new(0.016, arm_drop, 0.028));
+            for sx in [-1.0f32, 1.0] {
+                let off = cab_right_horiz * (sx * yoke_half_w);
+                spawn_part(
+                    commands,
+                    hw_root,
+                    arm_mesh.clone(),
+                    mats.dark_steel.clone(),
+                    Transform::from_translation(
+                        ev.pivot_bevy + off - Vec3::Y * (arm_drop * 0.5),
+                    )
+                    .with_rotation(yoke_yaw),
+                );
+            }
+        }
+        MountAssembly::FreeMount { .. } => {}
+    }
 }
 
 #[cfg(test)]

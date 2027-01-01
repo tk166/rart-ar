@@ -18,10 +18,12 @@ use rart_core::bundle::Bundle;
 use rart_core::pose::math::Quat as RartQuat;
 
 use crate::audio::AudioBridge;
+use crate::constraints::GameLayer;
 use crate::coords::{
     bevy_quat_from_rart_yaw_deg, bevy_to_rart_quat, bevy_to_rart_vec3, rart_facing_yaw_deg,
     rart_to_bevy_quat, rart_to_bevy_vec3,
 };
+use crate::editor::{is_pointer_over_hud_layer, AssemblyEditorState};
 use crate::lighting::interior_fog;
 use crate::room_pack::{FloorWalkGrid, RoomPack};
 use crate::stereo::{
@@ -171,6 +173,7 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
             Visibility::default(),
             init_rb,
             Collider::capsule(CAPSULE_RADIUS, CAPSULE_LENGTH),
+            CollisionLayers::new(GameLayer::PlayerBody, GameLayer::RoomShell),
             LockedAxes::ROTATION_LOCKED,
             LinearDamping(10.0),
             Friction::new(0.0),
@@ -355,19 +358,21 @@ pub fn player_look_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
     mut state: ResMut<PlayerState>,
+    editor: Res<AssemblyEditorState>,
     audio: NonSend<AudioBridge>,
     mut q_cam: Query<&mut Transform, With<PlayerCamera>>,
 ) {
-    let (egui_over_or_wants_ptr, egui_using_ptr, egui_wants_kb) = contexts
+    let (egui_over_or_wants_ptr, egui_using_ptr, egui_wants_kb, pointer_over_hud) = contexts
         .ctx_mut()
         .map(|c| {
             (
                 c.is_pointer_over_egui() || c.egui_wants_pointer_input(),
                 c.egui_is_using_pointer(),
                 c.egui_wants_keyboard_input(),
+                is_pointer_over_hud_layer(c),
             )
         })
-        .unwrap_or((false, false, false));
+        .unwrap_or((false, false, false, false));
 
     let hw_active = audio.is_hardware_tracker_active();
     let hw_live = audio.is_hardware_tracker_live();
@@ -382,17 +387,29 @@ pub fn player_look_system(
     }
     state.was_hw_tracker_live = hw_live;
 
-    let any_look_pressed =
-        mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right);
-    let any_look_just_pressed =
-        mouse_btn.just_pressed(MouseButton::Left) || mouse_btn.just_pressed(MouseButton::Right);
+    if editor.enabled {
+        // 装配模式：左键留给 3D Gizmo 与拾取，仅右键在 3D 视口内拖拽旋转镜头
+        let rmb_pressed = mouse_btn.pressed(MouseButton::Right);
+        let rmb_just_pressed = mouse_btn.just_pressed(MouseButton::Right);
+        if rmb_just_pressed && !pointer_over_hud && !editor.gizmo_pointer_captured {
+            state.look_drag_active = true;
+        }
+        if !rmb_pressed || editor.gizmo_dragging {
+            state.look_drag_active = false;
+        }
+    } else {
+        let any_look_pressed =
+            mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right);
+        let any_look_just_pressed =
+            mouse_btn.just_pressed(MouseButton::Left) || mouse_btn.just_pressed(MouseButton::Right);
 
-    // 仅当按下瞬时指针不在 HUD/egui 区域内时才开启本次视角拖拽，防止点击/拖过 HUD 空白区穿透旋转 3D 镜头
-    if any_look_just_pressed && !egui_over_or_wants_ptr {
-        state.look_drag_active = true;
-    }
-    if !any_look_pressed || egui_using_ptr {
-        state.look_drag_active = false;
+        // 听音模式：左/右键均可环视，但仅当按下瞬时指针不在 HUD/egui 区域内时开启
+        if any_look_just_pressed && !egui_over_or_wants_ptr {
+            state.look_drag_active = true;
+        }
+        if !any_look_pressed || egui_using_ptr {
+            state.look_drag_active = false;
+        }
     }
 
     if state.look_drag_active {

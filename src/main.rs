@@ -1,10 +1,14 @@
 //! `rart-ar` — 基于 Bevy 0.20 + Avian3D + `rart-spatial` 的跨平台 3D 空间音频漫游与 AR 客户端。
 
 mod audio;
+mod constraints;
 mod coords;
+mod editor;
 mod lighting;
 mod materials;
 mod player;
+mod project;
+mod rigs;
 mod room_pack;
 mod speakers;
 mod stereo;
@@ -21,12 +25,18 @@ use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
 use crate::audio::{sync_audio_system, AudioBridge, StartupTrackerSpec};
+use crate::constraints::GameLayer;
 use crate::coords::rart_to_bevy_vec3;
+use crate::editor::{
+    assembly_gizmo_ui_system, assembly_picking_system, draw_assembly_gizmos_system,
+    AssemblyEditorState,
+};
 use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
 use crate::materials::{spawn_wall_signage_murals, ProceduralMaterialLibrary};
 use crate::player::{
     player_look_system, player_move_and_seat_system, spawn_player, spawn_seat_markers, PlayerState,
 };
+use crate::project::RartProject;
 use crate::room_pack::{
     acoustic_meshes_by_material, bundle_bbox_rart, collision_trimesh, LoadedRoom,
 };
@@ -37,6 +47,7 @@ use crate::stereo::{
 use crate::ui::{hud_ui_system, HudState, UiLang};
 
 struct CliArgs {
+    project: Option<PathBuf>,
     room: Option<PathBuf>,
     bundle: Option<PathBuf>,
     scene: Option<PathBuf>,
@@ -60,6 +71,7 @@ struct CliArgs {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            project: None,
             room: None,
             bundle: None,
             scene: None,
@@ -133,8 +145,9 @@ fn parse_layout_mode(raw: &str) -> Result<SpeakerLayoutMode, String> {
         "mono" | "1.0" => Ok(SpeakerLayoutMode::MonoCenter),
         "5.1" | "surround51" => Ok(SpeakerLayoutMode::Surround51),
         "7.1.4" | "atmos714" | "atmos" => Ok(SpeakerLayoutMode::Atmos714),
+        "9.1.6" | "atmos916" => Ok(SpeakerLayoutMode::Atmos916),
         _ => Err(format!(
-            "无效 --layout: {raw}（可选 stereo|mono|5.1|7.1.4）"
+            "无效 --layout: {raw}（可选 stereo|mono|5.1|7.1.4|9.1.6）"
         )),
     }
 }
@@ -168,9 +181,10 @@ where
                 println!(
                     "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
                      Usage:\n\
-                       rart-ar [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
+                       rart-ar [--project <rart_project.json>]\n\
+                               [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
                                [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
-                               [--layout <stereo|mono|5.1|7.1.4>]\n\
+                               [--layout <stereo|mono|5.1|7.1.4|9.1.6>]\n\
                                [--device <name>] [--live-input <device_substr>]\n\
                                [--tracker <rp2040[:PORT]|opentrack[:ADDR]|jsonl>]\n\
                                [--gain-db -1.0] [--no-audio]\n\
@@ -178,6 +192,9 @@ where
                                [--quality low|balanced|high]\n"
                 );
                 std::process::exit(0);
+            }
+            "--project" => {
+                args.project = Some(PathBuf::from(it.next().ok_or("--project 缺少路径参数")?))
             }
             "--room" => args.room = Some(PathBuf::from(it.next().ok_or("--room 缺少路径参数")?)),
             "--bundle" => {
@@ -248,7 +265,7 @@ where
 }
 
 #[derive(Resource)]
-struct StartupRoom(LoadedRoom);
+pub(crate) struct StartupRoom(pub LoadedRoom);
 
 fn main() {
     let cli = match parse_cli_args() {
@@ -259,12 +276,35 @@ fn main() {
         }
     };
 
+    let startup_project = match &cli.project {
+        Some(p) => match RartProject::load_from_file(p) {
+            Ok(proj) => Some((p.clone(), proj)),
+            Err(e) => {
+                eprintln!("加载工程文件失败: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+
     let loaded_room = if let Some(bp) = &cli.bundle {
         LoadedRoom::from_standalone_bundle(bp, cli.scene.as_deref())
+    } else if let Some(rp) = &cli.room {
+        LoadedRoom::load_pack(rp)
+    } else if let Some((_, ref proj)) = startup_project {
+        if let Some(ref pack_p) = proj.room.room_pack_path {
+            let p = PathBuf::from(pack_p);
+            if p.exists() {
+                LoadedRoom::load_pack(&p)
+            } else {
+                LoadedRoom::from_standalone_bundle(&proj.room.bundle_path, cli.scene.as_deref())
+            }
+        } else {
+            LoadedRoom::from_standalone_bundle(&proj.room.bundle_path, cli.scene.as_deref())
+        }
     } else {
-        let pack_path = cli.room.clone().unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json")
-        });
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
         LoadedRoom::load_pack(&pack_path)
     };
     let loaded_room = match loaded_room {
@@ -304,8 +344,14 @@ fn main() {
         t60_summary,
         clipped_baseline: 0,
     };
-    let player_state =
+    let mut player_state =
         PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
+    let mut editor_state = AssemblyEditorState::default();
+    if let Some((proj_path, proj)) = startup_project {
+        audio_bridge.apply_project(&proj, &mut player_state.pack.seats);
+        editor_state.project_path = proj_path.to_string_lossy().into_owned();
+        editor_state.project_status = Some(format!("Loaded {}", proj_path.display()));
+    }
     if let Some(layout) = cli.layout {
         audio_bridge.set_layout_mode(layout);
     }
@@ -330,6 +376,7 @@ fn main() {
         .insert_resource(stereo_cfg)
         .insert_non_send(audio_bridge)
         .insert_resource(hud_state)
+        .insert_resource(editor_state)
         .insert_resource(SpeakerPropsSyncState::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -345,16 +392,24 @@ fn main() {
         .add_systems(
             Update,
             (
-                player_look_system,
+                assembly_picking_system,
+                player_look_system.after(assembly_picking_system),
                 player_move_and_seat_system.after(player_look_system),
                 sync_audio_system.after(player_move_and_seat_system),
                 sync_speaker_props_system.after(sync_audio_system),
                 sync_stereo_and_quality_system,
                 sync_quality_lights_system.after(sync_stereo_and_quality_system),
                 draw_gizmos_system.after(sync_speaker_props_system),
+                draw_assembly_gizmos_system.after(draw_gizmos_system),
             ),
         )
-        .add_systems(EguiPrimaryContextPass, hud_ui_system)
+        .add_systems(
+            EguiPrimaryContextPass,
+            (
+                assembly_gizmo_ui_system,
+                hud_ui_system.after(assembly_gizmo_ui_system),
+            ),
+        )
         .run();
 }
 
@@ -448,6 +503,7 @@ fn setup_scene_system(
             Name::new("RoomCollider"),
             RigidBody::Static,
             Collider::trimesh(col_verts, col_indices),
+            CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
             Transform::default(),
         ));
     }
@@ -456,6 +512,7 @@ fn setup_scene_system(
         Name::new("SafetyFloor"),
         RigidBody::Static,
         Collider::cuboid(200.0, 0.2, 200.0),
+        CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
         Transform::from_xyz(center_bevy.x, floor_y, center_bevy.z),
     ));
 
@@ -583,6 +640,14 @@ mod tests {
             })
         );
         assert_eq!(p4.layout, Some(SpeakerLayoutMode::MonoCenter));
+
+        let p5 = parse_cli_args_from(["--layout", "9.1.6", "--project", "demo/rart_project.json"])
+            .expect("解析 9.1.6 与 --project");
+        assert_eq!(p5.layout, Some(SpeakerLayoutMode::Atmos916));
+        assert_eq!(
+            p5.project.as_deref(),
+            Some(std::path::Path::new("demo/rart_project.json"))
+        );
 
         assert!(parse_cli_args_from(["--tracker", "unknown_driver"]).is_err());
         assert!(parse_cli_args_from(["--layout", "9.9.9"]).is_err());
