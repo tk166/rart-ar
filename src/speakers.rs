@@ -116,6 +116,10 @@ pub enum SpeakerRole {
     FullRange,
     LineArrayTop,
     SubwooferStack,
+    /// 5.1 / 7.1.4 环绕系统的低频效果通道（LFE）单箱落地超低音。
+    CompactSubwoofer,
+    /// 7.1.4 杜比全景声天花/悬吊高度声道音箱（以 3D `aim_rart` 俯角对准皇帝位）。
+    HeightMonitor,
 }
 
 /// JBL L100 Classic 经典 Quadrex 泡沫网罩状态。
@@ -139,23 +143,35 @@ impl GrilleStyle {
     }
 }
 
-/// 舞台声源摆位模式。
+/// 舞台/房间声源摆位模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeakerLayoutMode {
     /// 真实大礼堂立体声左右摆位（含 Toe-in 内拗角，立体声 WAV 独立分左右声道渲染）。
     StereoPair,
     /// 舞台中置单声源（适合与传统单点测量球参考对比）。
     MonoCenter,
+    /// ITU-R BS.775 标准 5.1 环绕声（6 ch: FL/FR/C/LFE/LS/RS）。
+    Surround51,
+    /// Dolby Atmos / ITU 7.1.4 沉浸式全景声（12 ch: FL/FR/C/LFE/LS/RS/LRS/RRS/TFL/TFR/TRL/TRR）。
+    Atmos714,
 }
 
 impl SpeakerLayoutMode {
     pub fn label(self, is_zh: bool) -> &'static str {
         match (self, is_zh) {
-            (Self::StereoPair, false) => "Stereo Pair (L/R + Toe-in)",
-            (Self::MonoCenter, false) => "Mono Center",
-            (Self::StereoPair, true) => "立体声双箱 (L/R + Toe-in)",
-            (Self::MonoCenter, true) => "单声道中置 (Center)",
+            (Self::StereoPair, false) => "Stereo Pair (2.0)",
+            (Self::MonoCenter, false) => "Mono Center (1.0)",
+            (Self::Surround51, false) => "5.1 Surround (6ch)",
+            (Self::Atmos714, false) => "7.1.4 Atmos (12ch)",
+            (Self::StereoPair, true) => "立体声双箱 (2.0)",
+            (Self::MonoCenter, true) => "单声道中置 (1.0)",
+            (Self::Surround51, true) => "5.1 环绕声 (6ch)",
+            (Self::Atmos714, true) => "7.1.4 全景声 (12ch)",
         }
+    }
+
+    pub fn is_surround(self) -> bool {
+        matches!(self, Self::Surround51 | Self::Atmos714)
     }
 }
 
@@ -220,11 +236,24 @@ pub fn sync_speaker_props_system(
     let mats = SpeakerMaterials::new(&mut materials);
 
     for pl in &audio.placements {
-        let root_tf = speaker_transform_bevy(pl.floor_pos_rart, pl.aim_rart);
+        let root_tf = if pl.role == SpeakerRole::HeightMonitor {
+            let pos = rart_to_bevy_vec3(pl.acoustic_pos_rart);
+            let front_bevy = rart_to_bevy_vec3(pl.aim_rart).normalize_or(Vec3::NEG_Z);
+            let up = if front_bevy.y.abs() > 0.98 {
+                Vec3::X
+            } else {
+                Vec3::Y
+            };
+            Transform::from_translation(pos).looking_to(front_bevy, up)
+        } else {
+            speaker_transform_bevy(pl.floor_pos_rart, pl.aim_rart)
+        };
         let root_name = format!("SpeakerProp_{}", pl.id);
 
         if let Some(ref glb_path) = model_glb {
-            if pl.role == SpeakerRole::FullRange {
+            if pl.role == SpeakerRole::FullRange
+                && kind != SpeakerVisualKind::JblVtxA8B18LineArray
+            {
                 let scene_handle: Handle<WorldAsset> = asset_server.load(format!(
                     "{}#Scene0",
                     crate::normalize_bevy_asset_path(glb_path)
@@ -263,6 +292,12 @@ pub fn sync_speaker_props_system(
                     sub_mode == SubCardioidMode::Cardioid,
                 );
             }
+            SpeakerRole::CompactSubwoofer => {
+                spawn_compact_sub_children(&mut commands, root_id, &mut meshes, &mats);
+            }
+            SpeakerRole::HeightMonitor => {
+                spawn_height_monitor_children(&mut commands, root_id, &mut meshes, &mats);
+            }
             SpeakerRole::FullRange => match kind {
                 SpeakerVisualKind::OmniSphere => {
                     spawn_omni_sphere_children(
@@ -274,7 +309,11 @@ pub fn sync_speaker_props_system(
                     );
                 }
                 SpeakerVisualKind::JblL100ClassicMkii => {
-                    let mirror_x = if pl.id.contains("left") { -1.0 } else { 1.0 };
+                    let mirror_x = if pl.id.contains("left") || pl.id == "FL" || pl.id == "LS" || pl.id == "LRS" {
+                        -1.0
+                    } else {
+                        1.0
+                    };
                     spawn_jbl_l100_children(
                         &mut commands,
                         root_id,
@@ -288,14 +327,8 @@ pub fn sync_speaker_props_system(
                     spawn_jbl_4367_children(&mut commands, root_id, &mut meshes, &mats);
                 }
                 SpeakerVisualKind::JblVtxA8B18LineArray => {
-                    let trim_h = (pl.acoustic_pos_rart[2] - pl.floor_pos_rart[2]) as f32;
-                    spawn_vtx_a8_hung_array_children(
-                        &mut commands,
-                        root_id,
-                        &mut meshes,
-                        &mats,
-                        trim_h,
-                    );
+                    // 5.1 / 7.1.4 环绕模式下若当前选定为线阵组，各环绕声道回退为精简书架/监听箱体，避免 12 串巨型吊挂线阵遮挡视线
+                    spawn_generic_monitor_children(&mut commands, root_id, &mut meshes, &mats);
                 }
                 SpeakerVisualKind::GenericMonitor => {
                     spawn_generic_monitor_children(&mut commands, root_id, &mut meshes, &mats);
@@ -1343,6 +1376,141 @@ fn spawn_generic_monitor_children(
         meshes.add(Sphere::new(0.015)),
         mats.titanium_dome.clone(),
         Transform::from_xyz(0.0, cy + 0.12, fz - 0.006).with_scale(Vec3::new(1.0, 1.0, 0.55)),
+    );
+}
+
+/// 7) 5.1 / 7.1.4 环绕系统单箱落地 LFE 超低音（`480 × 520 × 520 mm`，简洁利落无视觉堆叠遮挡）。
+fn spawn_compact_sub_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let w = 0.48f32;
+    let h = 0.52f32;
+    let d = 0.52f32;
+    let rot_face = Quat::from_rotation_x(FRAC_PI_2);
+    let cy = 0.016 + h * 0.5;
+
+    // 底部防滑胶垫
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w * 0.92, 0.016, d * 0.92)),
+        mats.dark_steel.clone(),
+        Transform::from_xyz(0.0, 0.008, 0.0),
+    );
+    // 哑光炭黑箱体
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w, h, d - 0.020)),
+        mats.matte_black.clone(),
+        Transform::from_xyz(0.0, cy, 0.010),
+    );
+    let fz = -d * 0.5 + 0.006;
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cylinder::new(0.155, 0.008)),
+        mats.dark_cone.clone(),
+        Transform::from_xyz(0.0, cy + 0.03, fz - 0.004).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.165, 0.012)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, cy + 0.03, fz - 0.007).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w * 0.78, 0.052, 0.008)),
+        mats.port_cavity.clone(),
+        Transform::from_xyz(0.0, cy - h * 0.36, fz - 0.005),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(0.044, 0.024, 0.006)),
+        mats.jbl_badge_orange.clone(),
+        Transform::from_xyz(w * 0.36, cy + h * 0.38, fz - 0.006),
+    );
+}
+
+/// 8) 7.1.4 全景声天花/高空悬吊监听音箱（局部原点为声学中心，`-Z` 精确瞄准皇帝位 MP1）。
+fn spawn_height_monitor_children(
+    commands: &mut Commands,
+    root: Entity,
+    meshes: &mut Assets<Mesh>,
+    mats: &SpeakerMaterials,
+) {
+    let w = 0.24f32;
+    let h = 0.34f32;
+    let d = 0.24f32;
+    let rot_face = Quat::from_rotation_x(FRAC_PI_2);
+
+    // 紧致监听箱体
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w, h, d)),
+        mats.matte_black.clone(),
+        Transform::IDENTITY,
+    );
+    // U 型金属吊装支架
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(w + 0.04, 0.018, 0.036)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, h * 0.5 + 0.025, 0.0),
+    );
+    for sx in [-1.0f32, 1.0] {
+        spawn_part(
+            commands,
+            root,
+            meshes.add(Cuboid::new(0.016, h * 0.55, 0.030)),
+            mats.dark_steel.clone(),
+            Transform::from_xyz(sx * (w * 0.5 + 0.012), h * 0.25, 0.0),
+        );
+    }
+    let fz = -d * 0.5;
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cylinder::new(0.072, 0.006)),
+        mats.dark_cone.clone(),
+        Transform::from_xyz(0.0, -0.055, fz - 0.003).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Torus::new(0.078, 0.007)),
+        mats.brushed_alu.clone(),
+        Transform::from_xyz(0.0, -0.055, fz - 0.005).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cylinder::new(0.034, 0.006)),
+        mats.dark_steel.clone(),
+        Transform::from_xyz(0.0, 0.085, fz - 0.003).with_rotation(rot_face),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Sphere::new(0.013)),
+        mats.titanium_dome.clone(),
+        Transform::from_xyz(0.0, 0.085, fz - 0.006).with_scale(Vec3::new(1.0, 1.0, 0.55)),
+    );
+    spawn_part(
+        commands,
+        root,
+        meshes.add(Cuboid::new(0.036, 0.018, 0.005)),
+        mats.jbl_badge_orange.clone(),
+        Transform::from_xyz(0.0, -h * 0.42, fz - 0.004),
     );
 }
 

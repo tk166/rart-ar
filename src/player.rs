@@ -17,9 +17,10 @@ use bevy_egui::EguiContexts;
 use rart_core::bundle::Bundle;
 use rart_core::pose::math::Quat as RartQuat;
 
+use crate::audio::AudioBridge;
 use crate::coords::{
     bevy_quat_from_rart_yaw_deg, bevy_to_rart_quat, bevy_to_rart_vec3, rart_facing_yaw_deg,
-    rart_to_bevy_vec3,
+    rart_to_bevy_quat, rart_to_bevy_vec3,
 };
 use crate::lighting::interior_fog;
 use crate::room_pack::{FloorWalkGrid, RoomPack};
@@ -81,6 +82,8 @@ pub struct PlayerState {
     floor_grid: Option<FloorWalkGrid>,
     /// 锁存“本次鼠标拖拽是否从 3D 视口内发起”，避免点击/拖拽 HUD 非控件区域穿透旋转镜头。
     pub look_drag_active: bool,
+    /// 上一帧是否由实时在线硬件/UDP 头追驱动相机（用于无缝切回鼠标模式与视线对齐漫游）。
+    pub was_hw_tracker_live: bool,
     /// 标记是否刚完成一次落座/起身（提示音频层立即触发声学更新）。
     pub seat_just_changed: bool,
 }
@@ -117,6 +120,7 @@ impl PlayerState {
             pack,
             floor_grid: None,
             look_drag_active: false,
+            was_hw_tracker_live: false,
             seat_just_changed: false,
         }
     }
@@ -309,7 +313,41 @@ pub fn spawn_seat_markers(
     }
 }
 
-/// 鼠标左/右键拖拽环视 + 方向键调整偏航/俯仰（`Left/Right` 调 Yaw，`Up/Down` 调 Pitch）+ `R` 键归零。
+/// 将基础朝向（座位/漫游偏航与俯仰，RART Z-up 度数）与头追相对姿态四元数（RART Z-up）复合，
+/// 返回严格对齐的 `(Bevy 相机四元数, RART 世界系头部四元数)`：`q_world = q_base * q_tracker_rel`。
+pub fn compose_base_and_tracker_pose(
+    base_yaw_deg: f64,
+    base_pitch_deg: f64,
+    tracker_rel_rart: RartQuat,
+) -> (Quat, RartQuat) {
+    let q_base = RartQuat::from_ypr_deg(base_yaw_deg, base_pitch_deg, 0.0);
+    let q_world = q_base.mul(tracker_rel_rart.normalize()).normalize();
+    (rart_to_bevy_quat(q_world), q_world)
+}
+
+/// 从 Bevy 相机四元数提取 `(yaw_rad, pitch_rad)`（YXZ 内旋分解，用于头追切回鼠标模式零跳变衔接）。
+pub fn extract_yaw_pitch_from_bevy_quat(q: Quat) -> (f32, f32) {
+    let (yaw, pitch, _) = q.normalize().to_euler(EulerRot::YXZ);
+    (yaw, pitch.clamp(-1.45, 1.45))
+}
+
+/// 根据当前相机旋转在 XZ 水平面投影构造视线对齐的 `(forward, right)` 单位基向量（用于头追状态下 WASD 顺视线漫游）。
+pub fn horizontal_walk_basis_from_camera(cam_rot: Quat, fallback_yaw_rad: f32) -> (Vec3, Vec3) {
+    let f_raw = cam_rot * Vec3::NEG_Z;
+    let f_xz = Vec3::new(f_raw.x, 0.0, f_raw.z);
+    let forward = if f_xz.length_squared() > 1e-6 {
+        f_xz.normalize()
+    } else {
+        Quat::from_rotation_y(fallback_yaw_rad) * Vec3::NEG_Z
+    };
+    let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+    (forward, right)
+}
+
+/// 鼠标左/右键拖拽环视 + 方向键调整偏航/俯仰（`Left/Right` 调 Yaw，`Up/Down` 调 Pitch）+ `R` 键归零；
+/// 当外置 IMU / OpenTrack UDP / JSONL 头追在线输出新鲜位姿时，直接从 `SpatialSession` 读取最新头姿驱动 3D 相机；
+/// 若头追断流或等待超时则自动回退鼠标控制绝不锁死画面；切回鼠标模式时自动继承当前相机 `(yaw, pitch)` 实现零跳变。
+#[allow(clippy::too_many_arguments)]
 pub fn player_look_system(
     time: Res<Time>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
@@ -317,6 +355,7 @@ pub fn player_look_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
     mut state: ResMut<PlayerState>,
+    audio: NonSend<AudioBridge>,
     mut q_cam: Query<&mut Transform, With<PlayerCamera>>,
 ) {
     let (egui_over_or_wants_ptr, egui_using_ptr, egui_wants_kb) = contexts
@@ -329,6 +368,19 @@ pub fn player_look_system(
             )
         })
         .unwrap_or((false, false, false));
+
+    let hw_active = audio.is_hardware_tracker_active();
+    let hw_live = audio.is_hardware_tracker_live();
+
+    // 若刚从在线头追切换回鼠标模式（或头追断流回退），立即继承当前相机 (yaw, pitch) 避免视角突跳
+    if state.was_hw_tracker_live && !hw_live {
+        if let Ok(cam_tf) = q_cam.single() {
+            let (y, p) = extract_yaw_pitch_from_bevy_quat(cam_tf.rotation);
+            state.yaw_rad = y;
+            state.pitch_rad = p;
+        }
+    }
+    state.was_hw_tracker_live = hw_live;
 
     let any_look_pressed =
         mouse_btn.pressed(MouseButton::Left) || mouse_btn.pressed(MouseButton::Right);
@@ -348,7 +400,9 @@ pub fn player_look_system(
         if delta.length_squared() > 0.0 {
             let sens = 0.0036;
             state.yaw_rad -= delta.x * sens;
-            state.pitch_rad = (state.pitch_rad - delta.y * sens).clamp(-1.45, 1.45);
+            if !hw_live {
+                state.pitch_rad = (state.pitch_rad - delta.y * sens).clamp(-1.45, 1.45);
+            }
         }
     }
 
@@ -363,11 +417,13 @@ pub fn player_look_system(
         if keys.pressed(KeyCode::ArrowRight) {
             state.yaw_rad -= yaw_speed * dt;
         }
-        if keys.pressed(KeyCode::ArrowUp) {
-            state.pitch_rad = (state.pitch_rad + pitch_speed * dt).clamp(-1.45, 1.45);
-        }
-        if keys.pressed(KeyCode::ArrowDown) {
-            state.pitch_rad = (state.pitch_rad - pitch_speed * dt).clamp(-1.45, 1.45);
+        if !hw_live {
+            if keys.pressed(KeyCode::ArrowUp) {
+                state.pitch_rad = (state.pitch_rad + pitch_speed * dt).clamp(-1.45, 1.45);
+            }
+            if keys.pressed(KeyCode::ArrowDown) {
+                state.pitch_rad = (state.pitch_rad - pitch_speed * dt).clamp(-1.45, 1.45);
+            }
         }
 
         if keys.just_pressed(KeyCode::KeyR) {
@@ -376,10 +432,25 @@ pub fn player_look_system(
                 state.yaw_rad = yaw.to_radians() as f32;
                 state.pitch_rad = 0.0;
             }
+            if hw_active {
+                audio.set_tracker_reference_yaw_deg(state.yaw_rad.to_degrees() as f64);
+                audio.recenter_tracker();
+            }
         }
     }
 
     if let Ok(mut cam_tf) = q_cam.single_mut() {
+        if hw_live {
+            if let Some(session) = audio.session.as_ref() {
+                // `TrackerProcessor` 已将 `reference_yaw_deg`（与 `state.yaw_rad` 同步）叠加到输出世界四元数，
+                // 与音频回调线程消费的完全同一份 `AtomicPose` 严格一致。
+                let q_world = session.latest_pose().q.normalize();
+                let (cam_q, rart_q) = compose_base_and_tracker_pose(0.0, 0.0, q_world);
+                cam_tf.rotation = cam_q;
+                state.head_quat_rart = rart_q;
+                return;
+            }
+        }
         let q = Quat::from_rotation_y(state.yaw_rad) * Quat::from_rotation_x(state.pitch_rad);
         cam_tf.rotation = q;
         state.head_quat_rart = bevy_to_rart_quat(q);
@@ -501,10 +572,16 @@ pub fn player_move_and_seat_system(
             state.transition = Some(tr);
         }
     } else if state.seated_idx.is_none() && !egui_kb {
-        // 4. 自由漫游 WASD 水平速度控制（保留物理引擎重力分量 y）
+        // 4. 自由漫游 WASD 水平速度控制（头追在线时按当前视线 XZ 方向前进，保留物理引擎重力分量 y）
         let mut dir = Vec3::ZERO;
-        let forward = Quat::from_rotation_y(state.yaw_rad) * Vec3::NEG_Z;
-        let right = Quat::from_rotation_y(state.yaw_rad) * Vec3::X;
+        let (forward, right) = if state.was_hw_tracker_live {
+            horizontal_walk_basis_from_camera(cam_tf.rotation, state.yaw_rad)
+        } else {
+            (
+                Quat::from_rotation_y(state.yaw_rad) * Vec3::NEG_Z,
+                Quat::from_rotation_y(state.yaw_rad) * Vec3::X,
+            )
+        };
         if keys.pressed(KeyCode::KeyW) {
             dir += forward;
         }
@@ -575,4 +652,62 @@ fn wrap_pi(mut a: f32) -> f32 {
         a += std::f32::consts::TAU;
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_tracker_base_and_relative_pose_composition_preserves_alignment() {
+        // 1) 座位朝向 180°（面向 CR4 舞台 -X），头追相对零位 → 相机应面向 Bevy +Z
+        let (cam_q0, rart_q0) = compose_base_and_tracker_pose(180.0, 0.0, RartQuat::IDENTITY);
+        let fwd_bevy0 = (cam_q0 * Vec3::NEG_Z).normalize();
+        assert!(
+            (fwd_bevy0 - Vec3::Z).length() < 1e-5,
+            "180° 基础偏航 + 零相对姿态应面向 Bevy +Z，实测 {fwd_bevy0:?}"
+        );
+        let (y0, p0, r0) = rart_q0.to_ypr_deg();
+        assert!((y0.abs() - 180.0).abs() < 1e-4 && p0.abs() < 1e-4 && r0.abs() < 1e-4);
+
+        // 2) 基础偏航 180° + 相对左转 +30° → 世界偏航 210° (-150°)，且相机视线转向左侧
+        let q_rel_left = RartQuat::from_ypr_deg(30.0, 0.0, 0.0);
+        let (cam_ql, rart_ql) = compose_base_and_tracker_pose(180.0, 0.0, q_rel_left);
+        let expected_q = RartQuat::from_ypr_deg(210.0, 0.0, 0.0);
+        let dot = (rart_ql.w * expected_q.w
+            + rart_ql.x * expected_q.x
+            + rart_ql.y * expected_q.y
+            + rart_ql.z * expected_q.z)
+            .abs();
+        assert!(dot > 0.999999, "180° + 30° 复合姿态误差过大: dot={dot}");
+        assert!((bevy_to_rart_quat(cam_ql).w.abs() - rart_ql.w.abs()).abs() < 1e-5);
+
+        // 3) 相对低头 +20° → Bevy 相机视线向下 (-Y)
+        let q_rel_nod = RartQuat::from_ypr_deg(0.0, 20.0, 0.0);
+        let (cam_nod, _) = compose_base_and_tracker_pose(180.0, 0.0, q_rel_nod);
+        let fwd_nod = (cam_nod * Vec3::NEG_Z).normalize();
+        assert!(
+            fwd_nod.y < -0.33 && fwd_nod.y > -0.35,
+            "低头 +20° 相机视线应朝下 (-Y)，实测 {fwd_nod:?}"
+        );
+
+        // 4) 任意三轴复合往返严格同态
+        let q_rel_3d = RartQuat::from_ypr_deg(25.0, -12.0, 8.0);
+        let (cam_3d, rart_3d) = compose_base_and_tracker_pose(151.0, 0.0, q_rel_3d);
+        let back = bevy_to_rart_quat(cam_3d);
+        let dot3 =
+            (rart_3d.w * back.w + rart_3d.x * back.x + rart_3d.y * back.y + rart_3d.z * back.z)
+                .abs();
+        assert!(dot3 > 0.99999, "三轴复合四元数 Bevy↔RART 往返不一致: dot={dot3}");
+
+        // 5) 切回鼠标模式提取 (yaw, pitch) 零跳变 + 视线对齐 WASD 水平基向量校验
+        let q_cam = Quat::from_rotation_y(0.75) * Quat::from_rotation_x(-0.22);
+        let (ey, ep) = extract_yaw_pitch_from_bevy_quat(q_cam);
+        assert!((ey - 0.75).abs() < 1e-5 && (ep - (-0.22)).abs() < 1e-5);
+        let (fwd, rgt) = horizontal_walk_basis_from_camera(q_cam, 0.0);
+        assert!(fwd.y.abs() < 1e-6 && rgt.y.abs() < 1e-6);
+        assert!((fwd.dot(rgt)).abs() < 1e-5);
+        let expected_fwd = (Quat::from_rotation_y(0.75) * Vec3::NEG_Z).normalize();
+        assert!((fwd - expected_fwd).length() < 1e-5);
+    }
 }

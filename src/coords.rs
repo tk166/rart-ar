@@ -37,8 +37,6 @@ pub fn bevy_to_rart_vec3(v: BevyVec3) -> [f64; 3] {
 }
 
 /// 将 RART 姿态四元数（世界/头体系，右手 Z-up）刚体共轭变换至 Bevy 相机/节点四元数（右手 Y-up）。
-/// （Phase 2 将用于 IMU 头追姿态直接驱动 Bevy 相机。）
-#[allow(dead_code)]
 #[inline]
 pub fn rart_to_bevy_quat(q: RartQuat) -> BevyQuat {
     let qn = q.normalize();

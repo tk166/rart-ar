@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
+use rart_spatial::{CalibrationStatus, PitchAxisCalibrationStatus, MAX_LIVE_SOURCES};
 
-use crate::audio::AudioBridge;
+use crate::audio::{AudioBridge, AudioInputSource, HeadTrackerMode};
 use crate::player::PlayerState;
 use crate::stereo::{QualityPreset, StereoConfig, StereoMode};
 
@@ -390,35 +391,61 @@ pub fn hud_ui_system(
                     ));
                 }
 
-                // 无损试听干声曲目实时热切换（弦乐四重奏 HF ↔ 流行摇滚 LF）
-                if !audio.track_catalog.is_empty() {
+                // 输入源切换：本地干声曲目 vs 实时虚拟声卡多声道输入
+                ui.add_space(2.0);
+                let mut next_input_src = audio.input_source;
+                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(if is_zh {
-                            "试听曲目 (无损 FLAC):"
-                        } else {
-                            "Source Track (Lossless FLAC):"
-                        })
-                        .small()
-                        .strong(),
+                        egui::RichText::new(if is_zh { "音频输入源:" } else { "Input Source:" })
+                            .small()
+                            .strong(),
                     );
-                    let mut picked_track: Option<usize> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, tr) in audio.track_catalog.iter().enumerate() {
-                            let active = idx == audio.active_track_idx;
-                            if ui.selectable_label(active, tr.display_label(is_zh)).clicked() {
-                                picked_track = Some(idx);
-                            }
+                    for src in [AudioInputSource::LocalTrack, AudioInputSource::LiveVirtualAudio] {
+                        if ui
+                            .selectable_label(next_input_src == src, src.label(is_zh))
+                            .clicked()
+                        {
+                            next_input_src = src;
                         }
-                    });
-                    if let Some(idx) = picked_track {
-                        audio.select_track(idx);
+                    }
+                });
+                if next_input_src != audio.input_source {
+                    audio.set_input_source(next_input_src);
+                }
+
+                if audio.input_source == AudioInputSource::LocalTrack {
+                    // 无损试听干声曲目实时热切换（弦乐四重奏 HF ↔ 流行摇滚 LF）
+                    if !audio.track_catalog.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "试听曲目 (无损 FLAC/WAV):"
+                            } else {
+                                "Source Track (Lossless FLAC/WAV):"
+                            })
+                            .small()
+                            .strong(),
+                        );
+                        let mut picked_track: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, tr) in audio.track_catalog.iter().enumerate() {
+                                let active = idx == audio.active_track_idx;
+                                if ui.selectable_label(active, tr.display_label(is_zh)).clicked() {
+                                    picked_track = Some(idx);
+                                }
+                            }
+                        });
+                        if let Some(idx) = picked_track {
+                            audio.select_track(idx);
+                        }
+                    } else {
+                        ui.label(format!(
+                            "{}: {}",
+                            if is_zh { "曲目" } else { "Track" },
+                            audio.audio_label
+                        ));
                     }
                 } else {
-                    ui.label(format!(
-                        "{}: {}",
-                        if is_zh { "曲目" } else { "Track" },
-                        audio.audio_label
-                    ));
+                    draw_live_virtual_audio_ui(ui, &mut audio, is_zh);
                 }
 
                 ui.horizontal(|ui| {
@@ -445,6 +472,12 @@ pub fn hud_ui_system(
                             );
                             player.yaw_rad = yaw.to_radians() as f32;
                             player.pitch_rad = 0.0;
+                            if audio.is_hardware_tracker_active() {
+                                audio.set_tracker_reference_yaw_deg(yaw);
+                                audio.recenter_tracker();
+                            }
+                        } else if audio.is_hardware_tracker_active() {
+                            audio.recenter_tracker();
                         }
                     }
                     if ui
@@ -598,7 +631,7 @@ pub fn hud_ui_system(
                             audio.set_grille_style(next_grille);
                         }
                     }
-                    if is_line_array {
+                    if is_line_array && !audio.layout_mode.is_surround() {
                         ui.add_space(3.0);
                         ui.label(
                             egui::RichText::new(if is_zh {
@@ -677,6 +710,8 @@ pub fn hud_ui_system(
                     for m in [
                         crate::speakers::SpeakerLayoutMode::StereoPair,
                         crate::speakers::SpeakerLayoutMode::MonoCenter,
+                        crate::speakers::SpeakerLayoutMode::Surround51,
+                        crate::speakers::SpeakerLayoutMode::Atmos714,
                     ] {
                         if ui
                             .selectable_label(next_layout == m, m.label(is_zh))
@@ -688,6 +723,25 @@ pub fn hud_ui_system(
                 });
                 if next_layout != audio.layout_mode {
                     audio.set_layout_mode(next_layout);
+                }
+                if audio.layout_mode.is_surround() {
+                    let info_txt = match (audio.layout_mode, is_zh) {
+                        (crate::speakers::SpeakerLayoutMode::Surround51, true) => {
+                            "ITU 5.1 (6声道: FL/FR/C/LFE 120Hz LPF/LS/RS，环绕皇帝位 MP1)"
+                        }
+                        (crate::speakers::SpeakerLayoutMode::Surround51, false) => {
+                            "ITU 5.1 (6ch: FL/FR/C/LFE 120Hz LPF/LS/RS around MP1)"
+                        }
+                        (crate::speakers::SpeakerLayoutMode::Atmos714, true) => {
+                            "Atmos 7.1.4 (12声道: 7地面 + LFE 120Hz LPF + 4高度，共享 FOA 加速)"
+                        }
+                        _ => "Atmos 7.1.4 (12ch: 7 bed + LFE 120Hz LPF + 4 height, shared FOA)",
+                    };
+                    ui.label(
+                        egui::RichText::new(info_txt)
+                            .small()
+                            .color(egui::Color32::from_rgb(134, 239, 172)),
+                    );
                 }
 
                 if audio.layout_mode == crate::speakers::SpeakerLayoutMode::StereoPair {
@@ -728,6 +782,9 @@ pub fn hud_ui_system(
                     }
                 }
             }
+
+            ui.separator();
+            draw_head_tracking_ui(ui, &mut audio, &player, is_zh);
 
             ui.separator();
             ui.label(
@@ -806,6 +863,651 @@ pub fn hud_ui_system(
         });
 }
 
+fn os_virtual_audio_hint(is_zh: bool) -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if is_zh {
+            "提示: Windows 可安装 VB-Cable / Hi-Fi Cable 将任意播放器音频路由至此处。"
+        } else {
+            "Tip (Windows): Route apps via VB-Cable / Hi-Fi Cable virtual device."
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_zh {
+            "提示: macOS 可安装 BlackHole 2ch / 16ch 虚拟声卡路由多声道音频。"
+        } else {
+            "Tip (macOS): Route multi-channel audio via BlackHole 2ch / 16ch."
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if is_zh {
+            "提示: Linux 可通过 PipeWire 虚拟 Sink 将系统音频路由至此处。"
+        } else {
+            "Tip (Linux): Route app audio via PipeWire virtual sink."
+        }
+    }
+}
+
+fn draw_vu_meter_bar(ui: &mut egui::Ui, peak_dbfs: f32, muted: bool, is_zh: bool) {
+    let desired = egui::vec2(86.0, 12.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(22, 26, 34));
+    painter.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(52, 60, 74)),
+        egui::StrokeKind::Inside,
+    );
+    if !muted && peak_dbfs > -60.0 {
+        let frac = ((peak_dbfs + 60.0) / 60.0).clamp(0.0, 1.0);
+        let fill_w = (rect.width() - 2.0) * frac;
+        let fill_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 1.0),
+            egui::vec2(fill_w.max(0.0), (rect.height() - 2.0).max(1.0)),
+        );
+        let color = if peak_dbfs > -3.0 {
+            egui::Color32::from_rgb(248, 113, 113)
+        } else if peak_dbfs > -12.0 {
+            egui::Color32::from_rgb(251, 191, 36)
+        } else {
+            egui::Color32::from_rgb(74, 222, 128)
+        };
+        painter.rect_filled(fill_rect, 2.0, color);
+    }
+    let tip = if muted {
+        if is_zh { "已静音" } else { "Muted" }.to_string()
+    } else if peak_dbfs <= -119.0 {
+        "-∞ dBFS".to_string()
+    } else {
+        format!("{peak_dbfs:.1} dBFS")
+    };
+    resp.on_hover_text(tip);
+}
+
+fn draw_live_virtual_audio_ui(ui: &mut egui::Ui, audio: &mut AudioBridge, is_zh: bool) {
+    ui.add_space(2.0);
+    // 1. 输入设备下拉框 + 刷新按钮
+    let current_dev_label = match &audio.selected_input_device {
+        Some(name) => name.clone(),
+        None => {
+            if is_zh {
+                "(系统默认输入设备)".into()
+            } else {
+                "(System Default Input)".into()
+            }
+        }
+    };
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("live_input_device_combo")
+            .selected_text(current_dev_label)
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                let def_lbl = if is_zh {
+                    "(系统默认输入设备)"
+                } else {
+                    "(System Default Input)"
+                };
+                if ui
+                    .selectable_label(audio.selected_input_device.is_none(), def_lbl)
+                    .clicked()
+                {
+                    audio.selected_input_device = None;
+                }
+                for dev in &audio.available_input_devices {
+                    let selected = audio.selected_input_device.as_deref() == Some(dev.name.as_str());
+                    let tag = if dev.is_default { " ★" } else { "" };
+                    let text = format!("{} ({}ch){}", dev.name, dev.max_channels, tag);
+                    if ui.selectable_label(selected, text).clicked() {
+                        audio.selected_input_device = Some(dev.name.clone());
+                    }
+                }
+            });
+        if ui
+            .small_button(if is_zh { "刷新" } else { "Refresh" })
+            .clicked()
+        {
+            audio.refresh_input_devices();
+        }
+    });
+
+    // 2. 通道数选择 + 启动/停止按钮
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(if is_zh { "通道:" } else { "Ch:" }).small());
+        for opt in [None, Some(2usize), Some(6), Some(8), Some(12), Some(16)] {
+            let lbl = match opt {
+                None => if is_zh { "自动" } else { "Auto" }.to_string(),
+                Some(n) => format!("{n}"),
+            };
+            if ui
+                .selectable_label(audio.requested_input_channels == opt, lbl)
+                .clicked()
+            {
+                audio.requested_input_channels = opt;
+            }
+        }
+    });
+
+    ui.horizontal(|ui| {
+        if audio.live_input_active {
+            if ui
+                .button(if is_zh {
+                    "■ 停止实时输入"
+                } else {
+                    "■ Stop Live Input"
+                })
+                .clicked()
+            {
+                audio.stop_live_input();
+            }
+        } else if ui
+            .button(if is_zh {
+                "▶ 启动实时输入"
+            } else {
+                "▶ Start Live Input"
+            })
+            .clicked()
+        {
+            audio.start_live_input();
+        }
+        if let Some(ref lbl) = audio.live_input_device_label {
+            if audio.live_input_active {
+                ui.label(
+                    egui::RichText::new(lbl)
+                        .small()
+                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                );
+            }
+        }
+    });
+
+    ui.label(
+        egui::RichText::new(os_virtual_audio_hint(is_zh))
+            .small()
+            .color(egui::Color32::from_rgb(156, 163, 175)),
+    );
+
+    if let Some(ref err) = audio.live_input_error {
+        ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+    }
+
+    // 3. 实时 ASRC 健康遥测
+    let live_stats = audio.live_input_stats();
+    let mut active_in_ch = 0usize;
+    if let Some(ref st) = live_stats {
+        if st.is_active() {
+            let in_fs = st.input_fs_hz.load(Ordering::Relaxed);
+            let in_ch = st.input_channels.load(Ordering::Relaxed) as usize;
+            active_in_ch = in_ch;
+            let fill_pct = st.fill_permille.load(Ordering::Relaxed) as f32 * 0.1;
+            let ppm = st.asrc_drift_ppm.load(Ordering::Relaxed);
+            let u = st.underruns.load(Ordering::Relaxed);
+            let o = st.overruns.load(Ordering::Relaxed);
+            let col = if u > 0 || o > 0 {
+                egui::Color32::from_rgb(248, 113, 113)
+            } else if !(10.0..=85.0).contains(&fill_pct) {
+                egui::Color32::from_rgb(251, 191, 36)
+            } else {
+                egui::Color32::from_rgb(134, 239, 172)
+            };
+            let asrc_line = if is_zh {
+                format!(
+                    "输入: {} Hz · {} 声道 | 水位: {:.1}% | ASRC: {:+} ppm | 欠/溢: {}/{}",
+                    in_fs, in_ch, fill_pct, ppm, u, o
+                )
+            } else {
+                format!(
+                    "Input: {} Hz · {} ch | Fill: {:.1}% | ASRC: {:+} ppm | U/O: {}/{}",
+                    in_fs, in_ch, fill_pct, ppm, u, o
+                )
+            };
+            ui.colored_label(col, asrc_line);
+        }
+    }
+
+    // 4. 可折叠通道路由矩阵 + 逐通道实时 VU 电平条
+    egui::CollapsingHeader::new(if is_zh {
+        "输入通道路由矩阵 (Channel Routing)"
+    } else {
+        "Channel Routing Matrix"
+    })
+    .id_salt("channel_routing_matrix_hdr")
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .small_button(if is_zh { "恢复 1:1 映射" } else { "Reset 1:1" })
+                .clicked()
+            {
+                audio.reset_channel_routes_identity();
+            }
+        });
+        let n_in_opts = active_in_ch
+            .max(audio.requested_input_channels.unwrap_or(0))
+            .max(audio.placements.len())
+            .clamp(2, MAX_LIVE_SOURCES);
+        let spk_ids: Vec<String> = audio.placements.iter().map(|p| p.id.clone()).collect();
+        let mut route_changes: Vec<(usize, Option<u8>)> = Vec::new();
+
+        egui::Grid::new("channel_routing_grid")
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong(if is_zh { "扬声器" } else { "Speaker" });
+                ui.strong(if is_zh { "输入通道" } else { "Input Ch" });
+                ui.strong(if is_zh { "电平 (VU)" } else { "Level (VU)" });
+                ui.end_row();
+
+                for (src_idx, spk_id) in spk_ids.iter().enumerate() {
+                    let cur = audio.channel_route(src_idx);
+                    ui.label(spk_id);
+
+                    let cur_txt = match cur {
+                        Some(ch) => format!("Ch {}", ch + 1),
+                        None => if is_zh { "静音" } else { "Mute" }.to_string(),
+                    };
+                    egui::ComboBox::from_id_salt(("route_ch_sel", src_idx))
+                        .selected_text(cur_txt)
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            let mute_lbl = if is_zh { "静音" } else { "Mute" };
+                            if ui.selectable_label(cur.is_none(), mute_lbl).clicked() {
+                                route_changes.push((src_idx, None));
+                            }
+                            for c in 0..n_in_opts {
+                                let ch_u8 = c as u8;
+                                if ui
+                                    .selectable_label(cur == Some(ch_u8), format!("Ch {}", c + 1))
+                                    .clicked()
+                                {
+                                    route_changes.push((src_idx, Some(ch_u8)));
+                                }
+                            }
+                        });
+
+                    let peak_db = cur
+                        .and_then(|ch| {
+                            live_stats
+                                .as_ref()
+                                .filter(|st| st.is_active())
+                                .map(|st| st.channel_peak_dbfs(ch as usize))
+                        })
+                        .unwrap_or(-120.0);
+                    draw_vu_meter_bar(ui, peak_db, cur.is_none(), is_zh);
+                    ui.end_row();
+                }
+            });
+
+        for (si, r) in route_changes {
+            audio.set_channel_route(si, r);
+        }
+    });
+}
+
+fn draw_head_tracking_ui(
+    ui: &mut egui::Ui,
+    audio: &mut AudioBridge,
+    player: &PlayerState,
+    is_zh: bool,
+) {
+    let hdr_title = if is_zh {
+        "头部追踪 (Head Tracking)"
+    } else {
+        "Head Tracking"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(hdr_title).strong())
+        .id_salt("head_tracking_section")
+        .default_open(false)
+        .show(ui, |ui| {
+            let base_yaw = player.yaw_rad.to_degrees() as f64;
+            let mut picked_mode: Option<HeadTrackerMode> = None;
+            ui.horizontal_wrapped(|ui| {
+                for m in [
+                    HeadTrackerMode::ExternalMouse,
+                    HeadTrackerMode::Rp2040Serial,
+                    HeadTrackerMode::OpenTrackUdp,
+                    HeadTrackerMode::JsonlBridge,
+                ] {
+                    let active = audio.tracker_ui_mode == m;
+                    if ui.selectable_label(active, m.label(is_zh)).clicked() {
+                        picked_mode = Some(m);
+                    }
+                }
+            });
+            if let Some(m) = picked_mode {
+                audio.tracker_ui_mode = m;
+                if m == HeadTrackerMode::ExternalMouse
+                    && audio.tracker_mode != HeadTrackerMode::ExternalMouse
+                {
+                    audio.connect_tracker(HeadTrackerMode::ExternalMouse, base_yaw);
+                } else if m == HeadTrackerMode::Rp2040Serial
+                    && audio.available_serial_ports.is_empty()
+                {
+                    audio.refresh_serial_ports();
+                }
+            }
+
+            match audio.tracker_ui_mode {
+                HeadTrackerMode::ExternalMouse => {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "当前使用鼠标拖拽与方向键控制视角及双耳 HRTF。"
+                        } else {
+                            "Using mouse drag & arrow keys for camera and binaural HRTF."
+                        })
+                        .small()
+                        .color(egui::Color32::from_rgb(156, 163, 175)),
+                    );
+                }
+                HeadTrackerMode::Rp2040Serial => {
+                    let auto_lbl = if is_zh { "自动 (auto)" } else { "auto" };
+                    let sel_txt = if audio.selected_serial_port.is_empty()
+                        || audio.selected_serial_port == "auto"
+                    {
+                        auto_lbl.to_string()
+                    } else {
+                        audio.selected_serial_port.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("rp2040_port_combo")
+                            .selected_text(sel_txt)
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(audio.selected_serial_port == "auto", auto_lbl)
+                                    .clicked()
+                                {
+                                    audio.selected_serial_port = "auto".into();
+                                }
+                                for port in &audio.available_serial_ports {
+                                    if ui
+                                        .selectable_label(
+                                            audio.selected_serial_port == *port,
+                                            port,
+                                        )
+                                        .clicked()
+                                    {
+                                        audio.selected_serial_port = port.clone();
+                                    }
+                                }
+                            });
+                        if ui
+                            .small_button(if is_zh { "刷新" } else { "Refresh" })
+                            .clicked()
+                        {
+                            audio.refresh_serial_ports();
+                        }
+                        if ui
+                            .button(if is_zh { "连接" } else { "Connect" })
+                            .clicked()
+                        {
+                            audio.connect_tracker(HeadTrackerMode::Rp2040Serial, base_yaw);
+                        }
+                    });
+                }
+                HeadTrackerMode::OpenTrackUdp => {
+                    ui.horizontal(|ui| {
+                        ui.label(if is_zh { "监听地址:" } else { "Bind:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut audio.opentrack_bind_addr)
+                                .desired_width(145.0),
+                        );
+                        if ui
+                            .button(if is_zh { "连接" } else { "Connect" })
+                            .clicked()
+                        {
+                            audio.connect_tracker(HeadTrackerMode::OpenTrackUdp, base_yaw);
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("AITrack / SmoothTrack / TrackIR / UDP 4242")
+                            .small()
+                            .color(egui::Color32::from_rgb(156, 163, 175)),
+                    );
+                }
+                HeadTrackerMode::JsonlBridge => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if is_zh { "连接 JSONL 管道" } else { "Connect JSONL" })
+                            .clicked()
+                        {
+                            audio.connect_tracker(HeadTrackerMode::JsonlBridge, base_yaw);
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "标准输入 JSONL 桥接（适配 mousepods / AirPods Pro CoreMotion）。"
+                        } else {
+                            "stdin JSONL pose bridge (mousepods / AirPods Pro CoreMotion)."
+                        })
+                        .small()
+                        .color(egui::Color32::from_rgb(156, 163, 175)),
+                    );
+                }
+            }
+
+            if audio.tracker_ui_mode != audio.tracker_mode
+                && audio.tracker_ui_mode != HeadTrackerMode::ExternalMouse
+            {
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "（尚未连接 — 请点击上方“连接”按钮）"
+                    } else {
+                        "(Not connected yet — click Connect)"
+                    })
+                    .small()
+                    .color(egui::Color32::from_rgb(251, 191, 36)),
+                );
+            }
+
+            if let Some(ref st) = audio.tracker_status {
+                if audio.tracker_mode != HeadTrackerMode::ExternalMouse {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            if is_zh { "当前驱动" } else { "Active" },
+                            st
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                    );
+                }
+            }
+            if let Some(ref err) = audio.tracker_error {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
+
+            if audio.is_hardware_tracker_active() {
+                let hw_live = audio.is_hardware_tracker_live();
+                if hw_live {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "头追已激活：拖拽/方向键旋转基础朝向，按 R 键归零"
+                        } else {
+                            "Tracker active: drag/arrows rotate base heading, R recenters"
+                        })
+                        .small()
+                        .color(egui::Color32::from_rgb(134, 239, 172)),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(251, 191, 36),
+                        if is_zh {
+                            "头追等待/断流中（已自动回退鼠标控制）"
+                        } else {
+                            "Tracker waiting/stale (mouse fallback)"
+                        },
+                    );
+                }
+
+                if let Some(snap) = audio.tracker_snapshot() {
+                    ui.add_space(2.0);
+                    let stats_line = if is_zh {
+                        format!(
+                            "模式: {} | {:.0} Hz | 样本: {} (位姿: {})",
+                            snap.mode,
+                            snap.telemetry.sample_rate_hz,
+                            snap.telemetry.samples,
+                            snap.poses_emitted
+                        )
+                    } else {
+                        format!(
+                            "Mode: {} | {:.0} Hz | Samples: {} (Poses: {})",
+                            snap.mode,
+                            snap.telemetry.sample_rate_hz,
+                            snap.telemetry.samples,
+                            snap.poses_emitted
+                        )
+                    };
+                    ui.label(stats_line);
+                    if let Some(ref reason) = snap.degrade_reason {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {}",
+                                if is_zh { "状态提示" } else { "Status" },
+                                reason
+                            ))
+                            .small()
+                            .color(egui::Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+
+                    // 静止零偏标定状态
+                    match &snap.calibration_status {
+                        CalibrationStatus::Idle => {}
+                        CalibrationStatus::Collecting { progress, samples } => {
+                            let txt = if is_zh {
+                                format!(
+                                    "静止零偏标定中，请保持不动: {:.0}% ({} 帧)",
+                                    progress * 100.0,
+                                    samples
+                                )
+                            } else {
+                                format!(
+                                    "Stationary bias calib (hold still): {:.0}% ({} frames)",
+                                    progress * 100.0,
+                                    samples
+                                )
+                            };
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), txt);
+                        }
+                        CalibrationStatus::Completed {
+                            gyro_rms_dps,
+                            accel_norm_g,
+                            ..
+                        } => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(134, 239, 172),
+                                format!(
+                                    "{} (RMS {:.2} dps, |a|={:.2}g)",
+                                    if is_zh { "零偏标定完成" } else { "Bias calib OK" },
+                                    gyro_rms_dps,
+                                    accel_norm_g
+                                ),
+                            );
+                        }
+                        CalibrationStatus::Rejected { reason } => {
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), reason);
+                        }
+                    }
+
+                    // 点头安装轴系标定状态
+                    let pitch_collecting = matches!(
+                        snap.pitch_axis_status,
+                        PitchAxisCalibrationStatus::Collecting { .. }
+                    );
+                    match &snap.pitch_axis_status {
+                        PitchAxisCalibrationStatus::Idle => {}
+                        PitchAxisCalibrationStatus::Collecting {
+                            progress_deg,
+                            samples,
+                        } => {
+                            let txt = if is_zh {
+                                format!(
+                                    "点头轴系标定中（请先向前低头 30° 再抬头）: {:.1}° ({} 帧)",
+                                    progress_deg, samples
+                                )
+                            } else {
+                                format!(
+                                    "Pitch-axis calib (nod down ~30° then up): {:.1}° ({} frames)",
+                                    progress_deg, samples
+                                )
+                            };
+                            ui.colored_label(egui::Color32::from_rgb(251, 191, 36), txt);
+                        }
+                        PitchAxisCalibrationStatus::Completed(res) => {
+                            let txt = if is_zh {
+                                format!(
+                                    "安装轴系标定完成 ({:.1}°, 平面度 {:.0}%)",
+                                    res.excursion_deg,
+                                    res.planarity * 100.0
+                                )
+                            } else {
+                                format!(
+                                    "Mount pitch-axis calib OK ({:.1}°, planarity {:.0}%)",
+                                    res.excursion_deg,
+                                    res.planarity * 100.0
+                                )
+                            };
+                            ui.colored_label(egui::Color32::from_rgb(134, 239, 172), txt);
+                        }
+                        PitchAxisCalibrationStatus::Rejected { reason } => {
+                            ui.colored_label(egui::Color32::from_rgb(248, 113, 113), reason);
+                        }
+                    }
+
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button(if is_zh { "归零 (R)" } else { "Recenter (R)" })
+                            .clicked()
+                        {
+                            audio.recenter_tracker();
+                        }
+                        if ui
+                            .small_button(if is_zh {
+                                "静止零偏标定 (2s)"
+                            } else {
+                                "Stationary Bias Calib (2s)"
+                            })
+                            .clicked()
+                        {
+                            audio.start_tracker_bias_calibration(2.0, true);
+                        }
+                        if pitch_collecting {
+                            if ui
+                                .small_button(if is_zh {
+                                    "完成点头标定"
+                                } else {
+                                    "Finish Pitch-Axis"
+                                })
+                                .clicked()
+                            {
+                                audio.finish_tracker_pitch_axis_calibration();
+                            }
+                            if ui
+                                .small_button(if is_zh { "取消" } else { "Cancel" })
+                                .clicked()
+                            {
+                                audio.cancel_tracker_pitch_axis_calibration();
+                            }
+                        } else if ui
+                            .small_button(if is_zh {
+                                "点头安装轴标定"
+                            } else {
+                                "Pitch-Axis Mount Calib"
+                            })
+                            .clicked()
+                        {
+                            audio.start_tracker_pitch_axis_calibration();
+                        }
+                    });
+                }
+            }
+        });
+}
+
 fn draw_seat_prompt_pill(ui: &mut egui::Ui, msg: &str) {
     egui::Frame::new()
         .fill(egui::Color32::from_rgba_unmultiplied(14, 20, 30, 220))
@@ -873,6 +1575,14 @@ mod tests {
             crate::speakers::SubCardioidMode::Standard.label(is_zh),
             crate::speakers::GrilleStyle::Exposed.label(is_zh),
             crate::speakers::SpeakerLayoutMode::StereoPair.label(is_zh),
+            crate::speakers::SpeakerLayoutMode::Surround51.label(is_zh),
+            crate::speakers::SpeakerLayoutMode::Atmos714.label(is_zh),
+            crate::audio::HeadTrackerMode::ExternalMouse.label(is_zh),
+            crate::audio::HeadTrackerMode::Rp2040Serial.label(is_zh),
+            crate::audio::HeadTrackerMode::OpenTrackUdp.label(is_zh),
+            crate::audio::HeadTrackerMode::JsonlBridge.label(is_zh),
+            crate::audio::AudioInputSource::LocalTrack.label(is_zh),
+            crate::audio::AudioInputSource::LiveVirtualAudio.label(is_zh),
             crate::stereo::QualityPreset::Balanced.label(is_zh),
         ];
         for s in samples {

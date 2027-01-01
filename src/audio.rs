@@ -15,8 +15,10 @@ use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
 use rart_core::render::directivity::Directivity;
 use rart_spatial::{
-    CrossoverFilter, PeqBand, PeqKind, PoseDriver, RealtimeConfig, Scene, SceneUpdateRequest,
-    Source, SourceDspSpec, SpatialSession, SpatialSessionConfig, TrackAudio,
+    list_input_devices, list_serial_ports, BackendConfig, CrossoverFilter, InputDeviceInfo,
+    LiveInputStats, PeqBand, PeqKind, PoseDriver, RealtimeConfig, Scene, SceneUpdateRequest,
+    Source, SourceDspSpec, SpatialSession, SpatialSessionConfig, TrackAudio, TrackerConfig,
+    TrackerSnapshot, MAX_LIVE_SOURCES,
 };
 
 use crate::player::PlayerState;
@@ -56,12 +58,56 @@ impl SpeakerEntry {
     }
 }
 
-/// 可热切换的免版权无损测试干声曲目（原生支持 `.flac` 与 `.wav`）。
+/// 多源头追驱动模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadTrackerMode {
+    ExternalMouse,
+    Rp2040Serial,
+    OpenTrackUdp,
+    JsonlBridge,
+}
+
+impl HeadTrackerMode {
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::ExternalMouse, false) => "Mouse/Keys",
+            (Self::Rp2040Serial, false) => "RP2040 IMU",
+            (Self::OpenTrackUdp, false) => "OpenTrack UDP",
+            (Self::JsonlBridge, false) => "JSONL/AirPods",
+            (Self::ExternalMouse, true) => "鼠标/键盘",
+            (Self::Rp2040Serial, true) => "RP2040 串口 IMU",
+            (Self::OpenTrackUdp, true) => "OpenTrack UDP",
+            (Self::JsonlBridge, true) => "JSONL/AirPods",
+        }
+    }
+}
+
+/// 音频信号源选择（本地干声曲目 vs 实时虚拟声卡多声道输入）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioInputSource {
+    LocalTrack,
+    LiveVirtualAudio,
+}
+
+impl AudioInputSource {
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::LocalTrack, false) => "Local Track",
+            (Self::LiveVirtualAudio, false) => "Live Virtual Audio",
+            (Self::LocalTrack, true) => "本地音轨",
+            (Self::LiveVirtualAudio, true) => "实时虚拟音频输入",
+        }
+    }
+}
+
+/// 可热切换的免版权无损测试干声曲目（原生支持多声道 `.flac` 与 `.wav`，最高 12 声道）。
 #[derive(Clone)]
 pub struct TrackEntry {
     pub label_en: String,
     pub label_zh: String,
     pub canonical_key: Option<PathBuf>,
+    /// 原始解码的全部离散声道（1..=12 ch），供 5.1 / 7.1.4 多声道文件直接逐声道送入对应扬声器。
+    pub channels: Vec<TrackAudio>,
     pub stereo: [TrackAudio; 2],
     pub mono: TrackAudio,
 }
@@ -105,6 +151,28 @@ impl Default for LineArrayDspParams {
     }
 }
 
+/// 从系统输入设备列表中自动优先预选虚拟声卡设备（VB-Cable / BlackHole / PipeWire），
+/// 避免默认选中摄像头或内置麦克风造成意外回授/杂音。
+pub fn pick_preferred_virtual_input_device(devices: &[InputDeviceInfo]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| {
+            let low = d.name.to_ascii_lowercase();
+            low.contains("cable output")
+                || low.contains("blackhole")
+                || low.contains("pipewire")
+        })
+        .map(|d| d.name.clone())
+}
+
+/// CLI `--tracker` 启动规格（供 `main.rs` 启动时自动连接头追）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupTrackerSpec {
+    Rp2040 { port: String },
+    OpenTrack { bind_addr: String },
+    Jsonl,
+}
+
 /// Bevy 侧实时空间音频桥接对象（持有 `!Send` 的 `cpal::Stream`，以 `NonSend` 方式驻留在主线程）。
 pub struct AudioBridge {
     pub session: Option<SpatialSession>,
@@ -129,6 +197,25 @@ pub struct AudioBridge {
     pub last_sub_delay_ms: f64,
     pub placements: Vec<SpeakerPlacement>,
     pub visual_revision: u64,
+    // ── 多源头追管理状态 ──
+    pub tracker_mode: HeadTrackerMode,
+    pub tracker_ui_mode: HeadTrackerMode,
+    pub available_serial_ports: Vec<String>,
+    pub selected_serial_port: String,
+    pub opentrack_bind_addr: String,
+    pub tracker_status: Option<String>,
+    pub tracker_error: Option<String>,
+    pub tracker_connected_at: Option<Instant>,
+    pub last_tracker_ref_yaw_deg: f64,
+    // ── 实时虚拟音频输入与通道路由矩阵状态 ──
+    pub input_source: AudioInputSource,
+    pub available_input_devices: Vec<InputDeviceInfo>,
+    pub selected_input_device: Option<String>,
+    pub requested_input_channels: Option<usize>,
+    pub live_input_active: bool,
+    pub live_input_device_label: Option<String>,
+    pub live_input_error: Option<String>,
+    pub channel_routes: [Option<u8>; MAX_LIVE_SOURCES],
     /// 常规音箱（L100 / 4367 / Omni）与舞台线阵组各自独立的箱距与内拗角记忆。
     small_speaker_geometry: (f32, f32),
     line_array_geometry: (f32, f32),
@@ -138,6 +225,7 @@ pub struct AudioBridge {
     stage_fwd_rart: [f64; 2],
     mp1_target_rart: [f64; 3],
     base_gain_db: f64,
+    base_tracks_channels: Vec<TrackAudio>,
     base_tracks_stereo: [TrackAudio; 2],
     base_track_mono: TrackAudio,
     source_directivities: Vec<(Directivity, [f64; 3])>,
@@ -193,6 +281,7 @@ impl AudioBridge {
 
         let (track_catalog, active_track_idx) = build_track_catalog(room, audio_override);
         let active_track = &track_catalog[active_track_idx];
+        let base_tracks_channels = active_track.channels.clone();
         let base_tracks_stereo = active_track.stereo.clone();
         let base_track_mono = active_track.mono.clone();
         let audio_label = active_track.label_en.clone();
@@ -224,9 +313,28 @@ impl AudioBridge {
         let active_tracks = build_tracks_for_stage(
             layout_mode,
             active_spk.is_line_array_rig(),
+            &base_tracks_channels,
             &base_tracks_stereo,
             &base_track_mono,
         );
+
+        let init_ref_yaw = room
+            .pack
+            .seats
+            .first()
+            .map(|s| s.facing_yaw_deg)
+            .unwrap_or(room.pack.default_spawn.yaw_deg);
+        // 始终枚举可用串口（即便 --no-audio 亦保留，便于头追调试），但默认首选 "auto" 自动探测 RP2040
+        let available_serial_ports = list_serial_ports();
+        let selected_serial_port = "auto".to_string();
+        let available_input_devices = if no_audio {
+            Vec::new()
+        } else {
+            list_input_devices()
+        };
+        let selected_input_device = pick_preferred_virtual_input_device(&available_input_devices);
+        let channel_routes: [Option<u8>; MAX_LIVE_SOURCES] =
+            std::array::from_fn(|i| Some(i as u8));
 
         let mut bridge = Self {
             session: None,
@@ -251,6 +359,23 @@ impl AudioBridge {
             last_sub_delay_ms: stage.sub_delay_ms,
             placements: stage.placements,
             visual_revision: 1,
+            tracker_mode: HeadTrackerMode::ExternalMouse,
+            tracker_ui_mode: HeadTrackerMode::ExternalMouse,
+            available_serial_ports,
+            selected_serial_port,
+            opentrack_bind_addr: "127.0.0.1:4242".into(),
+            tracker_status: None,
+            tracker_error: None,
+            tracker_connected_at: None,
+            last_tracker_ref_yaw_deg: init_ref_yaw,
+            input_source: AudioInputSource::LocalTrack,
+            available_input_devices,
+            selected_input_device,
+            requested_input_channels: None,
+            live_input_active: false,
+            live_input_device_label: None,
+            live_input_error: None,
+            channel_routes,
             small_speaker_geometry,
             line_array_geometry,
             bundle: Arc::clone(&room.bundle),
@@ -259,6 +384,7 @@ impl AudioBridge {
             stage_fwd_rart,
             mp1_target_rart,
             base_gain_db,
+            base_tracks_channels,
             base_tracks_stereo,
             base_track_mono,
             source_directivities: stage.directivities,
@@ -318,13 +444,14 @@ impl AudioBridge {
         self.speaker_catalog.get(self.active_speaker_idx)
     }
 
-    /// 实时无缝热切换试听干声曲目（弦乐四重奏 HF ↔ 流行摇滚律动 LF）。
+    /// 实时无缝热切换试听干声曲目（弦乐四重奏 HF ↔ 流行摇滚律动 LF 或多声道干声）。
     pub fn select_track(&mut self, idx: usize) {
         if idx >= self.track_catalog.len() || idx == self.active_track_idx {
             return;
         }
         self.active_track_idx = idx;
         let entry = &self.track_catalog[idx];
+        self.base_tracks_channels = entry.channels.clone();
         self.base_tracks_stereo = entry.stereo.clone();
         self.base_track_mono = entry.mono.clone();
         self.audio_label = entry.label_en.clone();
@@ -336,10 +463,340 @@ impl AudioBridge {
             let active_tracks = build_tracks_for_stage(
                 self.layout_mode,
                 is_line_array,
+                &self.base_tracks_channels,
                 &self.base_tracks_stereo,
                 &self.base_track_mono,
             );
             let _ = s.request_tracks_update(active_tracks);
+        }
+    }
+
+    /// 当前是否有硬件 / UDP / JSONL 外部头追已挂载到会话（可能处于等待/断流或正常跟踪态）。
+    pub fn is_hardware_tracker_active(&self) -> bool {
+        self.tracker_mode != HeadTrackerMode::ExternalMouse
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.tracker_handle())
+                .is_some()
+    }
+
+    /// 判断头追快照是否处于正常实时跟踪态（非等待首帧超时、非断流/失效冻结）。
+    pub fn is_snapshot_live(snap: &TrackerSnapshot, connected_elapsed: Option<Duration>) -> bool {
+        let mode_lc = snap.mode.to_ascii_lowercase();
+        let reason_lc = snap
+            .degrade_reason
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if snap.poses_emitted == 0 {
+            let waiting_too_long = connected_elapsed
+                .map(|d| d >= Duration::from_millis(1500))
+                .unwrap_or(true);
+            if waiting_too_long || mode_lc == "static" {
+                return false;
+            }
+        }
+
+        if mode_lc == "frozen" || mode_lc == "static" {
+            if reason_lc.contains("stale")
+                || reason_lc.contains("timeout")
+                || reason_lc.contains("disconnect")
+                || reason_lc.contains("no pose")
+                || reason_lc.is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 当前硬件 / UDP / JSONL 头追是否正在实时输出新鲜位姿（断流或超时等待时返回 `false`，自动回退鼠标控制）。
+    pub fn is_hardware_tracker_live(&self) -> bool {
+        if !self.is_hardware_tracker_active() {
+            return false;
+        }
+        let Some(snap) = self.tracker_snapshot() else {
+            return false;
+        };
+        Self::is_snapshot_live(&snap, self.tracker_connected_at.map(|t| t.elapsed()))
+    }
+
+    /// 刷新系统可用串口设备列表（供 RP2040 IMU 下拉选择，默认保持 `"auto"` 自动探测）。
+    pub fn refresh_serial_ports(&mut self) {
+        self.available_serial_ports = list_serial_ports();
+        if self.selected_serial_port.trim().is_empty()
+            || (self.selected_serial_port != "auto"
+                && !self
+                    .available_serial_ports
+                    .contains(&self.selected_serial_port))
+        {
+            self.selected_serial_port = "auto".to_string();
+        }
+    }
+
+    /// 运行期热切换头追驱动源（不中断音频输出流；失败时统一回退至 `ExternalMouse` 并清除旧状态）。
+    pub fn connect_tracker(&mut self, mode: HeadTrackerMode, reference_yaw_deg: f64) {
+        self.tracker_ui_mode = mode;
+        self.tracker_error = None;
+
+        let driver = match mode {
+            HeadTrackerMode::ExternalMouse => PoseDriver::External,
+            HeadTrackerMode::Rp2040Serial => {
+                let port = if self.selected_serial_port.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    self.selected_serial_port.trim().to_string()
+                };
+                let mut tcfg = TrackerConfig::default();
+                tcfg.backend = BackendConfig::Rp2040Serial { port };
+                tcfg.reference_yaw_deg = reference_yaw_deg;
+                tcfg.recenter_on_start = true;
+                PoseDriver::Tracker(tcfg)
+            }
+            HeadTrackerMode::OpenTrackUdp => {
+                let bind_addr = if self.opentrack_bind_addr.trim().is_empty() {
+                    "127.0.0.1:4242".to_string()
+                } else {
+                    self.opentrack_bind_addr.trim().to_string()
+                };
+                let mut tcfg = TrackerConfig::default();
+                tcfg.reference_yaw_deg = reference_yaw_deg;
+                tcfg.recenter_on_start = true;
+                PoseDriver::OpenTrackUdp {
+                    bind_addr,
+                    config: Some(tcfg),
+                }
+            }
+            HeadTrackerMode::JsonlBridge => {
+                let mut tcfg = TrackerConfig::default();
+                tcfg.backend = BackendConfig::JsonlStdin;
+                tcfg.reference_yaw_deg = reference_yaw_deg;
+                tcfg.recenter_on_start = true;
+                PoseDriver::Tracker(tcfg)
+            }
+        };
+
+        let Some(session) = self.session.as_mut() else {
+            self.tracker_mode = HeadTrackerMode::ExternalMouse;
+            self.tracker_status = None;
+            self.tracker_connected_at = None;
+            self.tracker_error = Some("Audio session unavailable".into());
+            return;
+        };
+
+        match session.switch_pose_driver(driver) {
+            Ok(()) => {
+                self.tracker_mode = mode;
+                self.last_tracker_ref_yaw_deg = reference_yaw_deg;
+                self.tracker_connected_at = if mode == HeadTrackerMode::ExternalMouse {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
+                self.tracker_status = match mode {
+                    HeadTrackerMode::ExternalMouse => None,
+                    HeadTrackerMode::Rp2040Serial => {
+                        Some(format!("RP2040 ({})", self.selected_serial_port))
+                    }
+                    HeadTrackerMode::OpenTrackUdp => {
+                        Some(format!("OpenTrack UDP ({})", self.opentrack_bind_addr))
+                    }
+                    HeadTrackerMode::JsonlBridge => Some("JSONL / AirPods Bridge".into()),
+                };
+                self.tracker_error = None;
+            }
+            Err(e) => {
+                // 连接失败时确保会话与本地状态同步回退到 ExternalMouse，避免 HUD 显示过期的绿色已连接状态
+                if self.tracker_mode != HeadTrackerMode::ExternalMouse {
+                    let _ = session.switch_pose_driver(PoseDriver::External);
+                }
+                self.tracker_mode = HeadTrackerMode::ExternalMouse;
+                self.tracker_status = None;
+                self.tracker_connected_at = None;
+                self.tracker_error = Some(e);
+            }
+        }
+    }
+
+    pub fn tracker_snapshot(&self) -> Option<TrackerSnapshot> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.tracker_handle())
+            .map(|h| h.snapshot())
+    }
+
+    pub fn recenter_tracker(&self) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.recenter();
+        }
+    }
+
+    pub fn set_tracker_reference_yaw_deg(&self, yaw_deg: f64) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.set_reference_yaw_deg(yaw_deg);
+        }
+    }
+
+    pub fn start_tracker_bias_calibration(&self, duration_s: f64, calibrate_mount_tilt: bool) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.start_bias_calibration(duration_s, calibrate_mount_tilt);
+        }
+    }
+
+    pub fn start_tracker_pitch_axis_calibration(&self) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.start_pitch_axis_calibration();
+        }
+    }
+
+    pub fn finish_tracker_pitch_axis_calibration(&self) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.finish_pitch_axis_calibration();
+        }
+    }
+
+    pub fn cancel_tracker_pitch_axis_calibration(&self) {
+        if let Some(h) = self.session.as_ref().and_then(|s| s.tracker_handle()) {
+            let _ = h.cancel_pitch_axis_calibration();
+        }
+    }
+
+    /// 刷新系统可用音频输入设备列表（支持 VB-Cable / BlackHole / PipeWire 等虚拟声卡，未选时优先预选虚拟声卡）。
+    pub fn refresh_input_devices(&mut self) {
+        self.available_input_devices = list_input_devices();
+        if self.selected_input_device.is_none() {
+            self.selected_input_device =
+                pick_preferred_virtual_input_device(&self.available_input_devices);
+        }
+    }
+
+    /// 启动期应用 CLI `--live-input <SUBSTR>`：自动切入实时虚拟音频输入并连接匹配设备。
+    pub fn apply_startup_live_input(&mut self, device_substr: &str) {
+        let sub_lc = device_substr.to_ascii_lowercase();
+        let matched = self
+            .available_input_devices
+            .iter()
+            .find(|d| d.name.to_ascii_lowercase().contains(&sub_lc))
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| device_substr.to_string());
+        self.selected_input_device = Some(matched);
+        self.input_source = AudioInputSource::LiveVirtualAudio;
+        self.start_live_input();
+        if let Some(ref err) = self.live_input_error {
+            eprintln!("[rart-ar audio] --live-input '{device_substr}' 启动失败: {err}");
+        } else if let Some(ref lbl) = self.live_input_device_label {
+            eprintln!("[rart-ar audio] --live-input 已启动: {lbl}");
+        }
+    }
+
+    /// 启动期应用 CLI `--tracker <SPEC>`：自动连接 RP2040 / OpenTrack UDP / JSONL 头追。
+    pub fn apply_startup_tracker(&mut self, spec: &StartupTrackerSpec, reference_yaw_deg: f64) {
+        let mode = match spec {
+            StartupTrackerSpec::Rp2040 { port } => {
+                self.selected_serial_port = port.clone();
+                HeadTrackerMode::Rp2040Serial
+            }
+            StartupTrackerSpec::OpenTrack { bind_addr } => {
+                self.opentrack_bind_addr = bind_addr.clone();
+                HeadTrackerMode::OpenTrackUdp
+            }
+            StartupTrackerSpec::Jsonl => HeadTrackerMode::JsonlBridge,
+        };
+        self.connect_tracker(mode, reference_yaw_deg);
+        if let Some(ref err) = self.tracker_error {
+            eprintln!("[rart-ar tracker] --tracker 连接失败: {err}");
+        } else if let Some(ref st) = self.tracker_status {
+            eprintln!("[rart-ar tracker] --tracker 已连接: {st}");
+        }
+    }
+
+    /// 切换音频输入源（切回 `LocalTrack` 时自动停止实时捕获，无缝回归本地曲目，并清除过期错误提示）。
+    pub fn set_input_source(&mut self, src: AudioInputSource) {
+        if self.input_source == src {
+            return;
+        }
+        self.input_source = src;
+        self.live_input_error = None;
+        if src == AudioInputSource::LocalTrack && self.live_input_active {
+            self.stop_live_input();
+        } else if src == AudioInputSource::LiveVirtualAudio && self.available_input_devices.is_empty() {
+            self.refresh_input_devices();
+        }
+    }
+
+    /// 启动选定输入设备的实时多声道捕获并应用当前通道路由矩阵。
+    pub fn start_live_input(&mut self) {
+        self.live_input_error = None;
+        let dev = self.selected_input_device.clone();
+        let req_ch = self.requested_input_channels;
+        let routes = self.channel_routes;
+        let Some(session) = self.session.as_mut() else {
+            self.live_input_error = Some("Audio session unavailable".into());
+            return;
+        };
+        match session.start_live_input(dev.as_deref(), req_ch) {
+            Ok(info) => {
+                for (si, &r) in routes.iter().enumerate() {
+                    session.set_channel_route(si, r);
+                }
+                self.live_input_active = true;
+                self.input_source = AudioInputSource::LiveVirtualAudio;
+                self.live_input_device_label = Some(format!(
+                    "{} ({:.0} Hz, max {} ch)",
+                    info.name, info.default_fs, info.max_channels
+                ));
+                self.live_input_error = None;
+            }
+            Err(e) => {
+                self.live_input_active = false;
+                self.live_input_error = Some(e);
+            }
+        }
+    }
+
+    /// 停止实时音频捕获输入（不中断主输出流）。
+    pub fn stop_live_input(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.stop_live_input();
+        }
+        self.live_input_active = false;
+        self.live_input_error = None;
+    }
+
+    pub fn live_input_stats(&self) -> Option<Arc<LiveInputStats>> {
+        self.session.as_ref().and_then(|s| s.live_input_stats())
+    }
+
+    /// 设置第 `src_idx` 个房间扬声器绑定的实时输入通道（`None` 为静音）。
+    pub fn set_channel_route(&mut self, src_idx: usize, input_ch: Option<u8>) {
+        if src_idx >= MAX_LIVE_SOURCES {
+            return;
+        }
+        let sanitized = input_ch.filter(|&c| (c as usize) < MAX_LIVE_SOURCES);
+        self.channel_routes[src_idx] = sanitized;
+        if let Some(session) = &self.session {
+            session.set_channel_route(src_idx, sanitized);
+        }
+    }
+
+    /// 查询第 `src_idx` 个房间扬声器当前的实时输入通道路由。
+    pub fn channel_route(&self, src_idx: usize) -> Option<u8> {
+        if src_idx >= MAX_LIVE_SOURCES {
+            return None;
+        }
+        if let Some(session) = &self.session {
+            session.channel_route(src_idx)
+        } else {
+            self.channel_routes[src_idx]
+        }
+    }
+
+    /// 重置所有声道为 1:1 恒等映射（Ch 1 → Src 0, Ch 2 → Src 1, ...）。
+    pub fn reset_channel_routes_identity(&mut self) {
+        for si in 0..MAX_LIVE_SOURCES {
+            self.set_channel_route(si, Some(si as u8));
         }
     }
 
@@ -370,16 +827,16 @@ impl AudioBridge {
             self.stereo_spacing_m = sp;
             self.toe_in_deg = ti;
         }
-        self.rebuild_stage_sources(0.100);
+        self.rebuild_stage_sources(0.100, was_line_array != will_be_line_array);
     }
 
-    /// 切换舞台布局（立体声双箱 / 双串线阵 ↔ 单声道中置）。
+    /// 切换舞台/房间布局（立体声 2.0 / 单声道 1.0 / 5.1 环绕 / 7.1.4 全景声）。
     pub fn set_layout_mode(&mut self, mode: SpeakerLayoutMode) {
         if self.layout_mode == mode {
             return;
         }
         self.layout_mode = mode;
-        self.rebuild_stage_sources(0.100);
+        self.rebuild_stage_sources(0.100, true);
     }
 
     /// 实时调节立体声箱距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步。
@@ -396,7 +853,7 @@ impl AudioBridge {
         } else {
             self.small_speaker_geometry = (sp, ti);
         }
-        self.rebuild_stage_sources(0.080);
+        self.rebuild_stage_sources(0.080, false);
     }
 
     /// 根据当前箱距，一键计算并对齐使两只音箱主轴精确指向目标听音位（如皇帝位 MP1）。
@@ -444,10 +901,10 @@ impl AudioBridge {
         self.sub_trim_db = trim;
         self.hf_air_db = air;
         self.array_trim_height_m = height;
-        self.rebuild_stage_sources(0.080);
+        self.rebuild_stage_sources(0.080, false);
     }
 
-    fn rebuild_stage_sources(&mut self, crossfade_s: f64) {
+    fn rebuild_stage_sources(&mut self, crossfade_s: f64, force_tracks: bool) {
         let active_spk = match self.speaker_catalog.get(self.active_speaker_idx) {
             Some(s) => s.clone(),
             None => return,
@@ -482,10 +939,11 @@ impl AudioBridge {
         self.visual_revision = self.visual_revision.wrapping_add(1);
 
         if let Some(s) = &self.session {
-            let tracks = if new_n_src != prev_n_src {
+            let tracks = if force_tracks || new_n_src != prev_n_src {
                 Some(build_tracks_for_stage(
                     self.layout_mode,
                     active_spk.is_line_array_rig(),
+                    &self.base_tracks_channels,
                     &self.base_tracks_stereo,
                     &self.base_track_mono,
                 ))
@@ -519,23 +977,61 @@ impl AudioBridge {
     }
 }
 
-fn build_tracks_for_stage(
+/// 根据当前布局模板与输入音轨声道数构造逐扬声器单声道干声列表：
+/// - 若音轨本身为多声道（如 6ch 5.1 / 8ch 7.1 / 12ch 7.1.4 WAV/FLAC），直接按声道序 1:1 送入对应扬声器；
+/// - 若音轨为 2ch 立体声且当前处于 5.1 / 7.1.4 布局，仅馈送 `FL ← L`、`FR ← R`，
+///   `C / LFE / 环绕 / 高度` 保持静音，以确保与 2.0 立体声模式严格的响度与结像一致（不产生 +4.5 dB 叠加跳变）。
+pub fn build_tracks_for_stage(
     layout_mode: SpeakerLayoutMode,
     is_line_array: bool,
+    channels: &[TrackAudio],
     stereo: &[TrackAudio; 2],
     mono: &TrackAudio,
 ) -> Vec<TrackAudio> {
-    match (layout_mode, is_line_array) {
-        (SpeakerLayoutMode::StereoPair, false) => vec![stereo[0].clone(), stereo[1].clone()],
-        (SpeakerLayoutMode::MonoCenter, false) => vec![mono.clone()],
-        // 线阵列组：Array L/R 与 Sub L/R 各自承接对应左/右立体声干声，再由前端 LR4 分频器分离高低频
-        (SpeakerLayoutMode::StereoPair, true) => vec![
-            stereo[0].clone(),
-            stereo[1].clone(),
-            stereo[0].clone(),
-            stereo[1].clone(),
-        ],
-        (SpeakerLayoutMode::MonoCenter, true) => vec![mono.clone(), mono.clone()],
+    match layout_mode {
+        SpeakerLayoutMode::StereoPair => {
+            if is_line_array {
+                // 线阵列组：Array L/R 与 Sub L/R 各自承接对应左/右立体声干声，再由前端 LR4 分频器分离高低频
+                vec![
+                    stereo[0].clone(),
+                    stereo[1].clone(),
+                    stereo[0].clone(),
+                    stereo[1].clone(),
+                ]
+            } else {
+                vec![stereo[0].clone(), stereo[1].clone()]
+            }
+        }
+        SpeakerLayoutMode::MonoCenter => {
+            if is_line_array {
+                vec![mono.clone(), mono.clone()]
+            } else {
+                vec![mono.clone()]
+            }
+        }
+        SpeakerLayoutMode::Surround51 | SpeakerLayoutMode::Atmos714 => {
+            let n_target = if layout_mode == SpeakerLayoutMode::Surround51 {
+                6
+            } else {
+                12
+            };
+            let fs = stereo[0].fs.max(mono.fs).max(48_000.0);
+            if channels.len() >= n_target {
+                channels[..n_target].to_vec()
+            } else if channels.len() > 2 {
+                let mut out = channels.to_vec();
+                out.resize_with(n_target, || TrackAudio::silence(fs));
+                out
+            } else {
+                let mut out = Vec::with_capacity(n_target);
+                out.push(stereo[0].clone()); // FL
+                out.push(stereo[1].clone()); // FR
+                while out.len() < n_target {
+                    out.push(TrackAudio::silence(fs));
+                }
+                out
+            }
+        }
     }
 }
 
@@ -600,7 +1096,41 @@ pub struct ComputedStage {
     pub sub_delay_ms: f64,
 }
 
-/// 根据当前布局、箱距、Toe-in 内拗角与音箱型号，计算每个舞台声源的精确落地位置、声学中心、发射主轴与前端 DSP 链。
+#[inline]
+fn clamp_axis(v: f64, lo: f64, hi: f64) -> f64 {
+    if lo <= hi {
+        v.clamp(lo, hi)
+    } else {
+        0.5 * (lo + hi)
+    }
+}
+
+/// 5.1 / 7.1.4 ITU 环绕声道定义：`[通道名, 方位角 deg (负=左/正=右), 仰角 deg, 是否 LFE, 是否高度声道]`。
+const ITU_51_CHANNELS: &[(&str, f64, f64, bool, bool)] = &[
+    ("FL", -30.0, 0.0, false, false),
+    ("FR", 30.0, 0.0, false, false),
+    ("C", 0.0, 0.0, false, false),
+    ("LFE", 14.0, 0.0, true, false),
+    ("LS", -110.0, 0.0, false, false),
+    ("RS", 110.0, 0.0, false, false),
+];
+
+const ITU_714_CHANNELS: &[(&str, f64, f64, bool, bool)] = &[
+    ("FL", -30.0, 0.0, false, false),
+    ("FR", 30.0, 0.0, false, false),
+    ("C", 0.0, 0.0, false, false),
+    ("LFE", 14.0, 0.0, true, false),
+    ("LS", -90.0, 0.0, false, false),
+    ("RS", 90.0, 0.0, false, false),
+    ("LRS", -140.0, 0.0, false, false),
+    ("RRS", 140.0, 0.0, false, false),
+    ("TFL", -35.0, 42.0, false, true),
+    ("TFR", 35.0, 42.0, false, true),
+    ("TRL", -135.0, 42.0, false, true),
+    ("TRR", 135.0, 42.0, false, true),
+];
+
+/// 根据当前布局、箱距、Toe-in 内拗角与音箱型号，计算每个舞台/房间声源的精确落地位置、声学中心、发射主轴与前端 DSP 链。
 #[allow(clippy::too_many_arguments)]
 pub fn compute_stage_placements(
     bundle: &Bundle,
@@ -627,6 +1157,116 @@ pub fn compute_stage_placements(
     let mut source_dsp = Vec::new();
     let mut sub_delay_ms = 0.0f64;
 
+    if layout_mode.is_surround() {
+        let specs = if layout_mode == SpeakerLayoutMode::Surround51 {
+            ITU_51_CHANNELS
+        } else {
+            ITU_714_CHANNELS
+        };
+        let (lo, hi) = bundle_bbox_rart(bundle);
+        // 听者正前方（朝向舞台）为 -stage_fwd；右手 Z-up 下听者右侧 = [l_fwd_y, -l_fwd_x]
+        let l_fwd = [-fx, -fy];
+        let l_right = [l_fwd[1], -l_fwd[0]];
+        let radius = 4.0f64;
+        // 5.1 / 7.1.4 环绕地面声道统一采用耳高/支架高度；若当前选定为吊挂线阵组则回退至标准监听高度
+        let floor_ac_h = if active_spk.is_line_array_rig() {
+            SpeakerVisualKind::GenericMonitor.acoustic_height_m()
+        } else {
+            ac_h
+        };
+        let lfe_dir = active_spk
+            .sub_std_directivity
+            .clone()
+            .unwrap_or_else(Directivity::omni);
+        let lfe_dsp = SourceDspSpec {
+            crossover: CrossoverFilter::Lr4LowPass(120.0),
+            peq: Vec::new(),
+            gain_db: 0.0,
+            delay_ms: 0.0,
+            invert_polarity: false,
+        };
+
+        for &(ch_id, az_deg, el_deg, is_lfe, is_height) in specs {
+            let az = az_deg.to_radians();
+            let el = el_deg.to_radians();
+            let r_h = radius * el.cos();
+            let dir_x = l_fwd[0] * az.cos() + l_right[0] * az.sin();
+            let dir_y = l_fwd[1] * az.cos() + l_right[1] * az.sin();
+            let x = clamp_axis(mp1_target_rart[0] + dir_x * r_h, lo[0] + 0.4, hi[0] - 0.4);
+            let y = clamp_axis(mp1_target_rart[1] + dir_y * r_h, lo[1] + 0.4, hi[1] - 0.4);
+
+            let (floor_pos, ac_pos, role, spk_dir, dsp) = if is_height {
+                let raw_z = mp1_target_rart[2] + radius * el.sin();
+                let ac_z = clamp_axis(raw_z, lo[2] + 0.4, hi[2] - 0.35);
+                let p = [x, y, ac_z];
+                (
+                    p,
+                    p,
+                    SpeakerRole::HeightMonitor,
+                    active_spk.directivity.clone(),
+                    SourceDspSpec::bypass(),
+                )
+            } else {
+                let fz = floor_z_below(bundle, x, y, mp1_target_rart[2] + 2.5)
+                    .unwrap_or(fallback_floor_z)
+                    .max(lo[2]);
+                if is_lfe {
+                    // 对齐 `spawn_compact_sub_children` 箱体几何中心高度（0.276 m）
+                    let ac_z = clamp_axis(fz + 0.28, lo[2] + 0.4, hi[2] - 0.35);
+                    (
+                        [x, y, fz],
+                        [x, y, ac_z],
+                        SpeakerRole::CompactSubwoofer,
+                        lfe_dir.clone(),
+                        lfe_dsp.clone(),
+                    )
+                } else {
+                    let ac_z = clamp_axis(fz + floor_ac_h, lo[2] + 0.4, hi[2] - 0.35);
+                    (
+                        [x, y, fz],
+                        [x, y, ac_z],
+                        SpeakerRole::FullRange,
+                        active_spk.directivity.clone(),
+                        SourceDspSpec::bypass(),
+                    )
+                }
+            };
+
+            let dx = mp1_target_rart[0] - ac_pos[0];
+            let dy = mp1_target_rart[1] - ac_pos[1];
+            let dz = mp1_target_rart[2] - ac_pos[2];
+            let dlen = (dx * dx + dy * dy + dz * dz).sqrt();
+            let aim3 = if dlen > 1e-9 {
+                [dx / dlen, dy / dlen, dz / dlen]
+            } else {
+                [fx, fy, 0.0]
+            };
+
+            placements.push(SpeakerPlacement {
+                id: ch_id.to_string(),
+                role,
+                floor_pos_rart: floor_pos,
+                acoustic_pos_rart: ac_pos,
+                aim_rart: aim3,
+            });
+            sources.push(Source {
+                name: ch_id.to_string(),
+                pos: ac_pos,
+                gain_db: effective_gain_db,
+            });
+            directivities.push((spk_dir, aim3));
+            source_dsp.push(dsp);
+        }
+
+        return ComputedStage {
+            placements,
+            sources,
+            directivities,
+            source_dsp,
+            sub_delay_ms: 0.0,
+        };
+    }
+
     // 构造基础舞台位置列表（单声道 1 处，立体声左/右 2 处）
     let sites: Vec<(&str, f64, f64, [f64; 2])> = match layout_mode {
         SpeakerLayoutMode::MonoCenter => {
@@ -644,6 +1284,7 @@ pub fn compute_stage_placements(
             let aim_r = [fx * ct + left_dir[0] * st, fy * ct + left_dir[1] * st];
             vec![("left", lx, ly, aim_l), ("right", rx, ry, aim_r)]
         }
+        SpeakerLayoutMode::Surround51 | SpeakerLayoutMode::Atmos714 => unreachable!(),
     };
 
     if active_spk.is_line_array_rig() {
@@ -1070,7 +1711,7 @@ fn format_track_labels(path: &Path) -> (String, String) {
     }
 }
 
-/// 原生加载 `.flac`（`claxon` 无损解码）或 `.wav` 立体声/单声道干声文件。
+/// 原生加载 `.flac`（`claxon` 无损解码，支持 1..=12 ch）或 `.wav`（支持多声道）干声文件。
 pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
     let ext = path
         .extension()
@@ -1079,7 +1720,7 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
         .to_ascii_lowercase();
     let (label_en, label_zh) = format_track_labels(path);
 
-    let (fs, stereo, mono) = if ext == "flac" {
+    let (fs, channels, stereo, mono) = if ext == "flac" {
         let mut reader = claxon::FlacReader::open(path)
             .map_err(|e| format!("打开 FLAC {} 失败: {e}", path.display()))?;
         let info = reader.streaminfo();
@@ -1088,11 +1729,13 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
         if ch == 0 {
             return Err(format!("FLAC {} 声道数为 0", path.display()));
         }
+        let keep_ch = ch.min(MAX_LIVE_SOURCES);
         let bits = info.bits_per_sample.clamp(8, 32);
         let scale = 1.0f32 / ((1u64 << (bits - 1)) as f32);
         let est_frames = info.samples.unwrap_or(0) as usize;
-        let mut left = Vec::with_capacity(est_frames);
-        let mut right = Vec::with_capacity(est_frames);
+        let mut ch_pcm: Vec<Vec<f32>> = (0..keep_ch)
+            .map(|_| Vec::with_capacity(est_frames))
+            .collect();
         let mut mono_pcm = Vec::with_capacity(est_frames);
         let mut frame_buf = Vec::with_capacity(ch);
 
@@ -1100,27 +1743,29 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
             let s = sample_res.map_err(|e| format!("解码 FLAC {} 失败: {e}", path.display()))?;
             frame_buf.push((s as f32) * scale);
             if frame_buf.len() == ch {
+                for c in 0..keep_ch {
+                    ch_pcm[c].push(frame_buf[c]);
+                }
                 if ch >= 2 {
-                    let l = frame_buf[0];
-                    let r = frame_buf[1];
-                    left.push(l);
-                    right.push(r);
-                    mono_pcm.push(0.5 * (l + r));
+                    mono_pcm.push(0.5 * (frame_buf[0] + frame_buf[1]));
                 } else {
-                    let m = frame_buf[0];
-                    let d = m * std::f32::consts::FRAC_1_SQRT_2;
-                    left.push(d);
-                    right.push(d);
-                    mono_pcm.push(m);
+                    mono_pcm.push(frame_buf[0]);
                 }
                 frame_buf.clear();
             }
         }
-        (
-            fs,
-            [TrackAudio::new(left, fs), TrackAudio::new(right, fs)],
-            TrackAudio::new(mono_pcm, fs),
-        )
+        let tracks_all: Vec<TrackAudio> = ch_pcm
+            .into_iter()
+            .map(|v| TrackAudio::new(v, fs))
+            .collect();
+        let stereo = if tracks_all.len() >= 2 {
+            [tracks_all[0].clone(), tracks_all[1].clone()]
+        } else {
+            let d = std::f32::consts::FRAC_1_SQRT_2;
+            let dual: Vec<f32> = mono_pcm.iter().map(|&v| v * d).collect();
+            [TrackAudio::new(dual.clone(), fs), TrackAudio::new(dual, fs)]
+        };
+        (fs, tracks_all, stereo, TrackAudio::new(mono_pcm, fs))
     } else {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("读取干声 WAV {} 失败: {e}", path.display()))?;
@@ -1128,23 +1773,20 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
             .map_err(|e| format!("解析干声 WAV {} 失败: {e}", path.display()))?;
         let fs = wav.fs;
         let mono_pcm = wav.mono();
-        if wav.n_ch() >= 2 {
-            let left = wav.channels[0].clone();
-            let right = wav.channels[1].clone();
-            (
-                fs,
-                [TrackAudio::new(left, fs), TrackAudio::new(right, fs)],
-                TrackAudio::new(mono_pcm, fs),
-            )
+        let tracks_all: Vec<TrackAudio> = wav
+            .channels
+            .iter()
+            .take(MAX_LIVE_SOURCES)
+            .map(|v| TrackAudio::new(v.clone(), fs))
+            .collect();
+        let stereo = if tracks_all.len() >= 2 {
+            [tracks_all[0].clone(), tracks_all[1].clone()]
         } else {
             let scale = std::f32::consts::FRAC_1_SQRT_2;
             let dual: Vec<f32> = mono_pcm.iter().map(|&v| v * scale).collect();
-            (
-                fs,
-                [TrackAudio::new(dual.clone(), fs), TrackAudio::new(dual, fs)],
-                TrackAudio::new(mono_pcm, fs),
-            )
-        }
+            [TrackAudio::new(dual.clone(), fs), TrackAudio::new(dual, fs)]
+        };
+        (fs, tracks_all, stereo, TrackAudio::new(mono_pcm, fs))
     };
 
     if fs <= 0.0 || mono.samples.is_empty() {
@@ -1155,6 +1797,7 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
         label_en,
         label_zh,
         canonical_key: canonical_opt(path),
+        channels,
         stereo,
         mono,
     })
@@ -1253,11 +1896,13 @@ fn build_track_catalog(
     if catalog.is_empty() {
         let fs = 48_000.0;
         let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
+        let stereo = [TrackAudio::new(l, fs), TrackAudio::new(r, fs)];
         catalog.push(TrackEntry {
             label_en: "Built-in Stereo Test Pluck (48 kHz)".into(),
             label_zh: "内置立体声测试拨弦 (48 kHz)".into(),
             canonical_key: None,
-            stereo: [TrackAudio::new(l, fs), TrackAudio::new(r, fs)],
+            channels: vec![stereo[0].clone(), stereo[1].clone()],
+            stereo,
             mono: TrackAudio::new(m, fs),
         });
         return (catalog, 0);
@@ -1316,9 +1961,30 @@ pub fn sync_audio_system(
         audio.set_playing(next);
     }
 
+    let hw_tracker_active = audio.is_hardware_tracker_active();
+    let hw_tracker_live = audio.is_hardware_tracker_live();
+    let base_yaw_deg = player.yaw_rad.to_degrees() as f64;
+    let mut new_ref_yaw: Option<f64> = None;
+
     let xrun_log: Option<(u64, String)> = if let Some(session) = &audio.session {
-        session.set_external_pose(player.head_quat_rart);
+        if hw_tracker_active && (base_yaw_deg - audio.last_tracker_ref_yaw_deg).abs() > 0.05 {
+            if let Some(h) = session.tracker_handle() {
+                let _ = h.set_reference_yaw_deg(base_yaw_deg);
+            }
+            new_ref_yaw = Some(base_yaw_deg);
+        }
+        if !hw_tracker_live {
+            // 鼠标模式或头追等待/断流回退期：由当前相机姿态驱动外部位姿，绝不锁死画面或视角
+            session.set_external_pose(player.head_quat_rart);
+        }
         session.set_listener_position(player.eye_pos_rart);
+
+        // 实时虚拟音频输入 VU 峰值平滑缓释
+        if let Some(in_st) = session.live_input_stats() {
+            if in_st.is_active() {
+                in_st.decay_channel_peaks(0.92);
+            }
+        }
 
         // 非实时主线程周期遥测：一旦发生 Xrun 立即打印详细定位日志，避免在音频线程做任何 I/O
         let st = session.stats();
@@ -1347,6 +2013,9 @@ pub fn sync_audio_system(
     } else {
         None
     };
+    if let Some(ry) = new_ref_yaw {
+        audio.last_tracker_ref_yaw_deg = ry;
+    }
     if let Some((xruns, msg)) = xrun_log {
         audio.last_logged_xruns = xruns;
         audio.last_perf_log_at = Instant::now();
@@ -1600,5 +2269,269 @@ mod tests {
             bridge.select_speaker(idx_l100);
             assert!((bridge.scene.sources[0].gain_db - g_l100).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn surround51_and_atmos714_placements_stay_inside_cr4_bbox_aim_at_mp1_and_assign_lfe_lpf() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败");
+        let (lo, hi) = bundle_bbox_rart(&room.bundle);
+        let (anchor, fwd, _, spacing, toe_deg, gain_db) = derive_stage_config(&room, lo[2]);
+        let mp1 = [8.5, 0.0, -0.139 + room.pack.eye_height_seated_m];
+        let spk = SpeakerEntry {
+            label_en: "JBL L100 Classic MKII".into(),
+            label_zh: "JBL L100 Classic MKII".into(),
+            canonical_key: None,
+            directivity: Directivity::omni(),
+            di_db: [0.0; 6],
+            visual_kind: SpeakerVisualKind::JblL100ClassicMkii,
+            model_glb: None,
+            sub_std_directivity: None,
+            sub_cardioid_directivity: None,
+        };
+
+        for (mode, expected_ids) in [
+            (
+                SpeakerLayoutMode::Surround51,
+                vec!["FL", "FR", "C", "LFE", "LS", "RS"],
+            ),
+            (
+                SpeakerLayoutMode::Atmos714,
+                vec![
+                    "FL", "FR", "C", "LFE", "LS", "RS", "LRS", "RRS", "TFL", "TFR", "TRL", "TRR",
+                ],
+            ),
+        ] {
+            let stage = compute_stage_placements(
+                &room.bundle,
+                lo[2],
+                anchor,
+                fwd,
+                mp1,
+                mode,
+                spacing,
+                toe_deg,
+                gain_db,
+                &spk,
+                LineArrayDspParams::default(),
+            );
+            assert_eq!(stage.placements.len(), expected_ids.len());
+            assert_eq!(stage.sources.len(), expected_ids.len());
+            assert_eq!(stage.directivities.len(), expected_ids.len());
+            assert_eq!(stage.source_dsp.len(), expected_ids.len());
+
+            for (i, &want_id) in expected_ids.iter().enumerate() {
+                let pl = &stage.placements[i];
+                assert_eq!(pl.id, want_id);
+                let p = pl.acoustic_pos_rart;
+                assert!(
+                    p[0] >= lo[0] + 0.4 - 1e-6 && p[0] <= hi[0] - 0.4 + 1e-6,
+                    "{want_id}: x={:.3} 超出房间 bbox [{:.3}, {:.3}]",
+                    p[0],
+                    lo[0] + 0.4,
+                    hi[0] - 0.4
+                );
+                assert!(
+                    p[1] >= lo[1] + 0.4 - 1e-6 && p[1] <= hi[1] - 0.4 + 1e-6,
+                    "{want_id}: y={:.3} 超出房间 bbox [{:.3}, {:.3}]",
+                    p[1],
+                    lo[1] + 0.4,
+                    hi[1] - 0.4
+                );
+                assert!(
+                    p[2] >= lo[2] + 0.4 - 1e-6 && p[2] <= hi[2] - 0.35 + 1e-6,
+                    "{want_id}: z={:.3} 超出房间 bbox [{:.3}, {:.3}]",
+                    p[2],
+                    lo[2] + 0.4,
+                    hi[2] - 0.35
+                );
+
+                // 验证发射主轴为单位向量且精确指向 MP1
+                let a = pl.aim_rart;
+                let alen = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+                assert!(
+                    (alen - 1.0).abs() < 1e-6,
+                    "{want_id}: aim_rart 必须是单位向量，实测模长 {alen:.6}"
+                );
+                let to_mp1 = [mp1[0] - p[0], mp1[1] - p[1], mp1[2] - p[2]];
+                let dlen = (to_mp1[0] * to_mp1[0] + to_mp1[1] * to_mp1[1] + to_mp1[2] * to_mp1[2])
+                    .sqrt();
+                let dot = (a[0] * to_mp1[0] + a[1] * to_mp1[1] + a[2] * to_mp1[2]) / dlen;
+                assert!(
+                    dot > 0.99999,
+                    "{want_id}: aim_rart 未对准 MP1，dot={dot:.6}"
+                );
+
+                if want_id == "LFE" {
+                    assert_eq!(pl.role, SpeakerRole::CompactSubwoofer);
+                    assert!(
+                        matches!(
+                            stage.source_dsp[i].crossover,
+                            CrossoverFilter::Lr4LowPass(hz) if (hz - 120.0).abs() < 1e-6
+                        ),
+                        "LFE 必须分配 120 Hz LR4 低通 DSP，实测 {:?}",
+                        stage.source_dsp[i].crossover
+                    );
+                } else {
+                    assert!(
+                        matches!(stage.source_dsp[i].crossover, CrossoverFilter::None),
+                        "{want_id} 应保持全频直通，实测 {:?}",
+                        stage.source_dsp[i].crossover
+                    );
+                    if want_id.starts_with('T') {
+                        assert_eq!(pl.role, SpeakerRole::HeightMonitor);
+                        assert!(
+                            p[2] > mp1[2] + 1.5,
+                            "高度声道 {want_id} 应明显高于 MP1 坐姿耳高: z={:.2} vs mp1_z={:.2}",
+                            p[2],
+                            mp1[2]
+                        );
+                    } else {
+                        assert_eq!(pl.role, SpeakerRole::FullRange);
+                    }
+                }
+            }
+
+            // 验证左右声道极性（CR4 面对舞台时左侧为 RART -Y，右侧为 RART +Y）
+            assert!(stage.placements[0].acoustic_pos_rart[1] < -1.0, "FL 应在听者左侧");
+            assert!(stage.placements[1].acoustic_pos_rart[1] > 1.0, "FR 应在听者右侧");
+        }
+    }
+
+    #[test]
+    fn channel_routing_state_and_multichannel_track_extraction() {
+        let fs = 48_000.0;
+        let left = TrackAudio::new(vec![0.8, -0.4, 0.2, 0.0], fs);
+        let right = TrackAudio::new(vec![0.2, 0.6, -0.2, 0.4], fs);
+        let mono = TrackAudio::new(vec![0.5, 0.1, 0.0, 0.2], fs);
+        let stereo = [left.clone(), right.clone()];
+
+        // 1) 2ch 立体声干声映射到 5.1 (6ch)：FL=L, FR=R, C/LFE/LS/RS=静音（保持与 2.0 严格响度与结像一致）
+        let t51 = build_tracks_for_stage(
+            SpeakerLayoutMode::Surround51,
+            false,
+            &stereo,
+            &stereo,
+            &mono,
+        );
+        assert_eq!(t51.len(), 6);
+        assert_eq!(t51[0].samples, left.samples);
+        assert_eq!(t51[1].samples, right.samples);
+        for s in &t51[2..] {
+            assert!(s.samples.is_empty());
+        }
+
+        // 2) 2ch 立体声干声映射到 7.1.4 (12ch)：FL=L, FR=R, 其余 10 路静音
+        let t714_from_2ch = build_tracks_for_stage(
+            SpeakerLayoutMode::Atmos714,
+            false,
+            &stereo,
+            &stereo,
+            &mono,
+        );
+        assert_eq!(t714_from_2ch.len(), 12);
+        assert_eq!(t714_from_2ch[0].samples, left.samples);
+        assert_eq!(t714_from_2ch[1].samples, right.samples);
+        for s in &t714_from_2ch[2..] {
+            assert!(s.samples.is_empty());
+        }
+
+        // 3) 6ch / 12ch 多声道干声直接 1:1 透传
+        let ch6: Vec<TrackAudio> = (0..6)
+            .map(|i| TrackAudio::new(vec![(i as f32 + 1.0) * 0.1; 4], fs))
+            .collect();
+        let mapped_6_to_51 = build_tracks_for_stage(
+            SpeakerLayoutMode::Surround51,
+            false,
+            &ch6,
+            &stereo,
+            &mono,
+        );
+        assert_eq!(mapped_6_to_51.len(), 6);
+        for i in 0..6 {
+            assert!((mapped_6_to_51[i].samples[0] - (i as f32 + 1.0) * 0.1).abs() < 1e-6);
+        }
+
+        let ch12: Vec<TrackAudio> = (0..12)
+            .map(|i| TrackAudio::new(vec![(i as f32 + 1.0) * 0.05; 4], fs))
+            .collect();
+        let mapped_12_to_714 = build_tracks_for_stage(
+            SpeakerLayoutMode::Atmos714,
+            false,
+            &ch12,
+            &stereo,
+            &mono,
+        );
+        assert_eq!(mapped_12_to_714.len(), 12);
+        for i in 0..12 {
+            assert!((mapped_12_to_714[i].samples[0] - (i as f32 + 1.0) * 0.05).abs() < 1e-6);
+        }
+
+        // 4) AudioBridge 通道路由矩阵状态管理、布局切换、错误清理与头追在线状态判定
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败");
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -6.0, true);
+        assert_eq!(bridge.channel_route(0), Some(0));
+        assert_eq!(bridge.channel_route(5), Some(5));
+        bridge.set_channel_route(0, Some(3));
+        bridge.set_channel_route(1, None);
+        assert_eq!(bridge.channel_route(0), Some(3));
+        assert_eq!(bridge.channel_route(1), None);
+        bridge.reset_channel_routes_identity();
+        assert_eq!(bridge.channel_route(0), Some(0));
+        assert_eq!(bridge.channel_route(1), Some(1));
+
+        bridge.set_layout_mode(SpeakerLayoutMode::Atmos714);
+        assert_eq!(bridge.placements.len(), 12);
+        assert_eq!(bridge.scene.sources.len(), 12);
+
+        // H1: 连接失败时回退至 ExternalMouse 且清空 tracker_status
+        bridge.tracker_status = Some("RP2040 (COM3)".into());
+        bridge.connect_tracker(HeadTrackerMode::Rp2040Serial, 180.0);
+        assert_eq!(bridge.tracker_mode, HeadTrackerMode::ExternalMouse);
+        assert!(bridge.tracker_status.is_none());
+        assert!(bridge.tracker_error.is_some());
+
+        // M5: 切换输入源或停止实时输入时清除过期 live_input_error
+        bridge.live_input_error = Some("stale error".into());
+        bridge.set_input_source(AudioInputSource::LiveVirtualAudio);
+        assert!(bridge.live_input_error.is_none());
+        bridge.live_input_error = Some("another error".into());
+        bridge.stop_live_input();
+        assert!(bridge.live_input_error.is_none());
+
+        // H2: 断流/等待首帧的快照不应判定为 live，正常 TRACKING 才判定为 live
+        let mut snap = TrackerSnapshot::default();
+        assert!(!AudioBridge::is_snapshot_live(&snap, Some(Duration::from_secs(2))));
+        snap.mode = "TRACKING".into();
+        snap.degrade_reason = None;
+        snap.poses_emitted = 10;
+        assert!(AudioBridge::is_snapshot_live(&snap, Some(Duration::from_secs(2))));
+        snap.mode = "FROZEN".into();
+        snap.degrade_reason = Some("stale_timeout".into());
+        assert!(!AudioBridge::is_snapshot_live(&snap, Some(Duration::from_secs(2))));
+
+        // 智能硬件默认：串口始终默认 "auto"，输入设备优先预选 VB-Cable / BlackHole / PipeWire
+        assert_eq!(bridge.selected_serial_port, "auto");
+        let mock_devs = vec![
+            InputDeviceInfo {
+                name: "1080P USB Camera-Audio".into(),
+                max_channels: 2,
+                default_fs: 48_000.0,
+                is_default: true,
+            },
+            InputDeviceInfo {
+                name: "CABLE Output (VB-Audio Virtual Cable)".into(),
+                max_channels: 8,
+                default_fs: 48_000.0,
+                is_default: false,
+            },
+        ];
+        assert_eq!(
+            pick_preferred_virtual_input_device(&mock_devs).as_deref(),
+            Some("CABLE Output (VB-Audio Virtual Cable)")
+        );
     }
 }

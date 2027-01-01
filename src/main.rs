@@ -20,7 +20,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
-use crate::audio::{sync_audio_system, AudioBridge};
+use crate::audio::{sync_audio_system, AudioBridge, StartupTrackerSpec};
 use crate::coords::rart_to_bevy_vec3;
 use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
 use crate::materials::{spawn_wall_signage_murals, ProceduralMaterialLibrary};
@@ -30,7 +30,7 @@ use crate::player::{
 use crate::room_pack::{
     acoustic_meshes_by_material, bundle_bbox_rart, collision_trimesh, LoadedRoom,
 };
-use crate::speakers::{sync_speaker_props_system, SpeakerPropsSyncState};
+use crate::speakers::{sync_speaker_props_system, SpeakerLayoutMode, SpeakerPropsSyncState};
 use crate::stereo::{
     sync_stereo_and_quality_system, QualityPreset, StereoConfig, StereoMode,
 };
@@ -44,6 +44,9 @@ struct CliArgs {
     audio: Option<PathBuf>,
     speaker: Option<PathBuf>,
     device: Option<String>,
+    live_input: Option<String>,
+    tracker: Option<StartupTrackerSpec>,
+    layout: Option<SpeakerLayoutMode>,
     gain_db: f32,
     no_audio: bool,
     stereo_mode: StereoMode,
@@ -64,6 +67,9 @@ impl Default for CliArgs {
             audio: None,
             speaker: None,
             device: None,
+            live_input: None,
+            tracker: None,
+            layout: None,
             gain_db: -1.0,
             no_audio: false,
             stereo_mode: StereoMode::Mono,
@@ -73,6 +79,63 @@ impl Default for CliArgs {
             focus_dist_m: 3.5,
             quality: QualityPreset::Balanced,
         }
+    }
+}
+
+fn parse_tracker_spec(raw: &str) -> Result<StartupTrackerSpec, String> {
+    let trimmed = raw.trim();
+    if let Some((kind, param)) = trimmed.split_once(':') {
+        match kind.to_ascii_lowercase().as_str() {
+            "rp2040" => {
+                let port = param.trim();
+                Ok(StartupTrackerSpec::Rp2040 {
+                    port: if port.is_empty() {
+                        "auto".into()
+                    } else {
+                        port.to_string()
+                    },
+                })
+            }
+            "opentrack" => {
+                let addr = param.trim();
+                Ok(StartupTrackerSpec::OpenTrack {
+                    bind_addr: if addr.is_empty() {
+                        "127.0.0.1:4242".into()
+                    } else {
+                        addr.to_string()
+                    },
+                })
+            }
+            "jsonl" => Ok(StartupTrackerSpec::Jsonl),
+            _ => Err(format!(
+                "无效 --tracker: {raw}（可选 rp2040[:PORT] | opentrack[:ADDR] | jsonl）"
+            )),
+        }
+    } else {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "rp2040" => Ok(StartupTrackerSpec::Rp2040 {
+                port: "auto".into(),
+            }),
+            "opentrack" => Ok(StartupTrackerSpec::OpenTrack {
+                bind_addr: "127.0.0.1:4242".into(),
+            }),
+            "jsonl" => Ok(StartupTrackerSpec::Jsonl),
+            _ => Err(format!(
+                "无效 --tracker: {raw}（可选 rp2040[:PORT] | opentrack[:ADDR] | jsonl）"
+            )),
+        }
+    }
+}
+
+fn parse_layout_mode(raw: &str) -> Result<SpeakerLayoutMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stereo" | "2.0" => Ok(SpeakerLayoutMode::StereoPair),
+        "mono" | "1.0" => Ok(SpeakerLayoutMode::MonoCenter),
+        "5.1" | "surround51" => Ok(SpeakerLayoutMode::Surround51),
+        "7.1.4" | "atmos714" | "atmos" => Ok(SpeakerLayoutMode::Atmos714),
+        _ => Err(format!(
+            "无效 --layout: {raw}（可选 stereo|mono|5.1|7.1.4）"
+        )),
     }
 }
 
@@ -89,8 +152,16 @@ pub fn normalize_bevy_asset_path(path: &std::path::Path) -> String {
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
+    parse_cli_args_from(std::env::args().skip(1))
+}
+
+fn parse_cli_args_from<I, S>(iter: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut args = CliArgs::default();
-    let mut it = std::env::args().skip(1);
+    let mut it = iter.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -99,7 +170,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                      Usage:\n\
                        rart-ar [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
                                [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
-                               [--device <name>] [--gain-db -1.0] [--no-audio]\n\
+                               [--layout <stereo|mono|5.1|7.1.4>]\n\
+                               [--device <name>] [--live-input <device_substr>]\n\
+                               [--tracker <rp2040[:PORT]|opentrack[:ADDR]|jsonl>]\n\
+                               [--gain-db -1.0] [--no-audio]\n\
                                [--sbs | --sbs-half] [--fullscreen] [--monitor <idx>] [--ipd 63.0] [--focus 3.5]\n\
                                [--quality low|balanced|high]\n"
                 );
@@ -120,6 +194,17 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 args.speaker = Some(PathBuf::from(it.next().ok_or("--speaker 缺少路径或 omni")?))
             }
             "--device" => args.device = Some(it.next().ok_or("--device 缺少设备名称")?),
+            "--live-input" => {
+                args.live_input = Some(it.next().ok_or("--live-input 缺少输入设备名称/子串")?)
+            }
+            "--tracker" => {
+                let v = it.next().ok_or("--tracker 缺少头追规格参数")?;
+                args.tracker = Some(parse_tracker_spec(&v)?);
+            }
+            "--layout" => {
+                let v = it.next().ok_or("--layout 缺少布局参数")?;
+                args.layout = Some(parse_layout_mode(&v)?);
+            }
             "--gain-db" => {
                 let v = it.next().ok_or("--gain-db 缺少数值")?;
                 let parsed: f32 = v.parse().map_err(|_| format!("无效 --gain-db: {v}"))?;
@@ -196,7 +281,7 @@ fn main() {
         loaded_room.bundle_path.display()
     );
 
-    let audio_bridge = AudioBridge::start(
+    let mut audio_bridge = AudioBridge::start(
         &loaded_room,
         cli.hrtf.as_deref(),
         cli.audio.as_deref(),
@@ -221,6 +306,15 @@ fn main() {
     };
     let player_state =
         PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
+    if let Some(layout) = cli.layout {
+        audio_bridge.set_layout_mode(layout);
+    }
+    if let Some(ref live_dev) = cli.live_input {
+        audio_bridge.apply_startup_live_input(live_dev);
+    }
+    if let Some(ref tracker_spec) = cli.tracker {
+        audio_bridge.apply_startup_tracker(tracker_spec, player_state.yaw_rad.to_degrees() as f64);
+    }
     let mut stereo_cfg = StereoConfig::default();
     stereo_cfg.mode = cli.stereo_mode;
     stereo_cfg.ipd_mm = cli.ipd_mm;
@@ -432,5 +526,65 @@ mod tests {
             normalize_bevy_asset_path(std::path::Path::new("assets/speakers/l100/model.glb")),
             "speakers/l100/model.glb"
         );
+    }
+
+    #[test]
+    fn cli_parses_live_input_tracker_and_layout_flags() {
+        let parsed = parse_cli_args_from([
+            "--live-input",
+            "CABLE Output",
+            "--tracker",
+            "rp2040:COM4",
+            "--layout",
+            "7.1.4",
+        ])
+        .expect("应成功解析 --live-input / --tracker / --layout");
+        assert_eq!(parsed.live_input.as_deref(), Some("CABLE Output"));
+        assert_eq!(
+            parsed.tracker,
+            Some(StartupTrackerSpec::Rp2040 {
+                port: "COM4".into()
+            })
+        );
+        assert_eq!(parsed.layout, Some(SpeakerLayoutMode::Atmos714));
+
+        // 缺省端口 / 地址以及 5.1 / stereo / mono / opentrack
+        let p2 = parse_cli_args_from(["--tracker", "rp2040", "--layout", "5.1"])
+            .expect("解析 rp2040 默认端口与 5.1 布局");
+        assert_eq!(
+            p2.tracker,
+            Some(StartupTrackerSpec::Rp2040 {
+                port: "auto".into()
+            })
+        );
+        assert_eq!(p2.layout, Some(SpeakerLayoutMode::Surround51));
+
+        let p3 = parse_cli_args_from([
+            "--tracker",
+            "opentrack:127.0.0.1:4242",
+            "--layout",
+            "stereo",
+        ])
+        .expect("解析 opentrack 与 stereo");
+        assert_eq!(
+            p3.tracker,
+            Some(StartupTrackerSpec::OpenTrack {
+                bind_addr: "127.0.0.1:4242".into()
+            })
+        );
+        assert_eq!(p3.layout, Some(SpeakerLayoutMode::StereoPair));
+
+        let p4 = parse_cli_args_from(["--tracker", "opentrack", "--layout", "mono"])
+            .expect("解析默认 opentrack 与 mono");
+        assert_eq!(
+            p4.tracker,
+            Some(StartupTrackerSpec::OpenTrack {
+                bind_addr: "127.0.0.1:4242".into()
+            })
+        );
+        assert_eq!(p4.layout, Some(SpeakerLayoutMode::MonoCenter));
+
+        assert!(parse_cli_args_from(["--tracker", "unknown_driver"]).is_err());
+        assert!(parse_cli_args_from(["--layout", "9.9.9"]).is_err());
     }
 }
