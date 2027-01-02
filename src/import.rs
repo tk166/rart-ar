@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
@@ -1982,9 +1983,6 @@ pub fn raves_material_token(name: &str, index: usize) -> String {
 #[derive(Resource)]
 pub struct RoomImportState {
     pub path_input: String,
-    pub acoustic_obj_input: String,
-    pub visual_glb_input: String,
-    pub dual_mesh: bool,
     pub unit_scale: UnitScale,
     pub source_up: SourceUpAxis,
     pub imported: Option<ImportedModel>,
@@ -1993,15 +1991,23 @@ pub struct RoomImportState {
     pub warnings: Vec<String>,
     /// 导入几何代数：每次 `import()` / `retransform()` 自增，驱动场景系统重建房间网格与碰撞体。
     pub revision: u64,
+    /// **全新房间**代数：仅在 `import()` 成功时追平 `revision`（`retransform()` 不追平）。
+    ///
+    /// 场景同步系统据此区分「换了一个房间」（必须无条件把玩家安全搬进去）与
+    /// 「同一房间换了单位/轴向」（只在玩家跑到 shell 外时才搬）。
+    pub new_room_revision: u64,
+    /// 后台导入任务（`None` = 空闲）。UI 与场景系统只看它的进度与结果。
+    pub job: Option<ImportJob>,
+    /// 后台线程已算好的可渲染分片（主线程直接建网格，不再重算 UV/法向）。
+    pub prebuilt_render_parts: Vec<ImportedRenderPart>,
+    /// 后台线程已算好的选择拓扑，等待 `poll_room_import_system` 一次性交给画师。
+    pub pending_painter_data: Option<PainterImportData>,
 }
 
 impl Default for RoomImportState {
     fn default() -> Self {
         Self {
             path_input: String::new(),
-            acoustic_obj_input: String::new(),
-            visual_glb_input: String::new(),
-            dual_mesh: false,
             unit_scale: UnitScale::Metre,
             source_up: SourceUpAxis::ZUp,
             imported: None,
@@ -2009,43 +2015,46 @@ impl Default for RoomImportState {
             error: None,
             warnings: Vec::new(),
             revision: 0,
+            new_room_revision: 0,
+            job: None,
+            prebuilt_render_parts: Vec::new(),
+            pending_painter_data: None,
         }
     }
 }
 
 impl RoomImportState {
-    /// 执行导入（同时刷新预检叠加层数据）。
+    /// 后台导入是否仍在进行（UI 用它禁用重复点击 `Import`）。
+    #[inline]
+    pub fn is_importing(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// 当前后台导入进度快照（`None` = 空闲）。
+    pub fn progress_snapshot(&self) -> Option<ImportProgress> {
+        let job = self.job.as_ref()?;
+        job.progress.lock().ok().map(|p| p.clone())
+    }
+
+    /// 清洗用户在文本框里粘贴的路径：去掉首尾空白，并剥掉**成对**的 `"…"` / `'…'` 引号。
+    ///
+    /// 从资源管理器「复制为路径」粘贴过来的值形如 `"E:\rooms\hole.obj"`，不剥引号时
+    /// `PathBuf` 会把引号当成文件名字符，导入必然失败 —— 这是 Hands-on 测试里第二个
+    /// 导入卡死的直接诱因之一。
+    pub fn sanitized_path(&self) -> String {
+        sanitize_path_input(&self.path_input)
+    }
+
+    /// 执行导入（**同步阻塞**版本：CLI `--import` / `--closed-loop` / 单测使用）。
+    ///
+    /// GUI 一律走 [`Self::start_import`] + [`poll_room_import_system`]，绝不阻塞 UI 线程。
     pub fn import(&mut self, overlay: &mut PreflightOverlay) -> Result<(), String> {
-        let path = PathBuf::from(self.path_input.trim());
+        let path = PathBuf::from(self.sanitized_path());
         let transform = ImportTransform::new(self.unit_scale, self.source_up);
-        match import_model(&path, transform) {
-            Ok(model) => {
-                self.status = Some(format!(
-                    "{} · {}",
-                    if self.unit_scale == UnitScale::Metre {
-                        "已导入"
-                    } else {
-                        "已导入并重标定"
-                    },
-                    model.summary(false)
-                ));
-                self.warnings = model.warnings.clone();
-                self.error = None;
-                if let Some(hint) = UnitScale::suggested_for_extent(
-                    model.preflight.extents_m.iter().copied().fold(0.0, f64::max),
-                ) {
-                    self.warnings.push(format!(
-                        "建议将单位改为 {} 后重新导入",
-                        hint.token()
-                    ));
-                }
-                overlay.set_report(
-                    model.preflight.clone(),
-                    model.positions.clone(),
-                    &model.triangles_usize(),
-                );
-                self.imported = Some(model);
-                self.revision += 1;
+        let progress = Arc::new(Mutex::new(ImportProgress::default()));
+        match run_import_job(&path, transform, &progress) {
+            Ok(out) => {
+                self.apply_job_output(out, overlay);
                 Ok(())
             }
             Err(e) => {
@@ -2056,21 +2065,343 @@ impl RoomImportState {
         }
     }
 
+    /// 启动**后台**导入任务（立即返回；`poll_room_import_system` 逐帧收敛结果）。
+    ///
+    /// 已在导入中时拒绝重复启动 —— 否则两次 import 会同时抢占网格/预检状态。
+    pub fn start_import(&mut self) -> Result<(), String> {
+        if self.is_importing() {
+            return Err("已有导入任务在后台运行，请等待完成".into());
+        }
+        let raw = self.sanitized_path();
+        if raw.is_empty() {
+            let err = "请先填写模型路径，或点击「浏览…」选择文件".to_string();
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        let path = PathBuf::from(&raw);
+        let transform = ImportTransform::new(self.unit_scale, self.source_up);
+        let progress = Arc::new(Mutex::new(ImportProgress {
+            stage: "Queued / 排队中".to_string(),
+            pct: 0.0,
+        }));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<ImportJobOutput, String>>();
+        let progress_worker = Arc::clone(&progress);
+        // 关掉「导入后卡死」的根因：解析、预检、选择拓扑与渲染分片全部在工作线程完成，
+        // 主线程只做资源替换（O(1) 级别），因此视口永不冻结。
+        let spawned = std::thread::Builder::new()
+            .name("rart-room-import".into())
+            .spawn(move || {
+                let result = run_import_job(&path, transform, &progress_worker);
+                let _ = tx.send(result);
+            });
+        if let Err(e) = spawned {
+            let err = format!("无法启动后台导入线程: {e}");
+            self.error = Some(err.clone());
+            return Err(err);
+        }
+        self.job = Some(ImportJob {
+            progress,
+            rx: Mutex::new(rx),
+        });
+        self.error = None;
+        self.status = Some(format!("后台导入中: {raw}"));
+        Ok(())
+    }
+
+    /// 后台任务成功后把产物落到状态里（主线程，全部是 move 语义，不再做几何重算）。
+    pub fn apply_job_output(&mut self, out: ImportJobOutput, overlay: &mut PreflightOverlay) {
+        let repr = out.model.preflight.clone();
+        overlay.set_report(
+            repr.clone(),
+            out.model.positions.clone(),
+            &out.triangles,
+        );
+        // 预检发现缝隙 ⇒ 立刻打开 3D 红色泄漏边叠加（`hole.obj` 的 3 条开放边一眼可见）。
+        overlay.visible = !repr.is_watertight;
+        self.status = Some(out.status);
+        self.warnings = out.warnings;
+        self.error = None;
+        self.imported = Some(out.model);
+        self.prebuilt_render_parts = out.render_parts;
+        self.pending_painter_data = Some(PainterImportData {
+            topology: out.topology,
+            vertices: out.vertices,
+            triangles: out.triangles,
+            groups: out.groups,
+            preflight: Some(repr.clone()),
+            is_retransform: false,
+        });
+        self.revision += 1;
+        self.new_room_revision = self.revision;
+    }
+
     /// 单位 / 轴向实时切换（不重新解析文件，只重算坐标与预检）。
-    pub fn retransform(&mut self, overlay: &mut PreflightOverlay) {
-        let Some(model) = self.imported.as_mut() else {
+    ///
+    /// 返回**是否真的发生了重标定**；为 `true` 时调用方必须紧接着调用
+    /// [`Self::flush_painter`]，否则画师网格的顶点仍是旧单位/旧轴向 —— 用户点完
+    /// `mm / cm / m` 会看到"面材质贴到了错误的位置"，这是 [HIGH-2] 的根因。
+    pub fn retransform(&mut self, overlay: &mut PreflightOverlay) -> bool {
+        let changed = {
+            let Some(model) = self.imported.as_mut() else {
+                return false;
+            };
+            if !model.retransform(ImportTransform::new(self.unit_scale, self.source_up)) {
+                // 单位/轴向未变：无需重建 3D 场景与碰撞体
+                return false;
+            }
+            let tris = model.triangles_usize();
+            overlay.set_report(model.preflight.clone(), model.positions.clone(), &tris);
+            overlay.visible = !model.preflight.is_watertight;
+            model.preflight.summary(false)
+        };
+        // 几何已换 ⇒ 旧的选择拓扑与预计算渲染分片全部失效
+        self.prebuilt_render_parts.clear();
+        // [HIGH-4] 用重标定后的坐标准备无损更新数据（保留已刷面材质、选区与撤销/重做历史）。
+        self.pending_painter_data = self.painter_data_from_imported().map(|mut d| {
+            d.is_retransform = true;
+            d
+        });
+        self.revision += 1;
+        self.status = Some(format!("已重标定 · {changed}"));
+        true
+    }
+
+    /// 由当前（已重标定的）`imported` 模型重建画师所需的全部几何。
+    ///
+    /// 顶点、三角形、材质 id、L1 分组、预检报告全部取自**同一份** `model.positions`，
+    /// 因此画师画布与 3D 房间永远一致。
+    pub fn painter_data_from_imported(&self) -> Option<PainterImportData> {
+        let model = self.imported.as_ref()?;
+        let vertices = model.positions.clone();
+        let triangles = model.triangles_usize();
+        let material_of_tri = model.tri_material_ids();
+        let topology = crate::face_select::MeshSelectionTopology::build_with_materials(
+            &vertices,
+            &triangles,
+            &material_of_tri,
+        );
+        Some(PainterImportData {
+            topology,
+            vertices,
+            triangles,
+            groups: model.face_group_stats(),
+            preflight: Some(model.preflight.clone()),
+            is_retransform: false,
+        })
+    }
+
+    /// 把待接管的画师几何一次性交给 `painter`（没有待接管数据时是空操作）。
+    ///
+    /// - 全新导入（`!is_retransform`）：整网替换并清空旧材质与历史；
+    /// - 单位/轴向重标定（`is_retransform`）：无损更新顶点/拓扑/面积，完整保留已刷材质、选区与撤销栈。
+    #[allow(dead_code)]
+    pub fn flush_painter(&mut self, painter: &mut crate::face_select::FacePainterState) {
+        let Some(data) = self.pending_painter_data.take() else {
             return;
         };
-        if !model.retransform(ImportTransform::new(self.unit_scale, self.source_up)) {
-            // 单位/轴向未变：无需重建 3D 场景与碰撞体
-            return;
+        if data.is_retransform
+            && painter.tri_count() == data.triangles.len()
+            && !data.triangles.is_empty()
+        {
+            painter.update_transformed_geometry(data.vertices, data.preflight);
+        } else {
+            painter.load_prebuilt_mesh(
+                data.topology,
+                data.vertices,
+                data.triangles,
+                data.groups,
+                data.preflight,
+            );
         }
-        let tris = model.triangles_usize();
-        overlay.set_report(model.preflight.clone(), model.positions.clone(), &tris);
-        self.revision += 1;
-        self.status = Some(format!("已重标定 · {}", model.preflight.summary(false)));
     }
 }
+
+/// 剥掉首尾空白与成对引号（`"E:\rooms\hole.obj"` → `E:\rooms\hole.obj`）。
+pub fn sanitize_path_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        let paired = (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'');
+        if paired {
+            // 两侧都是 ASCII 引号 ⇒ 索引 1 与 len-1 必然是字符边界
+            return trimmed[1..trimmed.len() - 1].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// 后台导入的实时进度（工作线程写、UI 线程读）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportProgress {
+    pub stage: String,
+    /// 0–100。
+    pub pct: f32,
+}
+
+impl ImportProgress {
+    pub fn label(&self) -> String {
+        format!("{:.0}% · {}", self.pct, self.stage)
+    }
+}
+
+/// 一次后台导入任务：进度共享单元 + 结果通道。
+pub struct ImportJob {
+    pub progress: Arc<Mutex<ImportProgress>>,
+    /// `Mutex` 包一层是为了让 `RoomImportState` 满足 Bevy `Resource: Send + Sync`。
+    pub rx: Mutex<std::sync::mpsc::Receiver<Result<ImportJobOutput, String>>>,
+}
+
+/// 后台导入的完整产物：解析 / 预检 / 选择拓扑 / 渲染分片**全部已离线算好**。
+pub struct ImportJobOutput {
+    pub model: ImportedModel,
+    pub topology: crate::face_select::MeshSelectionTopology,
+    pub vertices: Vec<[f64; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+    pub groups: Vec<crate::face_select::FaceGroupStat>,
+    pub render_parts: Vec<ImportedRenderPart>,
+    pub status: String,
+    pub warnings: Vec<String>,
+}
+
+/// 已预计算、等待主线程一次性交给面材质画师的导入几何（避免主线程重建选择拓扑）。
+pub struct PainterImportData {
+    pub topology: crate::face_select::MeshSelectionTopology,
+    pub vertices: Vec<[f64; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+    pub groups: Vec<crate::face_select::FaceGroupStat>,
+    /// 该网格的预检报告（画师 HUD 复用）。
+    pub preflight: Option<MeshPreflightReport>,
+    /// `true` = 同一模型的单位/轴向重标定（保留已刷材质与撤销/重做栈）；`false` = 全新导入。
+    pub is_retransform: bool,
+}
+
+/// 导入流水线本体（可在线程里跑）：五个阶段各自回调进度。
+pub fn run_import_job(
+    path: &Path,
+    transform: ImportTransform,
+    progress: &Arc<Mutex<ImportProgress>>,
+) -> Result<ImportJobOutput, String> {
+    let set = |pct: f32, stage: &str| {
+        if let Ok(mut p) = progress.lock() {
+            p.pct = pct;
+            p.stage = stage.to_string();
+        }
+    };
+    set(10.0, "Reading file / 读取文件");
+    let mut model = import_model(path, transform)?;
+
+    set(35.0, "Parsing geometry & textures / 解析几何与贴图");
+    let vertices = model.positions.clone();
+    let triangles = model.triangles_usize();
+    let material_of_tri = model.tri_material_ids();
+    let groups = model.face_group_stats();
+
+    set(65.0, "Running preflight checks / 预检中");
+    let warnings = model.warnings.clone();
+
+    set(85.0, "Building selection topology / 构建选择拓扑");
+    let topology = crate::face_select::MeshSelectionTopology::build_with_materials(
+        &vertices,
+        &triangles,
+        &material_of_tri,
+    );
+    let render_parts = build_render_parts(&model);
+
+    let mut out_warnings = warnings;
+    if let Some(hint) = UnitScale::suggested_for_extent(
+        model
+            .preflight
+            .extents_m
+            .iter()
+            .copied()
+            .fold(0.0, f64::max),
+    ) {
+        out_warnings.push(format!("建议将单位改为 {} 后重新导入", hint.token()));
+    }
+    let status = format!("已导入 · {}", model.summary(false));
+    model.warnings = out_warnings.clone();
+
+    set(100.0, "Updating 3D room / 更新 3D 房间");
+    Ok(ImportJobOutput {
+        model,
+        topology,
+        vertices,
+        triangles,
+        groups,
+        render_parts,
+        status,
+        warnings: out_warnings,
+    })
+}
+
+/// 逐帧收敛后台导入结果：成功则一次性接管（含预检叠加自动显示），失败则保留旧房间。
+pub fn poll_room_import_system(
+    mut import: ResMut<RoomImportState>,
+    mut overlay: ResMut<PreflightOverlay>,
+    mut painter: ResMut<crate::face_select::FacePainterState>,
+    mut hud: ResMut<crate::ui::HudState>,
+    mut editor: ResMut<crate::editor::AssemblyEditorState>,
+    mut elements: ResMut<crate::acoustic_elements::AcousticElementState>,
+) {
+    let Some(job) = import.job.as_ref() else {
+        return;
+    };
+    // 非阻塞 `try_recv`：本帧还没算完就继续渲染，UI 线程永不挂起。
+    let received = match job.rx.lock() {
+        Ok(rx) => rx.try_recv(),
+        Err(_) => return,
+    };
+    match received {
+        Ok(Ok(out)) => {
+            use crate::ui::{AppWorkspaceMode, BakerTab, BakerTool};
+            let status = out.status.clone();
+            let warnings = out.warnings.clone();
+            import.job = None;
+            import.apply_job_output(out, &mut overlay);
+            // 画师换网格：清空陈旧选区/伪彩，并回到 Baker→Navigate，让用户立刻能环视新房间。
+            if let Some(data) = import.pending_painter_data.take() {
+                painter.load_prebuilt_mesh(
+                    data.topology,
+                    data.vertices,
+                    data.triangles,
+                    data.groups,
+                    data.preflight,
+                );
+            }
+            hud.workspace_mode = AppWorkspaceMode::Baker;
+            hud.baker_tool = BakerTool::Navigate;
+            hud.baker_tab = BakerTab::Import;
+            // [HIGH-1] 走**唯一**的互斥收敛器（而不是手写几个 false）：新房间导入后工具条显示
+            // `Navigate` 时，左键绝不可能仍然被"刷材质 / 放构件 / 拖 Gizmo"锁住。
+            crate::ui::sync_workspace_mode_and_tool(
+                &hud,
+                &mut editor,
+                &mut painter,
+                &mut elements,
+                &mut overlay,
+            );
+            // 旧房间的伪彩 QC 对新网格没有意义，无条件关闭（`sync` 在 Baker 下不碰它）。
+            painter.qc_view = false;
+            import.status = Some(status);
+            import.warnings = warnings;
+        }
+        Ok(Err(e)) => {
+            // 失败：保留上一个房间的网格/碰撞体/玩家位置，只显示红色错误。
+            import.job = None;
+            import.error = Some(e);
+            import.status = None;
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            import.job = None;
+            import.error = Some("后台导入线程异常结束（未返回结果）".into());
+            import.status = None;
+        }
+    }
+}
+
 
 /// 3D 预检叠加显示（开放边界亮红、非流形/退化黄色）。
 #[derive(Resource)]
@@ -2348,12 +2679,14 @@ pub fn load_texture_image(base_dir: &Path, reference: &str) -> Option<Image> {
 /// 导入房间后重建实时场景：可视 PBR 网格、`Collider::trimesh` 壳体、兜底地面、玩家 `floor_grid`
 /// 与（必要时）玩家安全落点。
 ///
-/// 触发条件：`RoomImportState::revision` 变化（导入成功 **或** 单位/轴向重标定）。
+/// 仅在 `AppMode::Baker` 调度运行；以 `ActiveWorldKind.source` 作为唯一真源：
+/// 无论新导入、单位/轴向重标定，还是从 `Renderer` 返回 `Baker` 恢复未烘焙导入房间，都走同一路径。
 #[allow(clippy::too_many_arguments)]
 pub fn sync_imported_room_scene_system(
     mut commands: Commands,
-    import: Res<RoomImportState>,
+    mut import: ResMut<RoomImportState>,
     mut player: ResMut<crate::player::PlayerState>,
+    mut active_world: ResMut<crate::ActiveWorldKind>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -2363,28 +2696,63 @@ pub fn sync_imported_room_scene_system(
         (Entity, &mut Transform, &mut LinearVelocity),
         With<crate::player::PlayerBody>,
     >,
-    mut applied: Local<u64>,
+    mut q_cam: Query<
+        &mut Transform,
+        (
+            With<crate::player::PlayerCamera>,
+            Without<crate::player::PlayerBody>,
+        ),
+    >,
+    lights: Query<Entity, With<crate::lighting::RoomShellLight>>,
 ) {
-    if import.revision == 0 || import.revision == *applied {
+    if import.revision == 0 || import.imported.is_none() {
         return;
     }
-    let Some(model) = import.imported.as_ref() else {
+    if active_world.source == crate::ActiveSceneSource::BakerImported(import.revision) {
         return;
-    };
-    *applied = import.revision;
-
-    // 1. 清空旧房间的可视与物理实体
-    for e in &visuals {
-        commands.entity(e).despawn();
     }
-    for e in &physics {
-        commands.entity(e).despawn();
-    }
+    let switching_from_renderer =
+        matches!(active_world.source, crate::ActiveSceneSource::RendererBundle(_));
+    let fresh_room = import.new_room_revision == import.revision;
+    rebuild_imported_room_scene(
+        &mut commands,
+        &mut import,
+        &mut player,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        visuals.iter(),
+        physics.iter(),
+        lights.iter(),
+        &mut q_body,
+        &mut q_cam,
+        fresh_room || switching_from_renderer,
+    );
+    active_world.source = crate::ActiveSceneSource::BakerImported(import.revision);
+}
 
-    // 2. 新房间的可视 PBR 网格（贴图优先，缺失则用材质基色）
+/// 仅生成导入房间的 3D 可视壳体、物理碰撞体、兜底地面、自适应照明并重建 `FloorWalkGrid`
+/// （不触碰 `PlayerBody` 实体查询；供 `setup_scene_system` 启动期与 `rebuild_imported_room_scene` 共用）。
+pub fn spawn_imported_room_shell_and_grid(
+    commands: &mut Commands,
+    import: &mut RoomImportState,
+    player: &mut crate::player::PlayerState,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Option<([f64; 3], [f64; 3])> {
+    let prebuilt_parts = std::mem::take(&mut import.prebuilt_render_parts);
+    let model = import.imported.as_ref()?;
+
+    // 1. 新房间的可视 PBR 网格（贴图优先，缺失则用材质基色）
     let base_dir = model.path.parent().map(Path::to_path_buf);
     let mut texture_cache: HashMap<String, Handle<Image>> = HashMap::new();
-    for part in build_render_parts(model) {
+    let parts: Vec<ImportedRenderPart> = if prebuilt_parts.is_empty() {
+        build_render_parts(model)
+    } else {
+        prebuilt_parts
+    };
+    for part in parts {
         let mut mesh = Mesh::new(
             bevy::mesh::PrimitiveTopology::TriangleList,
             bevy::asset::RenderAssetUsages::MAIN_WORLD
@@ -2412,14 +2780,12 @@ pub fn sync_imported_room_scene_system(
                 .find(|t| &t.reference == tex_ref)
                 .and_then(EmbeddedTexture::to_bevy_image)
             {
-                // GLB / bufferView 内嵌贴图：直接由保留的编码字节解码上传（不经过文件系统）。
                 let h = images.add(img);
                 mat.base_color_texture = Some(h.clone());
                 texture_cache.insert(tex_ref.clone(), h);
             } else if let Some(img) =
                 base_dir.as_deref().and_then(|dir| load_texture_image(dir, tex_ref))
             {
-                // 外链贴图：相对模型目录读取并解码。
                 let h = images.add(img);
                 mat.base_color_texture = Some(h.clone());
                 texture_cache.insert(tex_ref.clone(), h);
@@ -2433,7 +2799,7 @@ pub fn sync_imported_room_scene_system(
         ));
     }
 
-    // 3. 新房间的物理壳体（三角网格碰撞，过滤退化面）+ 兜底地面
+    // 2. 新房间的物理壳体（三角网格碰撞，过滤退化面）+ 兜底地面
     let mut col_verts: Vec<Vec3> = Vec::with_capacity(model.positions.len());
     for p in &model.positions {
         col_verts.push(rart_to_bevy_vec3(*p));
@@ -2459,22 +2825,28 @@ pub fn sync_imported_room_scene_system(
     }
     let rep = &model.preflight;
     let (lo, hi) = (rep.bbox_min, rep.bbox_max);
+    // 3. 按新房间精确包围盒重建内饰灯光
+    crate::lighting::spawn_interior_lighting_for_bbox(
+        commands,
+        lo,
+        hi,
+        player.pack.lighting.light_intensity_scale,
+    );
     if !col_tris.is_empty() {
         commands.spawn((
             Name::new("ImportedRoomCollider"),
             RoomShellPhysics,
             RigidBody::Static,
-            Collider::trimesh(col_verts.clone(), col_tris.clone()),
+            Collider::trimesh(col_verts, col_tris.clone()),
             CollisionLayers::new(crate::constraints::GameLayer::RoomShell, LayerMask::ALL),
             Transform::default(),
         ));
     }
-    let center = [
+    let center_bevy = rart_to_bevy_vec3([
         0.5 * (lo[0] + hi[0]),
         0.5 * (lo[1] + hi[1]),
         0.5 * (lo[2] + hi[2]),
-    ];
-    let center_bevy = rart_to_bevy_vec3(center);
+    ]);
     let floor_z = lo[2];
     commands.spawn((
         Name::new("ImportedSafetyFloor"),
@@ -2485,16 +2857,63 @@ pub fn sync_imported_room_scene_system(
         Transform::from_xyz(center_bevy.x, floor_z as f32 - 0.15, center_bevy.z),
     ));
 
-    // 4. 重建玩家台阶/障碍 2D 网格（WASD 爬升与薄墙阻挡立即匹配新房间）
-    //
-    // ⚠️ `FloorWalkGrid` 使用 **RART 空间**（`floor_z_below(x, y, max_z)` 的 x/y 是 RART 水平坐标、
-    // 返回值是 RART 高度），因此必须传 RART 顶点而不是 Bevy 顶点；索引与 `model.triangles` 一一对应。
+    // 4. 重建玩家台阶/障碍 2D 网格（RART 空间）
     if !col_tris.is_empty() {
         let (grid_verts, grid_tris) = floor_grid_buffers(&model.positions, &col_tris);
         player.rebuild_floor_grid(&grid_verts, &grid_tris);
     }
 
-    // 5. 玩家若被留在旧房间（新 bbox 之外）→ 安全移到新房间中心地面
+    Some((lo, hi))
+}
+
+/// 用 `RoomImportState.imported` 重建 Baker 的 3D 房间壳体、物理碰撞体、自适应照明与 `FloorWalkGrid`。
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_imported_room_scene(
+    commands: &mut Commands,
+    import: &mut RoomImportState,
+    player: &mut crate::player::PlayerState,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    visuals: impl Iterator<Item = Entity>,
+    physics: impl Iterator<Item = Entity>,
+    lights: impl Iterator<Item = Entity>,
+    q_body: &mut Query<
+        (Entity, &mut Transform, &mut LinearVelocity),
+        With<crate::player::PlayerBody>,
+    >,
+    q_cam: &mut Query<
+        &mut Transform,
+        (
+            With<crate::player::PlayerCamera>,
+            Without<crate::player::PlayerBody>,
+        ),
+    >,
+    force_relocate: bool,
+) {
+    if import.imported.is_none() {
+        return;
+    }
+
+    // 1. 清空旧房间的可视、物理与灯光实体
+    for e in visuals {
+        commands.entity(e).despawn();
+    }
+    for e in physics {
+        commands.entity(e).despawn();
+    }
+    for e in lights {
+        commands.entity(e).despawn();
+    }
+
+    // 2. 生成新房间壳体、物理、灯光与 FloorWalkGrid
+    let Some((lo, hi)) =
+        spawn_imported_room_shell_and_grid(commands, import, player, meshes, materials, images)
+    else {
+        return;
+    };
+
+    // 3. 玩家安全落点
     let margin = 0.5;
     let eye = player.eye_pos_rart;
     let outside = eye[0] < lo[0] - margin
@@ -2503,23 +2922,77 @@ pub fn sync_imported_room_scene_system(
         || eye[1] > hi[1] + margin
         || eye[2] < lo[2] - 1.5
         || eye[2] > hi[2] + 1.5;
-    if outside {
-        let target_floor = [center[0], center[1], floor_z];
+    if force_relocate || outside {
+        let place = safe_player_placement(lo, hi, player.eye_standing_m);
         player.seated_idx = None;
         player.nearest_seat = None;
         player.transition = None;
-        player.eye_pos_rart = [
-            target_floor[0],
-            target_floor[1],
-            target_floor[2] + player.current_eye_height_m as f64,
-        ];
-        for (entity, mut tf, mut vel) in &mut q_body {
-            tf.translation = crate::player::PlayerState::body_pos_for_floor_rart(target_floor);
-            vel.x = 0.0;
-            vel.y = 0.0;
-            vel.z = 0.0;
+        player.look_drag_active = false;
+        player.pending_seat_cmd = None;
+        player.seat_just_changed = true;
+        player.current_eye_height_m = place.eye_height_m;
+        player.eye_pos_rart = place.eye_rart();
+        let body_pos = crate::player::PlayerState::body_pos_for_floor_rart(place.floor_rart);
+        let cam_local_y = crate::player::PlayerState::local_eye_y_for(place.eye_height_m);
+        for (entity, mut tf, mut vel) in q_body.iter_mut() {
+            tf.translation = body_pos;
+            *vel = LinearVelocity::ZERO;
             commands.entity(entity).insert(RigidBody::Dynamic);
         }
+        for mut cam_tf in q_cam.iter_mut() {
+            cam_tf.translation.y = cam_local_y;
+        }
+    }
+}
+
+/// 玩家在给定房间包围盒内的安全落点（RART 空间，脚底点 + 夹紧后的眼高）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SafePlayerPlacement {
+    /// 脚底点（房间中心的地板高度）。
+    pub floor_rart: [f64; 3],
+    /// 眼高（m）：已按层高夹紧，**严格低于天花板**。
+    pub eye_height_m: f32,
+}
+
+impl SafePlayerPlacement {
+    /// 眼睛的 RART 坐标。
+    pub fn eye_rart(&self) -> [f64; 3] {
+        [
+            self.floor_rart[0],
+            self.floor_rart[1],
+            self.floor_rart[2] + self.eye_height_m as f64,
+        ]
+    }
+}
+
+/// 计算玩家安全落点：房间水平中心 + 最低点作为地板，眼高按层高夹紧。
+///
+/// 规则（对 `hole.obj` 这类 2 m 层高的矮房尤其关键）：
+/// - `ceiling_safe = height - 0.35`：与天花保留 35 cm 余量；
+/// - `eye = min(ceiling_safe, eye_standing_m)`，且不低于 0.65 m（正常站立视角下限）；
+/// - 极矮（`height < 1.0 m`）房间退化为层高一半，绝不产生 0 或负眼高。
+///
+/// 因此 `2×2×2 m` 房间得到 `eye <= 1.65 m < 2.0 m`，相机永远落在壳内。
+pub fn safe_player_placement(
+    lo: [f64; 3],
+    hi: [f64; 3],
+    eye_standing_m: f32,
+) -> SafePlayerPlacement {
+    let center = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+    ];
+    let height = (hi[2] - lo[2]).abs().max(0.1) as f32;
+    let ceiling_safe = height - 0.35;
+    let upper = ceiling_safe.min(eye_standing_m.max(0.05));
+    let eye_height_m = if upper < 0.65 {
+        (height * 0.5).clamp(0.05, upper.max(0.05))
+    } else {
+        upper
+    };
+    SafePlayerPlacement {
+        floor_rart: [center[0], center[1], lo[2]],
+        eye_height_m,
     }
 }
 
@@ -4068,5 +4541,445 @@ map_Kd textures/glass.png
         assert!(UnitScale::Metre.label(true).contains("m"));
         assert!(SourceUpAxis::YUp.label(false).contains("Y-up"));
         assert_eq!(UnitScale::Metre.token(), "m");
+    }
+
+    // ───────────────────────── P3-UX 回归测试 ─────────────────────────
+
+    /// 资源管理器「复制为路径」粘进文本框的值带成对引号：必须被剥掉，否则导入必然失败。
+    #[test]
+    fn sanitize_path_input_strips_quotes_and_whitespace() {
+        assert_eq!(
+            sanitize_path_input("  \"E:\\rooms\\hole.obj\"  "),
+            "E:\\rooms\\hole.obj"
+        );
+        assert_eq!(sanitize_path_input("'rooms/my room.obj'"), "rooms/my room.obj");
+        assert_eq!(sanitize_path_input("rooms/hole.obj"), "rooms/hole.obj");
+        // 只有一侧引号 ⇒ 不是成对包裹，保持原样（文件名本身可能含引号）
+        assert_eq!(sanitize_path_input("\"rooms/hole.obj"), "\"rooms/hole.obj");
+        assert_eq!(sanitize_path_input("   "), "");
+        // 非 ASCII 字符不能被字节切片切坏
+        assert_eq!(sanitize_path_input(" \"房间/hole.obj\" "), "房间/hole.obj");
+    }
+
+    /// 矮房眼高夹紧：`hole.obj`（2.0 m 层高）的相机必须严格低于天花。
+    #[test]
+    fn safe_player_placement_keeps_eye_below_low_ceiling() {
+        let place = safe_player_placement([-1.0, -1.0, 0.0], [1.0, 1.0, 2.0], 1.6);
+        assert!(place.eye_height_m < 2.0, "眼高必须低于层高 2.0 m");
+        assert!((place.eye_height_m - 1.6).abs() < 1e-6);
+        let eye = place.eye_rart();
+        assert!((eye[0] - 0.0).abs() < 1e-9);
+        assert!((eye[1] - 0.0).abs() < 1e-9);
+        assert!((place.floor_rart[2] - 0.0).abs() < 1e-9);
+        assert!(eye[2] < 2.0);
+
+        // 大礼堂保持站立眼高、落在水平中心
+        let big = safe_player_placement([0.0, 0.0, 0.0], [28.0, 20.0, 12.0], 1.7);
+        assert!((big.eye_height_m - 1.7).abs() < 1e-6);
+        assert!((big.floor_rart[0] - 14.0).abs() < 1e-9);
+        assert!((big.floor_rart[1] - 10.0).abs() < 1e-9);
+
+        // 极矮盒子：退化为层高一半，绝不为 0 或 >= 层高
+        let tiny = safe_player_placement([0.0, 0.0, 0.0], [2.0, 2.0, 0.8], 1.7);
+        assert!(tiny.eye_height_m > 0.0);
+        assert!(tiny.eye_height_m < 0.8);
+    }
+
+    /// 连续导入（嵌入夹具版）：第二条导入必须推进 `revision`、清空旧选区、自动打开预检叠加。
+    #[test]
+    fn consecutive_import_from_embedded_fixtures_uses_job_pipeline_twice() {
+        let dir = obj_test_dir("p3_consecutive");
+        // 夹具 A：闭合立方体（无缝隙）
+        let sealed = dir.join("sealed.obj");
+        std::fs::write(
+            &sealed,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+        // 夹具 B：同一立方体但顶盖只铺一个三角形 ⇒ 必然有开放边
+        let holed = dir.join("holed.obj");
+        std::fs::write(
+            &holed,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+
+        let mut state = RoomImportState::default();
+        let mut overlay = PreflightOverlay::default();
+        assert_eq!(state.revision, 0);
+
+        state.path_input = format!("\"{}\"", sealed.display());
+        state.import(&mut overlay).expect("第一次导入成功");
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.new_room_revision, 1);
+        assert!(overlay.report.as_ref().unwrap().is_watertight);
+
+        // 第二次导入：路径同样带粘贴引号
+        state.path_input = format!("\"{}\"", holed.display());
+        state.import(&mut overlay).expect("第二次导入成功");
+        assert_eq!(state.revision, 2, "第二次导入必须推进 revision 1→2");
+        assert_eq!(state.new_room_revision, 2, "全新房间代数必须追平 revision");
+        let rep = state.imported.as_ref().expect("模型已就位").preflight.clone();
+        assert!(!rep.is_watertight, "缺一个顶盖三角形必须被预检判为不闭合");
+        assert!(
+            !rep.open_boundary_edges.is_empty(),
+            "必须检出红色泄漏开放边"
+        );
+        assert!(
+            overlay.visible,
+            "预检发现有缝隙时必须自动打开 3D 叠加，用户立刻看到泄漏边"
+        );
+        // 后台线程预计算的选择拓扑必须已就位（主线程零重算）
+        let data = state.pending_painter_data.take().expect("预计算拓扑已就位");
+        assert_eq!(data.triangles.len(), 11);
+        assert_eq!(data.topology.tri_count, 11);
+        assert!(!data.topology.adjacency.is_empty());
+    }
+
+    /// 真实文件复现 Hands-on 的第二段导入：`sr.obj` → `hole.obj`。
+    #[test]
+    fn consecutive_import_sr_obj_then_hole_obj_real_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sr = root.join("../retest/inputs/sr.obj");
+        let hole = root.join("../rs-review/audit-82beb0ff/hole.obj");
+        if !sr.is_file() || !hole.is_file() {
+            eprintln!(
+                "[skip] 真实样例缺失: sr.obj={} hole.obj={}",
+                sr.display(),
+                hole.display()
+            );
+            return;
+        }
+        let mut state = RoomImportState::default();
+        let mut overlay = PreflightOverlay::default();
+
+        // ① sr.obj（粘贴引号路径必须能正常导入）
+        state.path_input = format!("\"{}\"", sr.display());
+        state.import(&mut overlay).expect("sr.obj 导入成功");
+        assert_eq!(state.revision, 1);
+        assert!(state.imported.is_some());
+
+        // ② hole.obj —— Hands-on 里「第二次导入后卡死」的那一步
+        state.path_input = format!("\"{}\"", hole.display());
+        state.import(&mut overlay).expect("hole.obj 导入成功");
+        assert_eq!(state.revision, 2);
+        assert_eq!(state.new_room_revision, 2);
+
+        let model = state.imported.as_ref().expect("hole.obj 已就位");
+        let rep = model.preflight.clone();
+        eprintln!(
+            "[probe] hole.obj: tris={} open={} non_manifold={} watertight={} bbox=[{:.3},{:.3},{:.3}]->[{:.3},{:.3},{:.3}]",
+            model.triangle_count(),
+            rep.open_boundary_edges.len(),
+            rep.non_manifold_edges.len(),
+            rep.is_watertight,
+            rep.bbox_min[0],
+            rep.bbox_min[1],
+            rep.bbox_min[2],
+            rep.bbox_max[0],
+            rep.bbox_max[1],
+            rep.bbox_max[2]
+        );
+        assert!(!rep.is_watertight, "hole.obj 必须被预检判为不闭合");
+        assert_eq!(
+            rep.open_boundary_edges.len(),
+            3,
+            "hole.obj 应恰好有 3 条开放（泄漏）边"
+        );
+        assert!(overlay.visible, "有缝隙时必须自动开启 3D 预检叠加");
+
+        // ③ `[-1, 1] × [-1, 1] × [0, 2]` 安全落点：严格在壳内且眼高 < 2.0 m
+        let place = safe_player_placement(rep.bbox_min, rep.bbox_max, 1.6);
+        let eye = place.eye_rart();
+        assert!(place.eye_height_m < 2.0);
+        assert!(eye[2] < rep.bbox_max[2], "眼睛必须在天花板之下");
+        assert!(eye[2] > rep.bbox_min[2]);
+        assert!(eye[0] > rep.bbox_min[0] && eye[0] < rep.bbox_max[0]);
+        assert!(eye[1] > rep.bbox_min[1] && eye[1] < rep.bbox_max[1]);
+        assert!((rep.bbox_min[0] + 1.0).abs() < 1e-3);
+        assert!((rep.bbox_max[0] - 1.0).abs() < 1e-3);
+        assert!((rep.bbox_max[2] - 2.0).abs() < 1e-3);
+    }
+
+    /// 异步导入：工作线程跑完后由 `try_recv` 收敛，且进度阶段全部被写入。
+    #[test]
+    fn background_import_job_reports_progress_and_finishes() {
+        let dir = obj_test_dir("p3_async");
+        let obj = dir.join("box.obj");
+        std::fs::write(
+            &obj,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+        let mut state = RoomImportState::default();
+        state.path_input = format!("\"{}\"", obj.display());
+        state.start_import().expect("后台导入已启动");
+        assert!(state.is_importing(), "启动后必须处于导入中");
+        // 重复点击必须被拒绝（否则两条流水线会互相踩网格/预检状态）
+        assert!(state.start_import().is_err());
+        // 进度必须可读
+        let p = state.progress_snapshot().expect("进度可读");
+        assert!((0.0..=100.0).contains(&p.pct));
+
+        // 等待后台线程收敛（不使用 Bevy 调度器，直接轮询通道）
+        let mut done = false;
+        for _ in 0..600 {
+            let received = state
+                .job
+                .as_ref()
+                .and_then(|j| j.rx.lock().ok().and_then(|rx| rx.try_recv().ok()));
+            match received {
+                Some(Ok(out)) => {
+                    assert_eq!(out.triangles.len(), 12);
+                    assert!(!out.render_parts.is_empty());
+                    assert!(out.topology.tri_count == 12);
+                    state.job = None;
+                    state.apply_job_output(out, &mut PreflightOverlay::default());
+                    done = true;
+                    break;
+                }
+                Some(Err(e)) => panic!("后台导入失败: {e}"),
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        assert!(done, "后台导入未在 6 s 内完成");
+        assert_eq!(state.revision, 1);
+        assert!(!state.is_importing());
+        assert!(state.error.is_none());
+        assert!(state.status.is_some());
+    }
+
+    /// 端到端：`poll_room_import_system` 在真实 Bevy `App` 调度里收敛后台导入，
+    /// 并把模式/工具收敛成 `Baker + Navigate`（用户导入完立刻能环视新房间）。
+    #[test]
+    fn poll_system_applies_background_import_inside_a_bevy_app() {
+        use crate::ui::{AppWorkspaceMode, BakerTab, BakerTool, HudState, UiLang};
+        let dir = obj_test_dir("p3_poll");
+        let obj = dir.join("room.obj");
+        std::fs::write(
+            &obj,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+
+        let mut import_state = RoomImportState::default();
+        import_state.path_input = format!("\"{}\"", obj.display());
+        import_state.start_import().expect("后台导入启动");
+
+        // [HIGH-1] 模拟"用户在 PaintFaces / PlaceElements / RigSpeakers 状态下直接点导入"：
+        // 三个开关事先全部打开，导入收敛后它们必须全部变回 false（否则工具条显示 Navigate
+        // 而左键仍被刷材质锁死，这是独立评审抓到的高危交互 bug）。
+        let mut pre_painter = crate::face_select::FacePainterState::default();
+        pre_painter.enabled = true;
+        pre_painter.qc_view = true;
+        let mut pre_editor = crate::editor::AssemblyEditorState::default();
+        pre_editor.enabled = true;
+        pre_editor.surface_snap_armed = true;
+        let mut pre_elements = crate::acoustic_elements::AcousticElementState::default();
+        pre_elements.armed = true;
+
+        let mut app = App::new();
+        app.insert_resource(import_state)
+            .insert_resource(PreflightOverlay::default())
+            .insert_resource(pre_painter)
+            .insert_resource(HudState {
+                visible: true,
+                show_wireframe: true,
+                lang: UiLang::En,
+                room_title_en: "R".into(),
+                room_title_zh: "R".into(),
+                room_volume_m3: 1.0,
+                room_triangles: 1,
+                t60_summary: [0.0; 6],
+                clipped_baseline: 0,
+                workspace_mode: AppWorkspaceMode::Renderer,
+                baker_tool: BakerTool::RigSpeakers,
+                baker_tab: BakerTab::Bake,
+            })
+            .insert_resource(pre_editor)
+            .insert_resource(pre_elements)
+            .add_systems(Update, poll_room_import_system);
+
+        // 断言基准：导入**之前**确实处于"三个工具全开"的脏状态
+        {
+            let w = app.world();
+            assert!(w.resource::<crate::face_select::FacePainterState>().enabled);
+            assert!(w.resource::<crate::editor::AssemblyEditorState>().enabled);
+            assert!(w.resource::<crate::acoustic_elements::AcousticElementState>().armed);
+        }
+
+        // 轮询若干帧直到后台线程收敛
+        let mut applied = false;
+        for _ in 0..600 {
+            app.update();
+            if !app.world().resource::<RoomImportState>().is_importing()
+                && app.world().resource::<RoomImportState>().revision > 0
+            {
+                applied = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(applied, "Bevy 调度下后台导入未收敛");
+
+        let st = app.world().resource::<RoomImportState>();
+        assert_eq!(st.revision, 1);
+        assert!(st.error.is_none());
+        assert!(st.pending_painter_data.is_none(), "拓扑必须已被画师接管");
+
+        // 导入完成后：Baker 模式 + Navigate 工具 + 所有编辑开关关闭
+        let hud = app.world().resource::<HudState>();
+        assert_eq!(hud.workspace_mode, AppWorkspaceMode::Baker);
+        assert_eq!(hud.baker_tool, BakerTool::Navigate);
+        assert_eq!(hud.baker_tab, BakerTab::Import);
+        let elements = app.world().resource::<crate::acoustic_elements::AcousticElementState>();
+        assert!(!elements.armed, "[HIGH-1] 新房间导入后构件放置必须已解除");
+        let painter = app.world().resource::<crate::face_select::FacePainterState>();
+        assert!(
+            !painter.enabled,
+            "[HIGH-1] 新房间导入后左键必须能立刻自由环视（不得残留刷材质）"
+        );
+        assert!(painter.selection.is_empty());
+        assert!(!painter.qc_view, "[HIGH-1] 旧房间的伪彩 QC 必须关闭");
+        assert_eq!(painter.tri_count(), 11);
+        // 有缝隙的夹具 ⇒ 预检叠加自动打开
+        let overlay = app.world().resource::<PreflightOverlay>();
+        assert!(overlay.visible);
+        assert!(!overlay.report.as_ref().unwrap().is_watertight);
+
+        // 三个编辑开关必须同时为 false（HIGH-1 的核心断言）
+        let editor = app.world().resource::<crate::editor::AssemblyEditorState>();
+        assert!(!editor.enabled, "[HIGH-1] 新房间导入后装配编辑器必须关闭");
+        assert!(!editor.surface_snap_armed, "[HIGH-1] 表面吸附必须解除");
+    }
+
+    /// [HIGH-2] 重标定（mm/cm/m 或 Y-up/Z-up）后，画师网格的顶点必须跟着变，
+    /// 否则面材质会被刷到"旧单位/旧轴向"的位置上。
+    #[test]
+    fn retransform_rebuilds_face_painter_geometry_to_the_new_scale() {
+        let dir = obj_test_dir("p3_retransform_painter");
+        let obj = dir.join("room.obj");
+        // 米制 Z-up 的 2×2×2 盒子
+        std::fs::write(
+            &obj,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+
+        let mut state = RoomImportState::default();
+        let mut overlay = PreflightOverlay::default();
+        state.path_input = format!("\"{}\"", obj.display());
+        state.import(&mut overlay).expect("导入成功");
+
+        let mut painter = crate::face_select::FacePainterState::default();
+        state.flush_painter(&mut painter);
+        assert_eq!(painter.tri_count(), 12);
+        assert_eq!(painter.vertices.len(), 8);
+        // [HIGH-4] 重标定之前刷自定义 6 段材料并产生撤销历史，重标定后必须完整保留！
+        let custom_mat = crate::face_select::FaceMaterial::new(
+            "CustomAbsorber",
+            [0.21, 0.34, 0.55, 0.72, 0.81, 0.88],
+            [0.15, 0.20, 0.25, 0.30, 0.35, 0.40],
+        );
+        painter.selection = vec![0, 1, 2];
+        painter.brush_material = custom_mat.clone();
+        painter.assign_to_selection();
+        assert_eq!(painter.material_of_tri(0), Some(&custom_mat));
+        assert_eq!(painter.material_of_tri(2), Some(&custom_mat));
+        assert_eq!(painter.material_of_tri(5), None);
+        assert!(!painter.undo_stack.is_empty(), "赋值后应产生撤销历史");
+        let undo_len_before = painter.undo_stack.len();
+
+        // 初始：米制 ⇒ x ∈ [-1, 1]
+        let x0 = painter.vertices.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        assert!((x0 + 1.0).abs() < 1e-6, "米制导入后画师 x_min 应为 -1");
+
+        // 切到厘米：`--units cm` 表示源文件以厘米记录 ⇒ 世界坐标 ÷100，画师顶点必须同步 ÷100
+        state.unit_scale = UnitScale::Centimetre;
+        assert!(state.retransform(&mut overlay), "单位真正变化时必须返回 true");
+        assert!(
+            state.pending_painter_data.is_some(),
+            "重标定必须准备好新的画师几何"
+        );
+        state.flush_painter(&mut painter);
+        let x0_cm = painter.vertices.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let x1_cm = painter.vertices.iter().map(|p| p[0]).fold(f64::MIN, f64::max);
+        assert!(
+            (x0_cm + 0.01).abs() < 1e-9,
+            "厘米重标定后画师 x_min 应为 -0.01 m，实际 {x0_cm}"
+        );
+        assert!((x1_cm - 0.01).abs() < 1e-9);
+        assert_eq!(painter.tri_count(), 12, "拓扑量不变（只换坐标）");
+        // [HIGH-4] 已刷自定义 6 段材料、选区与撤销栈必须 100% 存活
+        assert_eq!(
+            painter.material_of_tri(0),
+            Some(&custom_mat),
+            "单位重标定不得销毁已刷面材质"
+        );
+        assert_eq!(painter.material_of_tri(2), Some(&custom_mat));
+        assert_eq!(painter.selection, vec![0, 1, 2], "重标定应保留当前选区");
+        assert_eq!(
+            painter.undo_stack.len(),
+            undo_len_before,
+            "重标定不得清空撤销历史"
+        );
+
+        // 画师顶点必须与 3D 房间模型逐点一致（同一份 positions）
+        let model = state.imported.as_ref().unwrap();
+        assert_eq!(painter.vertices.len(), model.positions.len());
+        for (a, b) in painter.vertices.iter().zip(model.positions.iter()) {
+            assert!((a[0] - b[0]).abs() < 1e-12);
+            assert!((a[1] - b[1]).abs() < 1e-12);
+            assert!((a[2] - b[2]).abs() < 1e-12);
+        }
+
+        // 再切 Y-up → Z-up：轴向改变同样必须重建，同时保留材质与撤销栈
+        state.source_up = SourceUpAxis::YUp;
+        assert!(state.retransform(&mut overlay), "轴向变化必须返回 true");
+        state.flush_painter(&mut painter);
+        let model = state.imported.as_ref().unwrap();
+        let x0_y = painter.vertices.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+        let y0_y = painter.vertices.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        assert!(
+            (x0_y + 0.02).abs() < 1e-9,
+            "Y-up 重标定后 x_min 应为 -0.02，实际 {x0_y}"
+        );
+        assert!(
+            (y0_y + 0.01).abs() < 1e-9,
+            "Y-up 重标定后 y_min 应为 -0.01，实际 {y0_y}"
+        );
+        assert_eq!(
+            painter.material_of_tri(0),
+            Some(&custom_mat),
+            "轴向重标定不得销毁已刷面材质"
+        );
+        assert_eq!(painter.undo_stack.len(), undo_len_before);
+        // 撤销仍可正常工作！
+        assert!(painter.undo(), "重标定后 Undo 必须仍然可用");
+        assert_eq!(painter.material_of_tri(0), None, "Undo 后应退回未赋值");
+        assert!(painter.redo(), "重标定后 Redo 必须仍然可用");
+        assert_eq!(painter.material_of_tri(0), Some(&custom_mat));
+        for (a, b) in painter.vertices.iter().zip(model.positions.iter()) {
+            assert!(
+                (a[0] - b[0]).abs() < 1e-12,
+                "画师顶点必须与 3D 房间完全一致"
+            );
+            assert!((a[1] - b[1]).abs() < 1e-12);
+            assert!((a[2] - b[2]).abs() < 1e-12);
+        }
+
+        // 未改变时不得重建（避免无意义的拓扑重建与选区清空）
+        assert!(!state.retransform(&mut overlay));
+        assert!(state.pending_painter_data.is_none());
     }
 }

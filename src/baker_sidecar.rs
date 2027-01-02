@@ -24,13 +24,13 @@
 //!
 //! ⚠️ `escaped_rays` 才是几何泄漏探针（零表示本次未检出逃逸）；`art_escaped_rays` 是积分未命中计数，**绝不能**用来驱动 HUD 泄漏指示灯。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
@@ -548,6 +548,312 @@ pub fn discover_baker_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Renderer 内的 A/B 声学包切换目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RendererBundleSwitch {
+    /// M3：按稳定产物路径切换到本会话烘焙快照 `.sabundle`（避免快照环淘汰导致下标偏移错载）。
+    SnapshotPath(PathBuf),
+    /// 切回启动时加载的原始 `RoomPack` `.sabundle`。
+    StartupRoom,
+    /// 从磁盘烘焙产物目录异步加载已烘焙的 `.sabundle`。
+    DiskBundle(PathBuf, String),
+}
+
+/// 磁盘扫描发现的已烘焙 `.sabundle` 轻量元数据（绝不加载重型 IR/patches）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskBakedBundleEntry {
+    pub path: PathBuf,
+    pub canonical_path: Option<PathBuf>,
+    pub name: String,
+    pub room_name: Option<String>,
+    pub num_triangles: Option<usize>,
+    pub modified_unix_s: u64,
+}
+
+impl DiskBakedBundleEntry {
+    pub fn display_name(&self) -> &str {
+        self.room_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+/// 磁盘烘焙产物扫描上限（避免大型目录遍历卡顿）。
+pub const MAX_SCANNED_DISK_BUNDLES: usize = 128;
+
+pub fn has_sabundle_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sabundle"))
+}
+
+fn is_valid_bundle_dir(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file() && dir.join("patches.bin").is_file()
+}
+
+fn file_mtime_unix_s(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_disk_bundle_metadata(dir: &Path) -> DiskBakedBundleEntry {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bundle")
+        .to_string();
+    let manifest_path = dir.join("manifest.json");
+    let patches_path = dir.join("patches.bin");
+    let modified_unix_s = file_mtime_unix_s(&manifest_path)
+        .max(file_mtime_unix_s(&patches_path))
+        .max(file_mtime_unix_s(dir));
+
+    let mut room_name = None;
+    let mut num_triangles = None;
+    // 仅轻读 <= 2 MB 的 manifest.json（绝不加载 IR / patches.bin）
+    if std::fs::metadata(&manifest_path)
+        .map(|m| m.len() <= 2 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        if let Ok(txt) = std::fs::read_to_string(&manifest_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                room_name = v
+                    .get("room_name")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("name").and_then(|x| x.as_str()))
+                    .or_else(|| {
+                        v.get("room")
+                            .and_then(|r| r.get("name"))
+                            .and_then(|x| x.as_str())
+                    })
+                    .or_else(|| v.get("id").and_then(|x| x.as_str()))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                num_triangles = v
+                    .get("num_triangles")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| {
+                        v.get("geometry")
+                            .and_then(|g| g.get("num_triangles"))
+                            .and_then(|x| x.as_u64())
+                    })
+                    .or_else(|| {
+                        v.get("topology")
+                            .and_then(|t| t.get("num_triangles"))
+                            .and_then(|x| x.as_u64())
+                    })
+                    .map(|n| n as usize);
+            }
+        }
+    }
+
+    DiskBakedBundleEntry {
+        path: dir.to_path_buf(),
+        canonical_path: std::fs::canonicalize(dir).ok(),
+        name,
+        room_name,
+        num_triangles,
+        modified_unix_s,
+    }
+}
+
+/// 智能扫描 Baker 烘焙产物目录（绝不加载重型 IR/patches）：
+/// - 自动剥离粘贴路径首尾引号与空白；
+/// - 若目标目录本身即有效 `.sabundle`（含 `manifest.json` 与 `patches.bin`），直接返回该单条目；
+/// - 否则遍历深度 `<= 2` 的子目录（跳过 `.git` 等隐藏目录，**绝不跟随目录符号链接**，要求子目录具有 `.sabundle`
+///   扩展名且含 `manifest.json` + `patches.bin`，按规范路径去重，上限 128 项）；
+/// - 缺失目录不崩溃，返回空列表；非目录路径返回明确错误；
+/// - 按 `modified_unix_s` 降序、再按名称升序排序。
+pub fn scan_baker_artifacts_dir(raw_dir: &Path) -> Result<Vec<DiskBakedBundleEntry>, String> {
+    let clean = crate::import::sanitize_path_input(&raw_dir.to_string_lossy());
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = PathBuf::from(&clean);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    if !dir.is_dir() {
+        return Err(format!("烘焙产物路径不是目录: {}", dir.display()));
+    }
+    if is_valid_bundle_dir(&dir) {
+        return Ok(vec![read_disk_bundle_metadata(&dir)]);
+    }
+
+    let mut found: Vec<DiskBakedBundleEntry> = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if found.len() >= MAX_SCANNED_DISK_BUNDLES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok())
+            .filter(|entry| {
+                // M4：严格用 `file_type()`（不跟随 symlink），彻底阻止目录符号链接穿越与环路
+                let Ok(ft) = entry.file_type() else {
+                    return false;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    return false;
+                }
+                !entry
+                    .file_name()
+                    .to_str()
+                    .map(|n| n.starts_with('.'))
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.path())
+            .collect();
+        subdirs.sort();
+
+        for sub in subdirs {
+            if found.len() >= MAX_SCANNED_DISK_BUNDLES {
+                break;
+            }
+            if has_sabundle_ext(&sub) && is_valid_bundle_dir(&sub) {
+                let entry = read_disk_bundle_metadata(&sub);
+                let dedup_key = entry
+                    .canonical_path
+                    .clone()
+                    .unwrap_or_else(|| entry.path.clone());
+                if seen_canon.insert(dedup_key) {
+                    found.push(entry);
+                }
+            } else if depth + 1 < 2 && !has_sabundle_ext(&sub) {
+                stack.push((sub, depth + 1));
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.modified_unix_s
+            .cmp(&a.modified_unix_s)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(found)
+}
+
+/// 后台线程异步加载磁盘 `.sabundle` 的结果消息。
+struct DiskBundleLoadResult {
+    request_id: u64,
+    bundle_path: PathBuf,
+    label: String,
+    result: Result<HotReloadPrepared, String>,
+}
+
+/// M7：单个持久化后台磁盘 `.sabundle` 加载工作线程的待执行任务（连点自动合并为最新一条）。
+struct DiskBundleLoadJob {
+    request_id: u64,
+    bundle_path: PathBuf,
+    label: String,
+}
+
+#[derive(Default)]
+struct DiskBundleLoadSlot {
+    pending: Option<DiskBundleLoadJob>,
+    closed: bool,
+}
+
+/// M7：有界并发磁盘产物加载器（整个 `BakerSidecar` 生命周期内最多 1 条加载线程）。
+struct DiskBundleLoadWorker {
+    slot: Arc<(Mutex<DiskBundleLoadSlot>, Condvar)>,
+    rx: Receiver<DiskBundleLoadResult>,
+}
+
+impl DiskBundleLoadWorker {
+    fn spawn() -> Result<Self, String> {
+        let slot = Arc::new((Mutex::new(DiskBundleLoadSlot::default()), Condvar::new()));
+        let slot_bg = Arc::clone(&slot);
+        let (tx, rx) = mpsc::channel::<DiskBundleLoadResult>();
+        std::thread::Builder::new()
+            .name("rart-disk-bundle-load".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*slot_bg;
+                    let Ok(mut guard) = lock.lock() else {
+                        return;
+                    };
+                    while guard.pending.is_none() && !guard.closed {
+                        match cvar.wait(guard) {
+                            Ok(g) => guard = g,
+                            Err(_) => return,
+                        }
+                    }
+                    if let Some(j) = guard.pending.take() {
+                        j
+                    } else if guard.closed {
+                        return;
+                    } else {
+                        continue;
+                    }
+                };
+                let res = rart_core::bundle::Bundle::read(&job.bundle_path)
+                    .map_err(|e| format!("读取产物 {} 失败: {e}", job.bundle_path.display()))
+                    .and_then(|b| prepare_hot_reload(Arc::new(b)))
+                    .and_then(|p| {
+                        if p.room_cache_ok {
+                            Ok(p)
+                        } else {
+                            Err("RoomAcousticsCache 构建失败，已拒绝加载".into())
+                        }
+                    });
+                if tx
+                    .send(DiskBundleLoadResult {
+                        request_id: job.request_id,
+                        bundle_path: job.bundle_path,
+                        label: job.label,
+                        result: res,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            })
+            .map_err(|e| format!("无法启动后台产物加载线程: {e}"))?;
+        Ok(Self { slot, rx })
+    }
+
+    fn submit(&self, job: DiskBundleLoadJob) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(job);
+            cvar.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+            guard.closed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for DiskBundleLoadWorker {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// 已在后台完成校验与预热、等待 Renderer 主线程应用的磁盘 `.sabundle`。
+pub struct ReadyDiskBundle {
+    pub bundle_path: PathBuf,
+    pub label: String,
+    pub prepared: HotReloadPrepared,
+}
+
 /// 后台烘焙侧车状态（Bevy 资源）。
 #[derive(Resource)]
 pub struct BakerSidecar {
@@ -563,8 +869,22 @@ pub struct BakerSidecar {
     /// A/B 对比选中的左右快照。
     pub compare_a: Option<usize>,
     pub compare_b: Option<usize>,
-    /// 输出目录（`.sabundle` 与中间 OBJ 落盘处）。
+    /// Baker 烘焙输出目录（`.sabundle` 与中间 OBJ 落盘处；M5：绝不会指向某个 `.sabundle` 内部）。
     pub out_dir: String,
+    /// Renderer 扫描的烘焙产物目录（正常父目录时与 `out_dir` 保持同步；直接选择单个 `.sabundle` 时与 `out_dir` 解耦）。
+    pub artifacts_dir: String,
+    /// 磁盘烘焙产物目录扫描到的有效 `.sabundle` 列表（按修改时间降序）。
+    pub disk_bundles: Vec<DiskBakedBundleEntry>,
+    pub disk_scan_status: Option<String>,
+    pub disk_scan_error: Option<String>,
+    pub disk_scan_dir_missing: bool,
+    /// 当前在 Renderer 中加载的磁盘 `.sabundle` 路径（用于 UI 高亮）。
+    pub active_disk_bundle_path: Option<PathBuf>,
+    /// 异步磁盘 `.sabundle` 加载状态（单调 request_id 防快速点击竞态 + 单工作线程有界并发）。
+    disk_load_request_id: u64,
+    pub disk_loading_label: Option<String>,
+    disk_load_worker: Mutex<Option<DiskBundleLoadWorker>>,
+    pending_ready_disk_bundle: Option<ReadyDiskBundle>,
     /// 中间 OBJ 路径（房间网格导出）。
     pub mesh_obj_path: String,
     /// raves 材料表 CSV（可选 `--materials`）。
@@ -574,11 +894,16 @@ pub struct BakerSidecar {
     pub face_materials_path: String,
     /// 工作线程回传、等待主线程热重载的产物（**队列**：新完成的产物不得覆盖尚未取走的一份）。
     pending: VecDeque<PendingHotBundle>,
+    #[allow(dead_code)]
     staged: Option<(PathBuf, [f64; 6], usize)>,
     bake_serial: u64,
     pub hot_reload_count: u64,
-    /// A/B 试听：当前正在试听的快照下标（用于「切换 A/B 音频」按钮）。
+    /// A/B 试听：当前在 Renderer 中试听的快照下标（`None` = 原始启动房间包或纯磁盘产物）。
     pub active_audition: Option<usize>,
+    /// M3：在 Baker 点击「进入 Renderer 试听」时指定的待提升快照稳定路径，由 `OnEnter(AppMode::Renderer)` 消费。
+    pub pending_open_in_renderer: Option<PathBuf>,
+    /// 在 Renderer 顶部 A/B 试听栏触发的即时声学+3D 房间切换请求，由 `renderer_ab_audition_system` 消费。
+    pub pending_renderer_switch: Option<RendererBundleSwitch>,
     /// 正在加载试听快照的下标（工作线程内 `Bundle::read`，主线程零阻塞）。
     audition_target: Option<PathBuf>,
     audition_rx: Mutex<Option<Receiver<Result<HotReloadPrepared, String>>>>,
@@ -607,6 +932,16 @@ impl Default for BakerSidecar {
             compare_a: None,
             compare_b: None,
             out_dir: "rart_bake_out".into(),
+            artifacts_dir: "rart_bake_out".into(),
+            disk_bundles: Vec::new(),
+            disk_scan_status: None,
+            disk_scan_error: None,
+            disk_scan_dir_missing: false,
+            active_disk_bundle_path: None,
+            disk_load_request_id: 0,
+            disk_loading_label: None,
+            disk_load_worker: Mutex::new(None),
+            pending_ready_disk_bundle: None,
             mesh_obj_path: "rart_bake_out/room.obj".into(),
             materials_csv_path: String::new(),
             extra_elements_path: "rart_bake_out/acoustic_elements.json".into(),
@@ -616,12 +951,14 @@ impl Default for BakerSidecar {
             bake_serial: 0,
             hot_reload_count: 0,
             active_audition: None,
+            pending_open_in_renderer: None,
+            pending_renderer_switch: None,
             audition_target: None,
             audition_rx: Mutex::new(None),
             rx: Mutex::new(None),
             cancel: None,
             join: None,
-            }
+        }
     }
 }
 
@@ -839,9 +1176,28 @@ impl BakerSidecar {
         req.command_line(&bin)
     }
 
+    /// M5：安全解析 Baker 实际输出目录——若 `out_dir` 本身指向一个 `.sabundle` 目录，
+    /// 防御性回退到其父目录，绝不把新烘焙产物嵌套写入既有 `.sabundle` 内部。
+    fn effective_baker_out_dir(&self) -> PathBuf {
+        let clean = crate::import::sanitize_path_input(&self.out_dir);
+        let dir = if clean.is_empty() {
+            PathBuf::from("rart_bake_out")
+        } else {
+            PathBuf::from(&clean)
+        };
+        if has_sabundle_ext(&dir) || is_valid_bundle_dir(&dir) {
+            dir.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("rart_bake_out"))
+        } else {
+            dir
+        }
+    }
+
     /// HUD 命令行预览用的稳定占位输出路径（`<out_dir>/bake_<preset>_<run>.sabundle`）。
     fn preview_out_bundle_path(&self) -> PathBuf {
-        Path::new(self.out_dir.trim())
+        self.effective_baker_out_dir()
             .join(format!("bake_{}_<run>.sabundle", self.preset.cli()))
     }
 
@@ -865,9 +1221,9 @@ impl BakerSidecar {
         req
     }
 
-    /// 本次烘焙将写出的 `.sabundle` 路径（`start()` 与命令预览共用，避免两处不一致）。
+    /// 本次烘焙将写出的 `.sabundle` 路径（`start()` 与命令预览共用，避免两处不一致；M5 防嵌套入已有 `.sabundle`）。
     pub fn out_bundle_path(&self) -> PathBuf {
-        let dir = Path::new(self.out_dir.trim());
+        let dir = self.effective_baker_out_dir();
         let stem = format!("bake_{}", self.preset.cli());
         let first = dir.join(format!("{stem}.sabundle"));
         if std::fs::symlink_metadata(&first).is_err() { return first; }
@@ -881,6 +1237,7 @@ impl BakerSidecar {
     ///
     /// 幂等：若该产物已在待应用队列里（典型场景是质量门禁未通过、正等用户显式试听），
     /// 直接把它提升为"显式试听"，不重读磁盘、不覆盖其它排队项。
+    #[allow(dead_code)]
     pub fn request_audition(&mut self, snapshot_index: usize) -> Result<(), String> {
         let Some(snap) = self.snapshots.get(snapshot_index) else {
             return Err(format!("快照 #{snapshot_index} 不存在"));
@@ -916,6 +1273,7 @@ impl BakerSidecar {
     }
 
     /// 一键在 A / B 之间切换试听（真实切换房间声学，而非仅换曲线）。
+    #[allow(dead_code)]
     pub fn switch_ab_audio(&mut self) -> Result<(), String> {
         if self.snapshots.is_empty() {
             return Err("暂无烘焙快照可切换".into());
@@ -1140,6 +1498,8 @@ impl BakerSidecar {
                         elapsed_ms: c.elapsed_ms,
                         detail: format!("{} tris", c.tri_count),
                     };
+                    // 烘焙成功后自动刷新共享产物目录，确保 Renderer 与 Baker 列表即时同步
+                    self.rescan_artifacts_dir();
                 }
                 BakerEvent::Log(line) => {
                     self.push_sidecar_log(line);
@@ -1255,7 +1615,41 @@ impl BakerSidecar {
         self.pending.pop_front().map(|p| p.prepared)
     }
 
+    /// M3：按规范路径（或精确路径）在本会话快照列表中查找对应下标，免疫快照环淘汰造成的下标漂移。
+    pub fn find_snapshot_index_by_path(&self, path: &Path) -> Option<usize> {
+        let target_canon = std::fs::canonicalize(path).ok();
+        self.snapshots.iter().position(|s| {
+            target_canon
+                .as_ref()
+                .zip(std::fs::canonicalize(&s.bundle_path).ok().as_ref())
+                .map(|(a, b)| a == b)
+                .unwrap_or_else(|| s.bundle_path == path)
+        })
+    }
+
+    /// 计算 Renderer 中下一次「切换 A/B」应切到的快照下标。
+    pub fn next_ab_snapshot_index(&self) -> Option<usize> {
+        if self.snapshots.is_empty() {
+            return None;
+        }
+        match (self.compare_a, self.compare_b) {
+            (Some(ia), Some(ib)) if self.active_audition == Some(ib) => Some(ia),
+            (Some(_ia), Some(ib)) => Some(ib),
+            (_, Some(ib)) => Some(ib),
+            (Some(ia), None) => Some(ia),
+            (None, None) => Some(self.snapshots.len() - 1),
+        }
+    }
+
+    /// M3：计算 Renderer 中下一次「切换 A/B」应切到的快照稳定路径。
+    pub fn next_ab_snapshot_path(&self) -> Option<PathBuf> {
+        self.next_ab_snapshot_index()
+            .and_then(|i| self.snapshots.get(i))
+            .map(|s| s.bundle_path.clone())
+    }
+
     /// GUI 自动换包：只取质量门禁**未拦下**的产物；需显式试听的留在队列里等用户操作。
+    #[allow(dead_code)]
     fn take_auto_pending_hot_bundle(&mut self) -> Option<(PathBuf, HotReloadPrepared)> {
         let idx = self.pending.iter().position(|p| !p.requires_explicit_audition)?;
         self.pending.remove(idx).map(|p| (p.bundle_path, p.prepared))
@@ -1265,6 +1659,7 @@ impl BakerSidecar {
     /// 失败（已回滚或已显式静音降级）必须清除 active 声明，不得继续声称某个快照在试听。
     ///
     /// 返回需要写入 HUD 的 `(t60_s, tri_count)`；失败或缺少 staged 记录时不更新界面。
+    #[allow(dead_code)]
     fn handle_reload_receipt(
         &mut self,
         staged: Option<(PathBuf, [f64; 6], usize)>,
@@ -1302,6 +1697,213 @@ impl BakerSidecar {
         }
     }
 
+    /// 设置 Renderer 扫描的烘焙产物目录并立即重新扫描：
+    /// - 若选择的是单个 `.sabundle` 目录（M5），`artifacts_dir` 保留该单包路径，而 Baker 的 `out_dir` 自动指向其父目录
+    ///   （绝不把后续烘焙写进既有 `.sabundle` 内部）；
+    /// - 若选择的是普通父目录，保持 `out_dir` 与 `artifacts_dir` 同步。
+    pub fn set_artifacts_dir(&mut self, dir: impl Into<String>) {
+        let clean = crate::import::sanitize_path_input(&dir.into());
+        self.artifacts_dir = clean.clone();
+        let p = PathBuf::from(&clean);
+        if has_sabundle_ext(&p) || is_valid_bundle_dir(&p) {
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "rart_bake_out".into());
+            self.out_dir = parent;
+        } else {
+            self.out_dir = clean;
+        }
+        self.rescan_artifacts_dir();
+    }
+
+    /// 设置 Baker 输出目录（M5：若用户误选了 `.sabundle` 目录，自动回退到其父目录；并同步更新 `artifacts_dir` 扫描）。
+    pub fn set_baker_out_dir(&mut self, dir: impl Into<String>) {
+        let clean = crate::import::sanitize_path_input(&dir.into());
+        let p = PathBuf::from(&clean);
+        if has_sabundle_ext(&p) || is_valid_bundle_dir(&p) {
+            let parent = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "rart_bake_out".into());
+            self.out_dir = parent;
+            self.artifacts_dir = clean;
+        } else {
+            self.out_dir = clean.clone();
+            self.artifacts_dir = clean;
+        }
+        self.rescan_artifacts_dir();
+    }
+
+    /// 重新扫描当前 `artifacts_dir` 下的有效 `.sabundle` 产物（轻量只读 `manifest.json`，零卡顿）。
+    pub fn rescan_artifacts_dir(&mut self) {
+        let clean = crate::import::sanitize_path_input(&self.artifacts_dir);
+        self.artifacts_dir = clean.clone();
+        if clean.is_empty() {
+            self.disk_bundles.clear();
+            self.disk_scan_dir_missing = true;
+            self.disk_scan_error = None;
+            self.disk_scan_status = Some("未设置烘焙产物目录 / Artifacts dir not set".into());
+            return;
+        }
+        let dir = PathBuf::from(&clean);
+        if !dir.exists() {
+            self.disk_bundles.clear();
+            self.disk_scan_dir_missing = true;
+            self.disk_scan_error = None;
+            self.disk_scan_status = Some(format!(
+                "目录尚不存在（首次烘焙后自动创建） / Dir not found yet: {clean}"
+            ));
+            return;
+        }
+        self.disk_scan_dir_missing = false;
+        match scan_baker_artifacts_dir(&dir) {
+            Ok(entries) => {
+                let n = entries.len();
+                self.disk_bundles = entries;
+                self.disk_scan_error = None;
+                self.disk_scan_status = Some(if n == 0 {
+                    format!("目录中未发现 .sabundle / No .sabundle found in {clean}")
+                } else {
+                    format!("{n} baked bundle(s) found")
+                });
+            }
+            Err(e) => {
+                self.disk_bundles.clear();
+                self.disk_scan_error = Some(e);
+                self.disk_scan_status = None;
+            }
+        }
+    }
+
+    /// M7：在单条持久化后台工作线程上异步读取并校验磁盘 `.sabundle`（最新槽位覆盖合并，连点零线程风暴）。
+    pub fn request_load_disk_bundle(&mut self, bundle_path: PathBuf, label: String) {
+        self.disk_load_request_id = self.disk_load_request_id.wrapping_add(1);
+        let req_id = self.disk_load_request_id;
+        self.pending_ready_disk_bundle = None;
+        self.disk_loading_label = Some(label.clone());
+        self.error = None;
+
+        let submit_res = match self.disk_load_worker.lock() {
+            Ok(mut guard) => {
+                if guard.is_none() {
+                    match DiskBundleLoadWorker::spawn() {
+                        Ok(w) => {
+                            *guard = Some(w);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+                .map(|()| {
+                    if let Some(w) = guard.as_ref() {
+                        w.submit(DiskBundleLoadJob {
+                            request_id: req_id,
+                            bundle_path,
+                            label,
+                        });
+                    }
+                })
+            }
+            Err(_) => Err("后台产物加载工作线程锁已损坏".into()),
+        };
+        if let Err(e) = submit_res {
+            self.disk_loading_label = None;
+            self.error = Some(e);
+        }
+    }
+
+    /// 取消或丢弃任何进行中/待应用的磁盘 `.sabundle` 加载（进入 Baker 时调用，杜绝污染挂起态）。
+    pub fn cancel_pending_disk_load(&mut self) {
+        self.disk_load_request_id = self.disk_load_request_id.wrapping_add(1);
+        self.disk_loading_label = None;
+        self.pending_ready_disk_bundle = None;
+        if let Ok(guard) = self.disk_load_worker.lock() {
+            if let Some(w) = guard.as_ref() {
+                if let Ok(mut s) = w.slot.0.lock() {
+                    s.pending = None;
+                }
+            }
+        }
+    }
+
+    /// 非阻塞轮询后台磁盘 `.sabundle` 加载结果。
+    ///
+    /// **模式隔离硬约束**：仅当 `in_renderer == true` 时才会暂存就绪产物供 Renderer 应用；
+    /// 若加载期间用户已切到 `AppMode::Baker`，则直接干净丢弃，绝不触发音频或修改挂起会话！
+    pub fn poll_disk_bundle_load(&mut self, in_renderer: bool) {
+        let mut drained: Vec<DiskBundleLoadResult> = Vec::new();
+        let mut disconnected = false;
+        {
+            let Ok(mut guard) = self.disk_load_worker.lock() else {
+                return;
+            };
+            let Some(worker) = guard.as_ref() else {
+                return;
+            };
+            loop {
+                match worker.rx.try_recv() {
+                    Ok(msg) => drained.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                *guard = None;
+            }
+        }
+
+        if disconnected && drained.is_empty() && self.disk_loading_label.is_some() {
+            self.disk_loading_label = None;
+            if in_renderer {
+                self.error = Some("后台加载线程异常退出".into());
+            }
+            return;
+        }
+
+        // 只消费与最新 `disk_load_request_id` 匹配的结果，自动忽略过期连点
+        let Some(msg) = drained
+            .into_iter()
+            .rev()
+            .find(|m| m.request_id == self.disk_load_request_id)
+        else {
+            return;
+        };
+
+        self.disk_loading_label = None;
+        if !in_renderer {
+            // 用户已切入 Baker 离线模式：干净丢弃，绝不唤醒或触碰音频会话
+            self.pending_ready_disk_bundle = None;
+            return;
+        }
+        match msg.result {
+            Ok(prepared) => {
+                self.pending_ready_disk_bundle = Some(ReadyDiskBundle {
+                    bundle_path: msg.bundle_path,
+                    label: msg.label,
+                    prepared,
+                });
+                self.error = None;
+            }
+            Err(e) => {
+                self.pending_ready_disk_bundle = None;
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// 取走已在后台完成校验与预热的磁盘 `.sabundle`（由 Renderer 的 `renderer_ab_audition_system` 消费）。
+    pub fn take_ready_disk_bundle(&mut self) -> Option<ReadyDiskBundle> {
+        self.pending_ready_disk_bundle.take()
+    }
+
     /// A/B 对比（返回 `None` 表示快照不足）。
     pub fn comparison(&self) -> Option<AbComparison> {
         let a = self.compare_a.and_then(|i| self.snapshots.get(i))?;
@@ -1310,37 +1912,15 @@ impl BakerSidecar {
     }
 }
 
-/// 侧车主线程轮询系统：拉取进度 → 取走新产物 → 预处理 → 提交 `AudioBridge` 热重载。
+/// 侧车主线程轮询系统（无条件运行）：
+/// - 拉取后台 `rart-baker` 进度、日志并保存已完成 `BakeSnapshot`（绝不自动启动音频）；
+/// - 轮询后台磁盘 `.sabundle` 异步加载（仅在 `AppMode::Renderer` 下交付就绪产物，Baker 下干净丢弃）。
 pub fn baker_sidecar_system(
+    mode: Res<State<crate::ui::AppMode>>,
     mut sidecar: ResMut<BakerSidecar>,
-    mut hud: ResMut<crate::ui::HudState>,
-    mut audio: bevy::ecs::system::NonSendMut<crate::audio::AudioBridge>,
 ) {
     sidecar.poll();
-    if let Some(result) = audio.take_reload_result() {
-        let staged = sidecar.staged.take();
-        if let Some((bands, triangles)) = sidecar.handle_reload_receipt(staged, result) {
-            hud.t60_summary = bands;
-            hud.room_triangles = triangles;
-        }
-    }
-    if !audio.hot_reload_active() && sidecar.staged.is_none() {
-        // 只自动应用质量门禁未拦下的产物；需显式试听的留在队列里等用户点「试听」。
-        if let Some((path, prepared)) = sidecar.take_auto_pending_hot_bundle() {
-            let staged = (path, prepared.t60_s, prepared.tri_count);
-            match audio.stage_hot_reload(prepared) {
-                Ok(()) => {
-                    sidecar.staged = Some(staged);
-                    sidecar.status = Some("等待音频会话切换".into());
-                }
-                Err(e) => {
-                    // 拒绝换包：本次产物未进入音频路径，界面不得显示为已应用。
-                    sidecar.active_audition = None;
-                    sidecar.error = Some(format!("热重载被拒绝: {e}"));
-                }
-            }
-        }
-    }
+    sidecar.poll_disk_bundle_load(*mode.get() == crate::ui::AppMode::Renderer);
 }
 
 #[cfg(test)]
@@ -2050,5 +2630,215 @@ mod tests {
         );
         drop(tx);
         assert!(wait_thread_done(&rx, Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn scan_baker_artifacts_dir_handles_parent_direct_and_missing_dirs() {
+        let root = sidecar_test_dir("scan_artifacts");
+
+        // 1. 有效产物 A（depth 1）+ 有效产物 B（depth 2）+ 无效子目录（缺 patches.bin）+ 隐藏目录 .git
+        let valid_a = root.join("hall_a.sabundle");
+        std::fs::create_dir_all(&valid_a).unwrap();
+        std::fs::write(
+            valid_a.join("manifest.json"),
+            r#"{"room_name":"Concert Hall A","num_triangles":1234}"#,
+        )
+        .unwrap();
+        std::fs::write(valid_a.join("patches.bin"), b"BIN").unwrap();
+
+        let nested_parent = root.join("project_b");
+        let valid_b = nested_parent.join("studio_b.sabundle");
+        std::fs::create_dir_all(&valid_b).unwrap();
+        std::fs::write(
+            valid_b.join("manifest.json"),
+            r#"{"name":"Studio B","geometry":{"num_triangles":567}}"#,
+        )
+        .unwrap();
+        std::fs::write(valid_b.join("patches.bin"), b"BIN").unwrap();
+
+        let invalid = root.join("incomplete.sabundle");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::fs::write(invalid.join("manifest.json"), r#"{"name":"Broken"}"#).unwrap();
+
+        let hidden = root.join(".git").join("fake.sabundle");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("manifest.json"), r#"{"name":"Hidden"}"#).unwrap();
+        std::fs::write(hidden.join("patches.bin"), b"BIN").unwrap();
+
+        // 父目录扫描：应精确找到 2 个有效产物，忽略不完整目录与隐藏目录（支持带引号输入）
+        let quoted_root = PathBuf::from(format!("\"{}\"", root.display()));
+        let entries = scan_baker_artifacts_dir(&quoted_root).expect("父目录扫描应成功");
+        assert_eq!(entries.len(), 2, "应只发现 2 个有效 .sabundle: {entries:?}");
+        let names: Vec<&str> = entries.iter().map(|e| e.display_name()).collect();
+        assert!(names.contains(&"Concert Hall A"), "{names:?}");
+        assert!(names.contains(&"Studio B"), "{names:?}");
+        let a_entry = entries.iter().find(|e| e.name == "hall_a.sabundle").unwrap();
+        assert_eq!(a_entry.num_triangles, Some(1234));
+        let b_entry = entries.iter().find(|e| e.name == "studio_b.sabundle").unwrap();
+        assert_eq!(b_entry.num_triangles, Some(567));
+
+        // 2. 直接选择某个 .sabundle 目录：智能返回该单个条目
+        let direct = scan_baker_artifacts_dir(&valid_a).expect("直接选择 .sabundle 应成功");
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].display_name(), "Concert Hall A");
+        assert_eq!(direct[0].num_triangles, Some(1234));
+
+        // 3. 缺失目录：不崩溃，返回空列表；BakerSidecar::rescan_artifacts_dir 给出明确提示
+        let missing = root.join("does_not_exist_yet");
+        let empty = scan_baker_artifacts_dir(&missing).expect("缺失目录不得报错崩溃");
+        assert!(empty.is_empty());
+        let mut sidecar = BakerSidecar::default();
+        sidecar.set_artifacts_dir(missing.to_string_lossy());
+        assert!(sidecar.disk_bundles.is_empty());
+        assert!(sidecar.disk_scan_dir_missing);
+        assert!(sidecar.disk_scan_status.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_bundle_load_completed_in_baker_is_discarded_without_mutating_state() {
+        let Some(path) = fixture_bundle_path() else { return };
+        let Some(prepared) = fixture_prepared(&path) else { return };
+        let mut sidecar = BakerSidecar::default();
+        sidecar.disk_load_request_id = 7;
+        sidecar.disk_loading_label = Some("room.sabundle".into());
+        let (tx, rx) = mpsc::channel();
+        let dummy_slot = Arc::new((Mutex::new(DiskBundleLoadSlot::default()), Condvar::new()));
+        if let Ok(mut guard) = sidecar.disk_load_worker.lock() {
+            *guard = Some(DiskBundleLoadWorker {
+                slot: dummy_slot,
+                rx,
+            });
+        }
+        tx.send(DiskBundleLoadResult {
+            request_id: 7,
+            bundle_path: path.clone(),
+            label: "room.sabundle".into(),
+            result: Ok(prepared),
+        })
+        .unwrap();
+
+        // 在 Baker 模式（in_renderer = false）下完成加载：必须干净丢弃，不留下 pending_ready_disk_bundle
+        sidecar.poll_disk_bundle_load(false);
+        assert!(sidecar.disk_loading_label.is_none());
+        assert!(
+            sidecar.take_ready_disk_bundle().is_none(),
+            "Baker 模式下完成的磁盘产物加载绝不得进入待应用队列"
+        );
+    }
+
+    /// [M3] `RendererBundleSwitch::SnapshotPath` 使用稳定产物路径，在快照环淘汰旧下标时
+    /// 绝不因为下标左移而错载成另一份快照。
+    #[test]
+    fn m3_snapshot_path_switch_survives_ring_eviction_without_wrong_index() {
+        let mut sidecar = BakerSidecar::default();
+        for i in 0..4 {
+            sidecar
+                .snapshots
+                .push(fixture_snapshot(Path::new(&format!("snap_{i}.sabundle"))));
+        }
+        // 在下标 2 排队切换 snap_2.sabundle
+        let queued = RendererBundleSwitch::SnapshotPath(PathBuf::from("snap_2.sabundle"));
+        sidecar.pending_renderer_switch = Some(queued);
+
+        // 模拟又有 2 份新烘焙完成，触发 MAX_BAKE_SNAPSHOTS=4 环形淘汰（snap_0、snap_1 出队，snap_2 左移至下标 0）
+        for i in 4..6 {
+            sidecar
+                .snapshots
+                .push(fixture_snapshot(Path::new(&format!("snap_{i}.sabundle"))));
+            if sidecar.snapshots.len() > MAX_BAKE_SNAPSHOTS {
+                sidecar.snapshots.remove(0);
+            }
+        }
+        assert_eq!(sidecar.snapshots.len(), MAX_BAKE_SNAPSHOTS);
+        assert_eq!(sidecar.snapshots[2].bundle_path, PathBuf::from("snap_4.sabundle"));
+
+        // 消费排队请求：必须解析回 snap_2.sabundle（新下标 0），绝不会错载下标 2 的 snap_4.sabundle
+        match sidecar.pending_renderer_switch.take().unwrap() {
+            RendererBundleSwitch::SnapshotPath(p) => {
+                assert_eq!(p, PathBuf::from("snap_2.sabundle"));
+                assert_eq!(
+                    sidecar.find_snapshot_index_by_path(&p),
+                    Some(0),
+                    "淘汰后 snap_2 应精确解析到新下标 0 而非旧下标 2"
+                );
+            }
+            other => panic!("unexpected switch variant: {other:?}"),
+        }
+
+        // 若 snap_2 也进一步被淘汰出环，按路径查找返回 None 而路径本身依然明确无歧义
+        sidecar
+            .snapshots
+            .push(fixture_snapshot(Path::new("snap_6.sabundle")));
+        sidecar.snapshots.remove(0);
+        assert_eq!(
+            sidecar.find_snapshot_index_by_path(Path::new("snap_2.sabundle")),
+            None
+        );
+    }
+
+    /// [M4 + M5] 直接选择 `.sabundle` 时绝不把 Baker `out_dir` 设入 `.sabundle` 内部；
+    /// 且 `scan_baker_artifacts_dir` 忽略非 `.sabundle` 子目录与目录符号链接。
+    #[test]
+    fn m4_m5_direct_sabundle_decouples_out_dir_and_scanner_ignores_non_sabundle_and_symlinks() {
+        let root = sidecar_test_dir("m4_m5_artifacts");
+
+        let valid = root.join("hall.sabundle");
+        std::fs::create_dir_all(&valid).unwrap();
+        std::fs::write(valid.join("manifest.json"), r#"{"room_name":"Hall"}"#).unwrap();
+        std::fs::write(valid.join("patches.bin"), b"BIN").unwrap();
+
+        // 非 `.sabundle` 扩展名的子目录即便同时含 manifest.json 与 patches.bin 也必须被 M4 忽略
+        let non_ext = root.join("plain_folder_not_bundle");
+        std::fs::create_dir_all(&non_ext).unwrap();
+        std::fs::write(non_ext.join("manifest.json"), r#"{"room_name":"Imposter"}"#).unwrap();
+        std::fs::write(non_ext.join("patches.bin"), b"BIN").unwrap();
+
+        // 尽力创建一个目录符号链接（若当前 Windows 权限允许）：扫描器绝不跟随或重复计入
+        let symlink_path = root.join("linked_hall.sabundle");
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&valid, &symlink_path);
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&valid, &symlink_path);
+
+        // M4 验证：仅返回唯一真实的 `hall.sabundle`
+        let scanned = scan_baker_artifacts_dir(&root).expect("扫描父目录应成功");
+        assert_eq!(
+            scanned.len(),
+            1,
+            "必须忽略非 .sabundle 子目录与符号链接，只发现 1 个真实产物: {scanned:?}"
+        );
+        assert_eq!(scanned[0].name, "hall.sabundle");
+
+        // M5 验证 1：直接选择 `hall.sabundle` 作为 artifacts_dir 时，out_dir 自动回退到其父目录
+        let mut sidecar = BakerSidecar::default();
+        sidecar.set_artifacts_dir(valid.to_string_lossy());
+        assert_eq!(PathBuf::from(&sidecar.artifacts_dir), valid);
+        assert_eq!(
+            PathBuf::from(&sidecar.out_dir),
+            root,
+            "直接选择 .sabundle 时 Baker out_dir 必须指向父目录而非 .sabundle 内部"
+        );
+        assert_eq!(sidecar.disk_bundles.len(), 1);
+        let out_path = sidecar.out_bundle_path();
+        assert_eq!(
+            out_path.parent(),
+            Some(root.as_path()),
+            "新烘焙输出路径绝不能嵌套进已有 .sabundle: {}",
+            out_path.display()
+        );
+
+        // M5 验证 2：即便强行把 out_dir 写成一个 `.sabundle`，out_bundle_path() 仍防御性写到其父目录
+        sidecar.out_dir = valid.to_string_lossy().into_owned();
+        let defensive_out = sidecar.out_bundle_path();
+        assert_eq!(
+            defensive_out.parent(),
+            Some(root.as_path()),
+            "out_bundle_path 防御校验必须阻止把新产物写进 .sabundle 内部: {}",
+            defensive_out.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

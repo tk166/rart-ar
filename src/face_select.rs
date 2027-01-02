@@ -1056,6 +1056,11 @@ pub struct FacePainterState {
     /// 最近一次操作的耗时（ms，Gate 1 性能自检显示）。
     pub last_op_ms: f64,
     pub revision: u64,
+    /// **选区代数**：`selection` 每次变化（选择/清空/撤销/重做/换网格）自增。
+    ///
+    /// 3D 高亮网格与轮廓线只在代数变化时重建，逐帧 O(1) 早退 —— 这是
+    /// 「点击 L1 分组后立刻在 3D 里看到面高亮」的低代价前提。
+    pub selection_revision: u64,
     /// 载入的 mesh 预检报告（HUD 复用）。
     pub preflight: Option<MeshPreflightReport>,
 }
@@ -1090,6 +1095,7 @@ impl Default for FacePainterState {
             marquee_current_px: None,
             last_op_ms: 0.0,
             revision: 1,
+            selection_revision: 1,
             preflight: None,
         }
     }
@@ -1115,11 +1121,82 @@ impl FacePainterState {
         self.vertices = vertices;
         self.triangles = triangles;
         self.selection.clear();
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.preflight = preflight;
         self.qc_dirty = true;
         self.revision += 1;
+        self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.status = Some(self.topology.summary(false));
+    }
+
+    /// 接管**后台导入线程已建好的**选择拓扑（主线程零几何重算，杜绝导入卡顿）。
+    ///
+    /// 与 [`Self::load_mesh`] 的区别：不重新构建邻接表 / 并查集 / 法向 / 面积，
+    /// 只是一次 move 赋值。导入路径必须走这里，否则大房间（10 万面）光建拓扑就会
+    /// 卡住 UI 线程数百毫秒 —— 这正是 Hands-on 测试里「第二次导入后界面卡死」的元凶。
+    ///
+    /// 同时**清空**陈旧选区、伪彩 QC 与撤销/重做栈：旧网格的三角形索引对新网格毫无意义。
+    pub fn load_prebuilt_mesh(
+        &mut self,
+        topology: MeshSelectionTopology,
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[usize; 3]>,
+        groups: Vec<FaceGroupStat>,
+        preflight: Option<MeshPreflightReport>,
+    ) {
+        self.topology = topology;
+        self.vertices = vertices;
+        self.triangles = triangles;
+        self.groups = groups;
+        self.slots = vec![None; self.triangles.len()];
+        self.palette.clear();
+        self.selection.clear();
+        self.marquee_start_px = None;
+        self.marquee_current_px = None;
+        self.last_brush_px = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.qc_view = false;
+        self.qc_dirty = true;
+        self.preflight = preflight;
+        self.revision = self.revision.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.status = Some(self.topology.summary(false));
+    }
+
+    /// 单位（mm/cm/m）或轴向（Y-up/Z-up）重标定后的**无损几何更新**：
+    /// 仅更新顶点坐标、重建法向/形心/面积/包围盒拓扑并重算 L1 分组面积，
+    /// **100% 保留已刷面材质（`slots`/`palette`）、当前选区与撤销/重做栈**！
+    pub fn update_transformed_geometry(
+        &mut self,
+        positions: Vec<[f64; 3]>,
+        preflight: Option<MeshPreflightReport>,
+    ) {
+        let t0 = std::time::Instant::now();
+        let mat_of_tri = self.topology.material_of_tri.clone();
+        self.vertices = positions;
+        self.topology = if mat_of_tri.len() == self.triangles.len() {
+            MeshSelectionTopology::build_with_materials(
+                &self.vertices,
+                &self.triangles,
+                &mat_of_tri,
+            )
+        } else {
+            MeshSelectionTopology::build(&self.vertices, &self.triangles)
+        };
+        for g in &mut self.groups {
+            g.area_m2 = g
+                .triangles
+                .iter()
+                .filter_map(|&ti| self.topology.areas.get(ti as usize).copied())
+                .sum();
+        }
+        self.preflight = preflight;
+        self.qc_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(self.topology.summary(false));
     }
@@ -1220,6 +1297,7 @@ impl FacePainterState {
     }
 
     /// 替换 L1 分组列表（导入模型时按 OBJ/glTF 的 `g`/`o`/primitive 分组）。
+    #[allow(dead_code)] // 导入路径统一走 `load_prebuilt_mesh`（分组随拓扑一起接管）；保留给单测与外部工具
     pub fn set_groups(&mut self, groups: Vec<FaceGroupStat>) {
         self.groups = groups;
     }
@@ -1230,6 +1308,7 @@ impl FacePainterState {
             return 0;
         };
         self.selection = g.triangles.clone();
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.status = Some(format!(
             "L1 分组「{}」: {} 面 / {:.2} m²",
             g.name,
@@ -1237,6 +1316,21 @@ impl FacePainterState {
             g.area_m2
         ));
         self.selection.len()
+    }
+
+    /// 清空当前选区（`Esc` / 切换房间 / 模式互斥时调用）。
+    ///
+    /// 返回清空前是否有选区；`selection_revision` 只在**真正变化**时自增，
+    /// 因此反复清空不会白建一次 3D 高亮网格。
+    pub fn clear_selection(&mut self) -> bool {
+        self.marquee_start_px = None;
+        self.marquee_current_px = None;
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.selection.clear();
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        true
     }
 
     /// 当前逐三角形材质覆写（用于 `rart_project.json` 持久化）。
@@ -1373,6 +1467,8 @@ impl FacePainterState {
             return false;
         };
         self.redo_stack.push(self.overrides());
+        // 材质回滚 ⇒ 选区高亮必须重建（缩略语义：撤销也算一次「选区状态变化」）。
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         // 撤销栈内的快照必然是对当前网格有效的，理论上不会失败；失败则保留当前状态并提示
         match self.restore_snapshot(&prev) {
             Ok(_) => self.status = Some("撤销 (Ctrl+Z)".into()),
@@ -1387,6 +1483,8 @@ impl FacePainterState {
             return false;
         };
         self.undo_stack.push(self.overrides());
+        // 同 `undo`：重做同样需要刷新 3D 当面高亮。
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         match self.restore_snapshot(&next) {
             Ok(_) => self.status = Some("重做 (Ctrl+Y)".into()),
             Err(e) => self.status = Some(format!("重做失败（保留当前状态）: {e}")),
@@ -1448,6 +1546,7 @@ impl FacePainterState {
     /// L5：全选未分配材质的面。
     pub fn select_unassigned(&mut self) -> usize {
         self.selection = self.topology.select_unassigned(&self.slots);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.status = Some(format!("选中 {} 个未分配面", self.selection.len()));
         self.selection.len()
     }
@@ -1455,6 +1554,7 @@ impl FacePainterState {
     /// L5：按法向分类筛选（地面/天花/墙面）。
     pub fn select_class(&mut self, class: SurfaceNormalClass) -> usize {
         self.selection = self.topology.select_by_normal_class(class);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.status = Some(format!("选中 {} 个{}面", self.selection.len(), class.label(true)));
         self.selection.len()
     }
@@ -1489,6 +1589,7 @@ impl FacePainterState {
         self.selection = self
             .topology
             .coplanar_bfs(seed, self.dihedral_deg as f64, filter.as_deref());
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(format!(
             "L2 共面洪泛: {} 面（{:.1}° 阈值，{:.3} ms）",
@@ -1503,6 +1604,7 @@ impl FacePainterState {
     pub fn select_component(&mut self, seed: u32) -> usize {
         let t0 = std::time::Instant::now();
         self.selection = self.topology.connected_component(seed);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(format!(
             "L3 连通分量: {} 面（{:.3} ms）",
@@ -1537,6 +1639,7 @@ impl FacePainterState {
         } else {
             self.selection = hit;
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_brush_px = Some(center_px);
         self.status = Some(format!(
@@ -1568,6 +1671,7 @@ impl FacePainterState {
         } else {
             self.selection = hit;
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.marquee_start_px = None;
         self.marquee_current_px = None;
@@ -1624,8 +1728,243 @@ pub fn preset_index(preset: AcousticPreset) -> u8 {
 #[derive(Component)]
 pub struct FaceQcOverlay;
 
-/// 面选择高亮 gizmo 每帧上限（避免超大选区拖垮绘制）。
-const MAX_HIGHLIGHT_TRIS: usize = 1200;
+/// 选中面**半透明面覆盖**实体标记（3D 里一眼看清「哪些面被选中」）。
+#[derive(Component)]
+pub struct FaceSelectionSurfaceOverlay;
+
+/// 面选择高亮每帧上限（避免超大选区拖垮绘制）。
+pub const MAX_HIGHLIGHT_TRIS: usize = 8_000;
+
+/// 选中面半透明覆盖层沿**朝房间内部**法向的抬升量（m）。
+///
+/// 数值关系是刻意设计的，三层叠加**零 Z-fighting**：
+/// 房间壳体 `0` < 伪彩 QC 热力图 [`QC_OVERLAY_OFFSET_M`] `0.0025` < 选中面填充 `0.0045`
+/// < 选区内部棱线 `0.0055` < 选区外轮廓亮边 `0.0065`。
+pub const FACE_SELECT_SURFACE_OFFSET_M: f64 = 0.0045;
+/// 选区内侧（相邻 >=2 个选中面）棱线抬升量（m）。
+pub const FACE_SELECT_INTERIOR_OFFSET_M: f64 = 0.0055;
+/// 选区外轮廓（只被 1 个选中面引用）亮边抬升量（m）。
+pub const FACE_SELECT_BOUNDARY_OFFSET_M: f64 = 0.0065;
+/// 选区外轮廓亮边颜色（鲜亮琥珀黄，屏幕上一眼跳出）。
+pub const FACE_SELECT_BOUNDARY_COLOR: Color = Color::srgba(1.0, 0.90, 0.18, 1.0);
+/// 选区内部棱线颜色（柔和青，弱于外轮廓）。
+pub const FACE_SELECT_INTERIOR_COLOR: Color = Color::srgba(0.20, 0.95, 1.0, 0.45);
+/// 选中面半透明填充基色（与 `sync_face_selection_mesh_system` 的材质一致）。
+pub const FACE_SELECT_FILL_COLOR: [f32; 4] = [0.10, 0.85, 1.0, 0.36];
+
+/// 逐三角形「朝房间内部」的单位法向。
+///
+/// 符号逻辑与 `sync_face_qc_view_system` **完全一致**：取三角形自身法向，若它背离房间
+/// 包围盒中心则整体取反。所有叠加层（伪彩、选中填充、选区棱线）都用这同一个方向抬升，
+/// 因此贴面永不共面 Z-fighting。
+pub fn inward_unit_normal(topology: &MeshSelectionTopology, ti: usize) -> [f64; 3] {
+    let n = topology
+        .normals
+        .get(ti)
+        .copied()
+        .unwrap_or([0.0, 0.0, 1.0]);
+    let centroid = topology.centroids.get(ti).copied().unwrap_or([0.0; 3]);
+    let bbox_center = [
+        0.5 * (topology.bbox_min[0] + topology.bbox_max[0]),
+        0.5 * (topology.bbox_min[1] + topology.bbox_max[1]),
+        0.5 * (topology.bbox_min[2] + topology.bbox_max[2]),
+    ];
+    let to_center = [
+        bbox_center[0] - centroid[0],
+        bbox_center[1] - centroid[1],
+        bbox_center[2] - centroid[2],
+    ];
+    let facing = n[0] * to_center[0] + n[1] * to_center[1] + n[2] * to_center[2];
+    let sign = if facing >= 0.0 { 1.0 } else { -1.0 };
+    let unit = [n[0] * sign, n[1] * sign, n[2] * sign];
+    let len = (unit[0] * unit[0] + unit[1] * unit[1] + unit[2] * unit[2]).sqrt();
+    if len.is_finite() && len > 1e-12 {
+        [unit[0] / len, unit[1] / len, unit[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// 受抬升后的选中面填充几何（flat-shaded，每面 3 个独立顶点）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FaceSelectionSurfaceGeometry {
+    /// Bevy 空间位置（每三角形 3 个顶点，已沿朝内法向抬升 `offset_m`）。
+    pub positions: Vec<[f32; 3]>,
+    /// Bevy 空间平直法向（unlit 渲染也会写入，保持网格完整）。
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    /// 实际参与的三角形数（`<= MAX_HIGHLIGHT_TRIS`）。
+    pub tri_count: usize,
+}
+
+impl FaceSelectionSurfaceGeometry {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tri_count == 0
+    }
+}
+
+/// 构建选中面半透明填充网格（沿朝内法向抬升 `offset_m`）。
+///
+/// 所有输出顶点、法向必须有限（无 `NaN` / `inf`）：几何来自房间壳体，理论上有界，
+/// 但这里仍逐分量过滤，保证坏数据不会把整个 3D 高亮拖成一片空白。
+pub fn build_face_selection_surface_geometry(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    topology: &MeshSelectionTopology,
+    selection: &[u32],
+    offset_m: f64,
+) -> FaceSelectionSurfaceGeometry {
+    let mut out = FaceSelectionSurfaceGeometry::default();
+    for &ti in selection.iter().take(MAX_HIGHLIGHT_TRIS) {
+        let Some(t) = triangles.get(ti as usize) else {
+            continue;
+        };
+        let (Some(&p0), Some(&p1), Some(&p2)) =
+            (vertices.get(t[0]), vertices.get(t[1]), vertices.get(t[2]))
+        else {
+            continue;
+        };
+        let n = inward_unit_normal(topology, ti as usize);
+        let o = [n[0] * offset_m, n[1] * offset_m, n[2] * offset_m];
+        let lifted = [
+            [p0[0] + o[0], p0[1] + o[1], p0[2] + o[2]],
+            [p1[0] + o[0], p1[1] + o[1], p1[2] + o[2]],
+            [p2[0] + o[0], p2[1] + o[1], p2[2] + o[2]],
+        ];
+        if lifted
+            .iter()
+            .any(|p| p.iter().any(|c| !c.is_finite()))
+            || n.iter().any(|c| !c.is_finite())
+        {
+            continue;
+        }
+        // 朝向房间内部的法向在 Bevy 空间里可直接作为顶点法向（同一 SO(3) 旋转）。
+        let n_bevy = rart_to_bevy_vec3(n);
+        let base = out.positions.len() as u32;
+        for p in lifted {
+            let b = rart_to_bevy_vec3(p);
+            out.positions.push([b.x, b.y, b.z]);
+            out.normals.push([n_bevy.x, n_bevy.y, n_bevy.z]);
+        }
+        out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        out.tri_count += 1;
+    }
+    out
+}
+
+/// 一条已抬升的选区棱线（RART 空间）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceSelectionEdge {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
+}
+
+/// 选区棱线拆分结果：外轮廓 vs 内部。
+#[derive(Debug, Clone, Default)]
+pub struct FaceSelectionEdges {
+    /// 只被 **1** 个选中三角形引用的边 = 选区外轮廓（亮点）。
+    pub boundary: Vec<FaceSelectionEdge>,
+    /// 被 **>= 2** 个选中三角形共享的边 = 选区内部（暗青）。
+    pub interior: Vec<FaceSelectionEdge>,
+}
+
+/// 计算选区外轮廓边与内部边，并按各自抬升量沿朝内法向抬升。
+///
+/// 边的判据是无向顶点对 `(min_idx, max_idx)` 在选中三角形集合里出现的次数：
+/// `1` => 轮廓，`>= 2` => 内部。抬升方向取引用该边的三角形朝内法向**均值**
+/// （轮廓边只有 1 个贡献者，内部边 2 个），因此折角处也不会陷进壳体。
+pub fn build_face_selection_edges(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    topology: &MeshSelectionTopology,
+    selection: &[u32],
+) -> FaceSelectionEdges {
+    // (min, max) -> (出现次数, 抬升向量和)
+    let mut acc: HashMap<(u32, u32), (u32, [f64; 3])> = HashMap::new();
+    for &ti in selection.iter().take(MAX_HIGHLIGHT_TRIS) {
+        let Some(t) = triangles.get(ti as usize) else {
+            continue;
+        };
+        if t.iter().any(|&v| v >= vertices.len()) {
+            continue;
+        }
+        let n = inward_unit_normal(topology, ti as usize);
+        let dir = [
+            n[0] * FACE_SELECT_BOUNDARY_OFFSET_M,
+            n[1] * FACE_SELECT_BOUNDARY_OFFSET_M,
+            n[2] * FACE_SELECT_BOUNDARY_OFFSET_M,
+        ];
+        for k in 0..3 {
+            let (i, j) = (t[k] as u32, t[(k + 1) % 3] as u32);
+            if i == j {
+                continue;
+            }
+            let key = if i < j { (i, j) } else { (j, i) };
+            let e = acc.entry(key).or_insert((0, [0.0; 3]));
+            e.0 += 1;
+            e.1[0] += dir[0];
+            e.1[1] += dir[1];
+            e.1[2] += dir[2];
+        }
+    }
+    let mut out = FaceSelectionEdges::default();
+    for ((i, j), (count, sum)) in acc {
+        let (Some(&pa), Some(&pb)) = (vertices.get(i as usize), vertices.get(j as usize)) else {
+            continue;
+        };
+        let offset_m = if count <= 1 {
+            FACE_SELECT_BOUNDARY_OFFSET_M
+        } else {
+            FACE_SELECT_INTERIOR_OFFSET_M
+        };
+        let mean = [
+            sum[0] / count as f64,
+            sum[1] / count as f64,
+            sum[2] / count as f64,
+        ];
+        let len = (mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]).sqrt();
+        let o = if len.is_finite() && len > 1e-12 {
+            [
+                mean[0] / len * offset_m,
+                mean[1] / len * offset_m,
+                mean[2] / len * offset_m,
+            ]
+        } else {
+            [0.0, 0.0, offset_m]
+        };
+        let edge = FaceSelectionEdge {
+            a: [pa[0] + o[0], pa[1] + o[1], pa[2] + o[2]],
+            b: [pb[0] + o[0], pb[1] + o[1], pb[2] + o[2]],
+        };
+        if count <= 1 {
+            out.boundary.push(edge);
+        } else {
+            out.interior.push(edge);
+        }
+    }
+    // HashMap 迭代顺序不稳定：固定排序让单测可复现。
+    let key = |e: &FaceSelectionEdge| (e.a[0], e.a[1], e.a[2], e.b[0], e.b[1], e.b[2]);
+    out.boundary.sort_by(|x, y| {
+        let (a, b) = (key(x), key(y));
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
+            .then(a.4.total_cmp(&b.4))
+            .then(a.5.total_cmp(&b.5))
+    });
+    out.interior.sort_by(|x, y| {
+        let (a, b) = (key(x), key(y));
+        a.0.total_cmp(&b.0)
+            .then(a.1.total_cmp(&b.1))
+            .then(a.2.total_cmp(&b.2))
+            .then(a.3.total_cmp(&b.3))
+            .then(a.4.total_cmp(&b.4))
+            .then(a.5.total_cmp(&b.5))
+    });
+    out
+}
 
 /// 读取当前活动 3D 相机的相位投影器（SBS 模式取该视口的一半）。
 fn active_projector(
@@ -1637,6 +1976,11 @@ fn active_projector(
     };
     let cursor = window.cursor_position()?;
     for (camera, transform) in cameras.iter() {
+        // P3-UX 修复：SBS 双目模式下未激活的另一只眼相机绝不可参与拾取/投影
+        // （否则射线原点落在被隐藏的眼睛上，屏幕笔刷与点选会整体偏移半屏）。
+        if !camera.is_active {
+            continue;
+        }
         let Some(rect) = camera.logical_viewport_rect() else {
             continue;
         };
@@ -1716,9 +2060,8 @@ pub fn face_select_input_system(
         state.redo();
     }
     if keys.just_pressed(KeyCode::Escape) {
-        state.selection.clear();
-        state.marquee_start_px = None;
-        state.marquee_current_px = None;
+        // 统一走 `clear_selection()`：同时重置 marquee 状态并递增 `selection_revision`。
+        state.clear_selection();
     }
 
     // 指针在 HUD 上：不投影、不拾取、不绘制（避免点击面板时误改材质）
@@ -1733,7 +2076,8 @@ pub fn face_select_input_system(
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let front_pred = |p: [f64; 3]| -> bool {
         // 前向遮挡剔除：从相机向面形心做 ray cast，命中的首个面需在该形心附近
-        let eye = match cameras.iter().next() {
+        // P3-UX 修复：必须取**激活**的 3D 相机（SBS 未激活眼会给出错误视点）。
+        let eye = match cameras.iter().find(|(c, _)| c.is_active) {
             Some((_, t)) => t.translation(),
             None => return true,
         };
@@ -1828,6 +2172,10 @@ fn pick_triangle(
     let window = windows.single().ok()?;
     let cursor = window.cursor_position()?;
     for (camera, transform) in cameras.iter() {
+        // P3-UX 修复：绝不能从 SBS 未激活的另一只眼相机反投影（会错位半屏）。
+        if !camera.is_active {
+            continue;
+        }
         let Some(rect) = camera.logical_viewport_rect() else {
             continue;
         };
@@ -1858,36 +2206,55 @@ fn pick_triangle(
 pub fn face_selection_overlay_system(
     mut gizmos: Gizmos,
     state: Res<FacePainterState>,
+    hud: Res<crate::ui::HudState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    // [MEDIUM-5] 选区棱线只在 `selection_revision` 变化时重算：
+    // `build_face_selection_edges` 每次都要建 HashMap + 双路排序，60–120 fps 下逐帧跑
+    // 就是纯浪费（10k 面选区约 30k 条边）。缓存后每帧只有 O(1) 命中判断。
+    mut cached: Local<Option<(u64, FaceSelectionEdges)>>,
 ) {
-    if !state.enabled {
+    // P3-UX：高亮不再被 `state.enabled` 门控！只要在 Baker 工作区且有选区，
+    // 点任意 L1 分组按钮即立刻在 3D 里看到该组面的亮黄外轮廓。
+    if !hud.is_baker() || state.selection.is_empty() {
+        *cached = None;
         return;
     }
-    let color = Color::srgba(0.10, 0.95, 1.0, 0.95);
-    for &ti in state.selection.iter().take(MAX_HIGHLIGHT_TRIS) {
-        let Some(t) = state.triangles.get(ti as usize) else {
-            continue;
-        };
-        let (Some(&p0), Some(&p1), Some(&p2)) = (
-            state.vertices.get(t[0]),
-            state.vertices.get(t[1]),
-            state.vertices.get(t[2]),
-        ) else {
-            continue;
-        };
-        let (a, b, c) = (
-            rart_to_bevy_vec3(p0),
-            rart_to_bevy_vec3(p1),
-            rart_to_bevy_vec3(p2),
-        );
-        gizmos.line(a, b, color);
-        gizmos.line(b, c, color);
-        gizmos.line(c, a, color);
+
+    // 外轮廓（只被 1 个选中面引用的边）与内部共享边（>= 2 个选中面）分开绘制：
+    // 轮廓亮黄抬升 6.5 mm、内部暗青抬升 5.5 mm，始终压在 4.5 mm 的半透明填充之上。
+    if cached.as_ref().map(|(rev, _)| *rev) != Some(state.selection_revision) {
+        *cached = Some((
+            state.selection_revision,
+            build_face_selection_edges(
+                &state.vertices,
+                &state.triangles,
+                &state.topology,
+                &state.selection,
+            ),
+        ));
     }
+    let Some((_, edges)) = cached.as_ref() else {
+        return;
+    };
+    for e in &edges.interior {
+        gizmos.line(
+            rart_to_bevy_vec3(e.a),
+            rart_to_bevy_vec3(e.b),
+            FACE_SELECT_INTERIOR_COLOR,
+        );
+    }
+    for e in &edges.boundary {
+        gizmos.line(
+            rart_to_bevy_vec3(e.a),
+            rart_to_bevy_vec3(e.b),
+            FACE_SELECT_BOUNDARY_COLOR,
+        );
+    }
+
     // marquee 矩形（屏幕坐标 → 世界：直接绘制在相机前方固定距离的平面上）
     if let (Some(a), Some(b)) = (state.marquee_start_px, state.marquee_current_px) {
-        if let Some((camera, transform)) = cameras.iter().next() {
+        if let Some((camera, transform)) = cameras.iter().find(|(c, _)| c.is_active) {
             if let Some(rect) = camera.logical_viewport_rect() {
                 let to_world = |p: [f32; 2]| -> Option<Vec3> {
                     camera
@@ -1910,6 +2277,89 @@ pub fn face_selection_overlay_system(
         }
     }
     let _ = windows;
+}
+
+/// 选中面**半透明面填充**网格同步（`FaceSelectionSurfaceOverlay`）。
+///
+/// 触发条件：`hud.workspace_mode == Baker && !selected.is_empty()`，并在
+/// `selection_revision` 变化时重建 —— **不再**依赖 `painter.enabled`，因此点击 L1
+/// 分组 / 智能筛选按钮后立刻就能在 3D 里看到选中面被青色半透明覆盖。
+/// Renderer 模式或选区为空时销毁该实体。
+pub fn sync_face_selection_mesh_system(
+    mut commands: Commands,
+    state: Res<FacePainterState>,
+    hud: Res<crate::ui::HudState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    existing: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), With<FaceSelectionSurfaceOverlay>>,
+    mut last_rev: Local<Option<u64>>,
+) {
+    let should_show =
+        hud.is_baker() && !state.selection.is_empty();
+    let overlay_exists = !existing.is_empty();
+    if !should_show {
+        if overlay_exists {
+            for (e, _, _) in &existing {
+                commands.entity(e).despawn();
+            }
+        }
+        // 下次重新进入 Baker 时即使选区没变也必须重建网格
+        *last_rev = None;
+        return;
+    }
+    if *last_rev == Some(state.selection_revision) && overlay_exists {
+        return;
+    }
+    let geom = build_face_selection_surface_geometry(
+        &state.vertices,
+        &state.triangles,
+        &state.topology,
+        &state.selection,
+        FACE_SELECT_SURFACE_OFFSET_M,
+    );
+    if geom.is_empty() {
+        for (e, _, _) in &existing {
+            commands.entity(e).despawn();
+        }
+        *last_rev = Some(state.selection_revision);
+        return;
+    }
+    let mut mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, geom.positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, geom.normals);
+    mesh.insert_indices(bevy::mesh::Indices::U32(geom.indices));
+    if let Some((_, mesh_handle, mat_handle)) = existing.iter().next() {
+        let _ = meshes.insert(&mesh_handle.0, mesh);
+        let _ = materials.insert(&mat_handle.0, face_selection_fill_material());
+    } else {
+        commands.spawn((
+            Name::new("FaceSelectionSurfaceOverlay"),
+            FaceSelectionSurfaceOverlay,
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(materials.add(face_selection_fill_material())),
+        ));
+    }
+    *last_rev = Some(state.selection_revision);
+}
+
+/// 选中面填充材质：无光照、半透明混合、双面渲染（背面也可见，绕序不敏感）。
+fn face_selection_fill_material() -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgba(
+            FACE_SELECT_FILL_COLOR[0],
+            FACE_SELECT_FILL_COLOR[1],
+            FACE_SELECT_FILL_COLOR[2],
+            FACE_SELECT_FILL_COLOR[3],
+        ),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    }
 }
 
 /// 声学伪彩 QC 视图网格同步（`qc_view` 打开时显示，关闭时移除）。
@@ -2695,5 +3145,149 @@ mod tests {
         assert_eq!(state.preflight.as_ref().unwrap().num_triangles, state.tri_count());
         assert!(state.qc_view == false);
         assert!(state.qc_colors().len() == state.tri_count());
+    }
+
+    // ─────────────────── P3-UX：3D 选中面高亮几何 ───────────────────
+
+    /// `grid_mesh(1)` = 1 个四边形 = 2 个三角形（共享一条对角线），位于 `z = 0` 平面。
+    fn unit_quad() -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+        (
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+    }
+
+    #[test]
+    fn selection_perimeter_and_interior_edges_split_on_shared_diagonal() {
+        let (verts, tris) = unit_quad();
+        let topo = MeshSelectionTopology::build(&verts, &tris);
+        let edges = build_face_selection_edges(&verts, &tris, &topo, &[0, 1]);
+        // 四边形外轮廓 4 条边只被 1 个选中三角形引用；对角线被 2 个共享 ⇒ 内部边
+        assert_eq!(edges.boundary.len(), 4, "选区外轮廓应为 4 条边");
+        assert_eq!(edges.interior.len(), 1, "共享对角线应为 1 条内部边");
+        // 外轮廓抬升 6.5 mm、内部边抬升 5.5 mm（沿 +z 的朝内法向）
+        for e in &edges.boundary {
+            assert!((e.a[2] - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
+            assert!((e.b[2] - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
+            assert!(e.a.iter().all(|c| c.is_finite()) && e.b.iter().all(|c| c.is_finite()));
+        }
+        for e in &edges.interior {
+            assert!((e.a[2] - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
+            assert!((e.b[2] - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
+        }
+        // 只选 1 个三角形：3 条边全在轮廓上，没有内部边
+        let single = build_face_selection_edges(&verts, &tris, &topo, &[0]);
+        assert_eq!(single.boundary.len(), 3);
+        assert_eq!(single.interior.len(), 0);
+    }
+
+    #[test]
+    fn selection_surface_mesh_lifts_vertices_and_has_no_nan() {
+        let (verts, tris) = unit_quad();
+        let topo = MeshSelectionTopology::build(&verts, &tris);
+        let geom = build_face_selection_surface_geometry(
+            &verts,
+            &tris,
+            &topo,
+            &[0, 1],
+            FACE_SELECT_SURFACE_OFFSET_M,
+        );
+        assert_eq!(geom.tri_count, 2);
+        assert_eq!(geom.positions.len(), 6); // flat-shaded：每面 3 个独立顶点
+        assert_eq!(geom.indices.len(), 6);
+        assert_eq!(geom.normals.len(), 6);
+        for p in &geom.positions {
+            assert!(p.iter().all(|c| c.is_finite()), "顶点不得含 NaN/inf");
+            // RART +z 抬升 4.5 mm ⇒ Bevy +y 抬升 4.5 mm
+            assert!((p[1] - FACE_SELECT_SURFACE_OFFSET_M as f32).abs() < 1e-6);
+            assert!(p[0].abs() <= 1.0 + 1e-6 && p[2].abs() <= 1.0 + 1e-6);
+        }
+        for n in &geom.normals {
+            assert!(n.iter().all(|c| c.is_finite()));
+        }
+        // 三层叠加严格有序：QC 热力图 < 选中填充 < 内部棱线 < 外轮廓
+        assert!(QC_OVERLAY_OFFSET_M < FACE_SELECT_SURFACE_OFFSET_M);
+        assert!(FACE_SELECT_SURFACE_OFFSET_M < FACE_SELECT_INTERIOR_OFFSET_M);
+        assert!(FACE_SELECT_INTERIOR_OFFSET_M < FACE_SELECT_BOUNDARY_OFFSET_M);
+
+        // 空选区 ⇒ 空几何（实体必须被销毁，不留幽灵网格）
+        let empty = build_face_selection_surface_geometry(&verts, &tris, &topo, &[], 0.0045);
+        assert!(empty.is_empty());
+        assert!(empty.positions.is_empty());
+    }
+
+    #[test]
+    fn selection_revision_tracks_every_selection_change() {
+        let (verts, tris) = grid_mesh(2);
+        let mut state = FacePainterState::default();
+        state.load_mesh(verts, tris, &[], None);
+        let after_load = state.selection_revision;
+
+        state.select_coplanar(0);
+        assert!(state.selection_revision > after_load, "select_coplanar 必须推进代数");
+        let after_coplanar = state.selection_revision;
+        state.select_component(0);
+        assert!(state.selection_revision > after_coplanar);
+
+        // L1 分组点击也必须推进代数（否则 3D 高亮不会刷新）
+        state.set_groups(vec![FaceGroupStat {
+            name: "Wall".into(),
+            triangles: vec![0, 1],
+            area_m2: 0.02,
+        }]);
+        let before_group = state.selection_revision;
+        assert_eq!(state.select_group(0), 2);
+        assert!(state.selection_revision > before_group);
+        assert_eq!(state.selection, vec![0, 1]);
+
+        // 清空：真正变化时自增；重复清空不再自增
+        let before_clear = state.selection_revision;
+        assert!(state.clear_selection());
+        assert!(state.selection_revision > before_clear);
+        assert!(state.selection.is_empty());
+        let after_clear = state.selection_revision;
+        assert!(!state.clear_selection());
+        assert_eq!(state.selection_revision, after_clear);
+
+        // 换网格必须清空旧选区
+        state.select_class(SurfaceNormalClass::Floor);
+        assert!(!state.selection.is_empty());
+        let (v2, t2) = grid_mesh(2);
+        state.load_mesh(v2, t2, &[], None);
+        assert!(state.selection.is_empty());
+    }
+
+    #[test]
+    fn prebuilt_mesh_handoff_clears_stale_selection_and_qc() {
+        let (verts, tris) = grid_mesh(2);
+        let mut state = FacePainterState::default();
+        state.load_mesh(verts.clone(), tris.clone(), &[], None);
+        state.select_coplanar(0);
+        state.qc_view = true;
+        let before = state.selection_revision;
+        assert!(!state.selection.is_empty());
+
+        let topo = MeshSelectionTopology::build(&verts, &tris);
+        state.load_prebuilt_mesh(
+            topo,
+            verts,
+            tris,
+            vec![FaceGroupStat {
+                name: "Floor".into(),
+                triangles: vec![0],
+                area_m2: 0.01,
+            }],
+            None,
+        );
+        assert!(state.selection.is_empty(), "换房间必须清空陈旧选区");
+        assert!(!state.qc_view, "换房间必须关闭旧的伪彩 QC");
+        assert_eq!(state.groups.len(), 1);
+        assert!(state.selection_revision > before);
+        assert_eq!(state.tri_count(), 8);
     }
 }

@@ -44,6 +44,10 @@ pub struct PlayerCamera;
 #[derive(Component)]
 pub struct SeatVisual;
 
+/// 标记所有听音席位 3D 地标实体（发光定位盘 + 黄铜外环），用于按 `AppMode` 与当前房间统一显隐。
+#[derive(Component)]
+pub struct SeatMarker;
+
 #[derive(Debug, Clone)]
 pub struct SeatTransition {
     pub start_pos: Vec3,
@@ -132,6 +136,11 @@ impl PlayerState {
         self
     }
 
+    /// 用已确认的 `.sabundle` 重建 `floor_grid`（返回 Renderer 或切换烘焙快照后调用）。
+    pub fn set_floor_grid_from_bundle(&mut self, bundle: &Bundle) {
+        self.floor_grid = Some(FloorWalkGrid::build(bundle));
+    }
+
     /// 玩家脚底坐标 → `PlayerBody` 刚体中心在 Bevy 坐标系下的位置。
     pub fn body_pos_for_floor_rart(pos_rart: [f64; 3]) -> Vec3 {
         let floor_bevy = rart_to_bevy_vec3(pos_rart);
@@ -140,6 +149,16 @@ impl PlayerState {
 
     /// 站立/坐姿眼高对应的相机相对 `PlayerBody` 的本地 Y 偏移。
     pub fn local_eye_y(&self, eye_height_m: f32) -> f32 {
+        Self::local_eye_y_for(eye_height_m)
+    }
+
+    /// 眼高 → 相机相对 `PlayerBody` 的本地 Y 偏移。
+    ///
+    /// 与 [`Self::local_eye_y`] **同一公式**，但可静态调用 —— 导入新房间时需要在
+    /// 不持有 `PlayerState` 不可变借用的前提下改写相机本地 Y（矮房夹紧眼高必须同时
+    /// 作用到 `PlayerCamera`，否则胶囊降了、相机没降，画面仍穿进天花板）。
+    #[inline]
+    pub fn local_eye_y_for(eye_height_m: f32) -> f32 {
         eye_height_m - CAPSULE_HALF_HEIGHT
     }
 
@@ -157,7 +176,25 @@ impl PlayerState {
 
 /// 生成玩家胶囊体、头部节点与 Mono / SBS 3D 双目相机树。
 pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &StereoConfig) {
-    let (init_floor, init_yaw_deg, init_eye_h, init_rb) = if let Some(idx) = state.seated_idx {
+    spawn_player_with_placement(commands, state, stereo, None);
+}
+
+/// 生成玩家胶囊体与相机树；当 `override_placement` 为 `Some` 时（例如 `--import` 启动直接进 Baker），
+/// 直接以 `RigidBody::Dynamic` 出生在导入房间的安全落点并应用低顶棚眼高夹紧。
+pub fn spawn_player_with_placement(
+    commands: &mut Commands,
+    state: &PlayerState,
+    stereo: &StereoConfig,
+    override_placement: Option<crate::import::SafePlayerPlacement>,
+) {
+    let (init_floor, init_yaw_deg, init_eye_h, init_rb) = if let Some(place) = override_placement {
+        (
+            place.floor_rart,
+            state.yaw_rad.to_degrees() as f64,
+            place.eye_height_m,
+            RigidBody::Dynamic,
+        )
+    } else if let Some(idx) = state.seated_idx {
         if let Some(s) = state.pack.seats.get(idx) {
             (s.pos_rart, s.facing_yaw_deg, state.eye_seated_m, RigidBody::Kinematic)
         } else {
@@ -288,12 +325,29 @@ pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &Stere
 }
 
 /// 在场景中生成精制听音席位地标（拉丝黄铜外环 + 柔光定位盘）。
+#[allow(dead_code)]
 pub fn spawn_seat_markers(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     pack: &RoomPack,
 ) {
+    spawn_seat_markers_with_visibility(commands, meshes, materials, pack, true);
+}
+
+/// 生成听音席位地标并按初始模式指定可见性（Baker 启动直接隐藏，避免首帧闪烁）。
+pub fn spawn_seat_markers_with_visibility(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    pack: &RoomPack,
+    initial_visible: bool,
+) {
+    let vis = if initial_visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
     let pad_mesh = meshes.add(Cylinder::new(0.28, 0.028));
     let ring_mesh = meshes.add(Torus::new(0.32, 0.022));
     let pad_mat = materials.add(StandardMaterial {
@@ -314,15 +368,19 @@ pub fn spawn_seat_markers(
         commands.spawn((
             Name::new(format!("Seat_{}", seat.id)),
             SeatVisual,
+            SeatMarker,
             Mesh3d(pad_mesh.clone()),
             MeshMaterial3d(pad_mat.clone()),
             Transform::from_translation(floor + Vec3::Y * 0.02),
+            vis,
         ));
         commands.spawn((
             Name::new(format!("SeatRim_{}", seat.id)),
+            SeatMarker,
             Mesh3d(ring_mesh.clone()),
             MeshMaterial3d(rim_mat.clone()),
             Transform::from_translation(floor + Vec3::Y * 0.028),
+            vis,
         ));
     }
 }
@@ -364,6 +422,7 @@ pub fn horizontal_walk_basis_from_camera(cam_rot: Quat, fallback_yaw_rad: f32) -
 #[allow(clippy::too_many_arguments)]
 pub fn player_look_system(
     time: Res<Time>,
+    mode: Res<State<crate::ui::AppMode>>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -387,8 +446,10 @@ pub fn player_look_system(
         })
         .unwrap_or((false, false, false, false));
 
-    let hw_active = audio.is_hardware_tracker_active();
-    let hw_live = audio.is_hardware_tracker_live();
+    // Baker 离线构建模式下绝不允许硬件头追接管相机视角；仅 Renderer 允许实时硬件头追。
+    let in_renderer = *mode.get() == crate::ui::AppMode::Renderer;
+    let hw_active = in_renderer && audio.is_hardware_tracker_active();
+    let hw_live = in_renderer && audio.is_hardware_tracker_live();
 
     // 若刚从在线头追切换回鼠标模式（或头追断流回退），立即继承当前相机 (yaw, pitch) 避免视角突跳
     if state.was_hw_tracker_live && !hw_live {
@@ -458,7 +519,10 @@ pub fn player_look_system(
         }
 
         if keys.just_pressed(KeyCode::KeyR) {
-            if let Some(target) = crate::room_pack::sources_centroid_rart(&state.pack.default_sources) {
+            if let Some(target) = audio
+                .placements_centroid_rart()
+                .or_else(|| crate::room_pack::sources_centroid_rart(&state.pack.default_sources))
+            {
                 let yaw = rart_facing_yaw_deg(state.eye_pos_rart, target);
                 state.yaw_rad = yaw.to_radians() as f32;
                 state.pitch_rad = 0.0;
@@ -489,9 +553,15 @@ pub fn player_look_system(
 }
 
 /// 检测最近座位、处理 `F` 键 / UI 触发的平滑落座与起身、以及 `WASD` 胶囊体移动。
+///
+/// - **`AppMode::Baker`**：纯自由漫游（`RigidBody::Dynamic`），屏蔽一切幽灵 CR4 座位吸附与 `F` 落座；
+/// - **`AppMode::Renderer`**：完整听音室漫游与座位交互（仅在原始 `RoomPack` 下启用座位）。
+#[allow(clippy::too_many_arguments)]
 pub fn player_move_and_seat_system(
     mut commands: Commands,
     time: Res<Time>,
+    mode: Res<State<crate::ui::AppMode>>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
     mut state: ResMut<PlayerState>,
@@ -510,77 +580,104 @@ pub fn player_move_and_seat_system(
         .map(|c| c.egui_wants_keyboard_input())
         .unwrap_or(false);
 
-    // 1. 计算距最近座位的水平距离
-    let mut best_seat: Option<(usize, f32)> = None;
-    for (idx, seat) in state.pack.seats.iter().enumerate() {
-        let seat_bevy = rart_to_bevy_vec3(seat.pos_rart);
-        let horiz = Vec2::new(body_tf.translation.x - seat_bevy.x, body_tf.translation.z - seat_bevy.z).length();
-        if horiz <= 2.4 && best_seat.map_or(true, |(_, d)| horiz < d) {
-            best_seat = Some((idx, horiz));
+    let in_baker = *mode.get() == crate::ui::AppMode::Baker;
+    let seats_enabled = !in_baker
+        && active_world
+            .as_ref()
+            .map(|w| w.is_startup_room_pack)
+            .unwrap_or(true);
+
+    // Baker 模式或自定义烘焙房：强制自由漫游，绝不允许 F 键或 UI 落座到幽灵 CR4 座位
+    if !seats_enabled {
+        state.nearest_seat = None;
+        state.pending_seat_cmd = None;
+        state.seat_just_changed = false;
+        if state.seated_idx.is_some() || state.transition.is_some() {
+            state.seated_idx = None;
+            state.transition = None;
+            commands.entity(body_entity).insert(RigidBody::Dynamic);
         }
-    }
-    state.nearest_seat = best_seat;
-    state.seat_just_changed = false;
-
-    // 2. 处理座位切换请求（按 F 或 UI 点击）
-    let mut seat_action: Option<Option<usize>> = state.pending_seat_cmd.take();
-    if seat_action.is_none() && !egui_kb && keys.just_pressed(KeyCode::KeyF) {
-        if state.seated_idx.is_some() {
-            seat_action = Some(None); // 起身
-        } else if let Some((idx, _)) = state.nearest_seat {
-            seat_action = Some(Some(idx)); // 落座
+    } else {
+        // 1. 计算距最近座位的水平距离
+        let mut best_seat: Option<(usize, f32)> = None;
+        for (idx, seat) in state.pack.seats.iter().enumerate() {
+            let seat_bevy = rart_to_bevy_vec3(seat.pos_rart);
+            let horiz = Vec2::new(
+                body_tf.translation.x - seat_bevy.x,
+                body_tf.translation.z - seat_bevy.z,
+            )
+            .length();
+            if horiz <= 2.4 && best_seat.map_or(true, |(_, d)| horiz < d) {
+                best_seat = Some((idx, horiz));
+            }
         }
-    }
+        state.nearest_seat = best_seat;
+        state.seat_just_changed = false;
 
-    // 若已落座时用户按了 WASD，自动起身恢复漫游
-    let wasd_pressed = !egui_kb
-        && (keys.pressed(KeyCode::KeyW)
-            || keys.pressed(KeyCode::KeyS)
-            || keys.pressed(KeyCode::KeyA)
-            || keys.pressed(KeyCode::KeyD));
-    if seat_action.is_none() && state.seated_idx.is_some() && state.transition.is_none() && wasd_pressed {
-        seat_action = Some(None);
-    }
+        // 2. 处理座位切换请求（按 F 或 UI 点击）
+        let mut seat_action: Option<Option<usize>> = state.pending_seat_cmd.take();
+        if seat_action.is_none() && !egui_kb && keys.just_pressed(KeyCode::KeyF) {
+            if state.seated_idx.is_some() {
+                seat_action = Some(None); // 起身
+            } else if let Some((idx, _)) = state.nearest_seat {
+                seat_action = Some(Some(idx)); // 落座
+            }
+        }
 
-    if let Some(target) = seat_action {
-        match target {
-            Some(idx) => {
-                if let Some(seat) = state.pack.seats.get(idx) {
-                    let target_pos = PlayerState::body_pos_for_floor_rart(seat.pos_rart);
-                    let target_eye_y = state.local_eye_y(state.eye_seated_m);
-                    let target_yaw = seat.facing_yaw_deg.to_radians() as f32;
-                    commands.entity(body_entity).insert(RigidBody::Kinematic);
+        // 若已落座时用户按了 WASD，自动起身恢复漫游
+        let wasd_pressed = !egui_kb
+            && (keys.pressed(KeyCode::KeyW)
+                || keys.pressed(KeyCode::KeyS)
+                || keys.pressed(KeyCode::KeyA)
+                || keys.pressed(KeyCode::KeyD));
+        if seat_action.is_none()
+            && state.seated_idx.is_some()
+            && state.transition.is_none()
+            && wasd_pressed
+        {
+            seat_action = Some(None);
+        }
+
+        if let Some(target) = seat_action {
+            match target {
+                Some(idx) => {
+                    if let Some(seat) = state.pack.seats.get(idx) {
+                        let target_pos = PlayerState::body_pos_for_floor_rart(seat.pos_rart);
+                        let target_eye_y = state.local_eye_y(state.eye_seated_m);
+                        let target_yaw = seat.facing_yaw_deg.to_radians() as f32;
+                        commands.entity(body_entity).insert(RigidBody::Kinematic);
+                        linvel.0 = Vec3::ZERO;
+                        state.seated_idx = Some(idx);
+                        state.transition = Some(SeatTransition {
+                            start_pos: body_tf.translation,
+                            target_pos,
+                            start_eye_local_y: cam_tf.translation.y,
+                            target_eye_local_y: target_eye_y,
+                            start_yaw: state.yaw_rad,
+                            target_yaw,
+                            elapsed: 0.0,
+                            duration: 0.35,
+                        });
+                        state.seat_just_changed = true;
+                    }
+                }
+                None => {
+                    let target_eye_y = state.local_eye_y(state.eye_standing_m);
+                    commands.entity(body_entity).insert(RigidBody::Dynamic);
                     linvel.0 = Vec3::ZERO;
-                    state.seated_idx = Some(idx);
+                    state.seated_idx = None;
                     state.transition = Some(SeatTransition {
                         start_pos: body_tf.translation,
-                        target_pos,
+                        target_pos: body_tf.translation + Vec3::Y * 0.05,
                         start_eye_local_y: cam_tf.translation.y,
                         target_eye_local_y: target_eye_y,
                         start_yaw: state.yaw_rad,
-                        target_yaw,
+                        target_yaw: state.yaw_rad,
                         elapsed: 0.0,
-                        duration: 0.35,
+                        duration: 0.25,
                     });
                     state.seat_just_changed = true;
                 }
-            }
-            None => {
-                let target_eye_y = state.local_eye_y(state.eye_standing_m);
-                commands.entity(body_entity).insert(RigidBody::Dynamic);
-                linvel.0 = Vec3::ZERO;
-                state.seated_idx = None;
-                state.transition = Some(SeatTransition {
-                    start_pos: body_tf.translation,
-                    target_pos: body_tf.translation + Vec3::Y * 0.05,
-                    start_eye_local_y: cam_tf.translation.y,
-                    target_eye_local_y: target_eye_y,
-                    start_yaw: state.yaw_rad,
-                    target_yaw: state.yaw_rad,
-                    elapsed: 0.0,
-                    duration: 0.25,
-                });
-                state.seat_just_changed = true;
             }
         }
     }

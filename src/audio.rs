@@ -8,7 +8,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
@@ -16,6 +17,7 @@ use bevy_egui::EguiContexts;
 use rart_core::bundle::Bundle;
 use rart_core::hrtf::Map;
 use rart_core::render::directivity::Directivity;
+use rart_spatial::realtime::cpal_out::{list_output_devices, OutputDeviceInfo};
 use rart_spatial::{
     list_input_devices, list_serial_ports, BackendConfig, CrossoverFilter, InputDeviceInfo,
     LiveInputStats, PeqBand, PeqKind, PoseDriver, RealtimeConfig, Scene, SceneUpdateRequest,
@@ -112,16 +114,35 @@ impl AudioInputSource {
     }
 }
 
-/// 可热切换的免版权无损测试干声曲目（原生支持多声道 `.flac` 与 `.wav`，最高 12 声道）。
+/// 媒体资源目录单次扫描曲目上限（轻量仅枚举路径，绝不解码，避免超大本地目录卡顿）。
+pub const MAX_MEDIA_DIR_TRACKS: usize = 500;
+/// 已解码曲目 LRU 缓存上限（限制常驻内存，超限时把最旧非活动曲目卸载回 `Unloaded(path)`）。
+pub const MAX_DECODED_TRACK_CACHE: usize = 3;
+
+/// 解码后的多声道干声数据。
+#[derive(Clone)]
+pub struct DecodedTrackAudio {
+    /// 原始解码的全部离散声道（1..=16 ch），供 5.1 / 7.1.4 / 9.1.6 多声道文件直接逐声道送入对应扬声器。
+    pub channels: Vec<TrackAudio>,
+    pub stereo: [TrackAudio; 2],
+    pub mono: TrackAudio,
+}
+
+/// 曲目数据状态：支持按需异步延迟解码，避免扫描大型媒体库时卡死 UI 或耗尽内存。
+#[derive(Clone)]
+pub enum TrackAudioData {
+    Unloaded(PathBuf),
+    Loaded(DecodedTrackAudio),
+}
+
+/// 可热切换的免版权无损测试干声曲目（原生支持多声道 `.flac` 与 `.wav`，按需延迟解码）。
 #[derive(Clone)]
 pub struct TrackEntry {
     pub label_en: String,
     pub label_zh: String,
+    pub path: Option<PathBuf>,
     pub canonical_key: Option<PathBuf>,
-    /// 原始解码的全部离散声道（1..=12 ch），供 5.1 / 7.1.4 多声道文件直接逐声道送入对应扬声器。
-    pub channels: Vec<TrackAudio>,
-    pub stereo: [TrackAudio; 2],
-    pub mono: TrackAudio,
+    pub data: TrackAudioData,
 }
 
 impl TrackEntry {
@@ -132,6 +153,157 @@ impl TrackEntry {
             &self.label_en
         }
     }
+
+    /// 构造未解码的惰性条目（仅提取文件名标签与路径，**零音频解码**）。
+    pub fn unloaded_from_path(path: PathBuf) -> Self {
+        let (label_en, label_zh) = format_track_labels(&path);
+        let canonical_key = canonical_opt(&path);
+        Self {
+            label_en,
+            label_zh,
+            path: Some(path.clone()),
+            canonical_key,
+            data: TrackAudioData::Unloaded(path),
+        }
+    }
+
+    /// 构造内置合成立体声测试和弦条目（始终已解码，用于空目录或解码失败兜底）。
+    pub fn builtin_test_chord() -> Self {
+        let fs = 48_000.0;
+        let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
+        let stereo = [TrackAudio::new(l, fs), TrackAudio::new(r, fs)];
+        Self {
+            label_en: "Built-in Stereo Test Pluck (48 kHz)".into(),
+            label_zh: "内置立体声测试拨弦 (48 kHz)".into(),
+            path: None,
+            canonical_key: None,
+            data: TrackAudioData::Loaded(DecodedTrackAudio {
+                channels: vec![stereo[0].clone(), stereo[1].clone()],
+                stereo,
+                mono: TrackAudio::new(m, fs),
+            }),
+        }
+    }
+
+    #[inline]
+    pub fn is_loaded(&self) -> bool {
+        matches!(self.data, TrackAudioData::Loaded(_))
+    }
+
+    #[inline]
+    pub fn loaded(&self) -> Option<&DecodedTrackAudio> {
+        match &self.data {
+            TrackAudioData::Loaded(d) => Some(d),
+            TrackAudioData::Unloaded(_) => None,
+        }
+    }
+}
+
+/// 后台曲目异步解码回传消息（单调 `request_id` 防止快速连点竞态）。
+struct TrackDecodeResult {
+    request_id: u64,
+    catalog_idx: usize,
+    path: PathBuf,
+    result: Result<DecodedTrackAudio, String>,
+}
+
+/// 单个持久化后台音频解码工作线程的待执行任务（连点自动合并为最新一条）。
+struct TrackDecodeJob {
+    request_id: u64,
+    catalog_idx: usize,
+    path: PathBuf,
+}
+
+#[derive(Default)]
+struct TrackDecodeSlot {
+    pending: Option<TrackDecodeJob>,
+    closed: bool,
+}
+
+/// 有界并发音频解码工作器：整个 `AudioBridge` 生命周期内最多仅存 1 条后台解码线程。
+struct TrackDecodeWorker {
+    slot: Arc<(Mutex<TrackDecodeSlot>, Condvar)>,
+    rx: Receiver<TrackDecodeResult>,
+}
+
+impl TrackDecodeWorker {
+    fn spawn() -> Result<Self, String> {
+        let slot = Arc::new((Mutex::new(TrackDecodeSlot::default()), Condvar::new()));
+        let slot_bg = Arc::clone(&slot);
+        let (tx, rx) = mpsc::channel::<TrackDecodeResult>();
+        std::thread::Builder::new()
+            .name("rart-track-decode".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*slot_bg;
+                    let Ok(mut guard) = lock.lock() else {
+                        return;
+                    };
+                    while guard.pending.is_none() && !guard.closed {
+                        match cvar.wait(guard) {
+                            Ok(g) => guard = g,
+                            Err(_) => return,
+                        }
+                    }
+                    if let Some(j) = guard.pending.take() {
+                        j
+                    } else if guard.closed {
+                        return;
+                    } else {
+                        continue;
+                    }
+                };
+                let result = decode_track_from_path(&job.path);
+                if tx
+                    .send(TrackDecodeResult {
+                        request_id: job.request_id,
+                        catalog_idx: job.catalog_idx,
+                        path: job.path,
+                        result,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            })
+            .map_err(|e| format!("无法启动后台音频解码线程: {e}"))?;
+        Ok(Self { slot, rx })
+    }
+
+    fn submit(&self, job: TrackDecodeJob) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(job);
+            cvar.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+            guard.closed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for TrackDecodeWorker {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// 离开原始启动房间（如 CR4）进入自定义烘焙房前保存的扬声器装配快照，返回原始房间时无损恢复。
+#[derive(Clone)]
+struct StartupRoomRigsSnapshot {
+    rigs: Vec<SpeakerRigNode>,
+    custom_rigs_active: bool,
+    channel_routes: [Option<u8>; MAX_LIVE_SOURCES],
+    last_sub_delay_ms: f64,
+    stereo_spacing_m: f32,
+    toe_in_deg: f32,
+    layout_mode: SpeakerLayoutMode,
 }
 
 /// 舞台专业线阵列默认摆位与吊装高度范围（当前默认高度 3.25 m 即为最低吊装高度）。
@@ -185,18 +357,48 @@ pub enum StartupTrackerSpec {
     Jsonl,
 }
 
+/// 进入 Baker 离线构建模式前捕获的实时音频状态快照（供返回 Renderer 时无损恢复）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendedAudioSnapshot {
+    pub was_playing: bool,
+    pub was_live_input_active: bool,
+    pub tracker_mode: Option<HeadTrackerMode>,
+}
+
 /// Bevy 侧实时空间音频桥接对象（持有 `!Send` 的 `cpal::Stream`，以 `NonSend` 方式驻留在主线程）。
 pub struct AudioBridge {
     pub session: Option<SpatialSession>,
     pub init_error: Option<String>,
     /// 启动参数 `--no-audio`（true 时永不尝试打开设备，`retry_audio_session` 直接拒绝）。
     pub no_audio: bool,
+    /// 当前是否处于 Baker 离线构建模式硬挂起态（与降级恢复快照 `suspended_for_baker` 严格解耦）。
+    pub suspended_in_baker_mode: bool,
+    /// 进入 Baker 前（或降级重连前）捕获的实时音频恢复意图快照（`resume_from_baker` 失败时保留）。
+    pub suspended_for_baker: Option<SuspendedAudioSnapshot>,
+    /// 当前确认用于 Renderer 的 `.sabundle` 路径。
+    pub active_bundle_path: PathBuf,
+    /// 启动时加载的原始 `RoomPack` `.sabundle` 路径。
+    pub startup_bundle_path: PathBuf,
+    /// 当前确认用于 Renderer 的产物是否为原始启动 `RoomPack`（用于决定是否显示原始座位地标）。
+    pub is_startup_bundle: bool,
     pub scene: Scene,
     pub master_gain_db: f32,
     pub playing: bool,
     pub audio_label: String,
     pub track_catalog: Vec<TrackEntry>,
-    pub active_track_idx: usize,
+    /// 当前**真正正在播放**的曲目在 `track_catalog` 中的索引（`None` 表示正在播放上一目录或内置曲目，绝不高亮未解码/损坏项）。
+    pub active_track_idx: Option<usize>,
+    /// 正在后台异步解码的目标曲目索引（与 `active_track_idx` 严格分离）。
+    pub pending_track_idx: Option<usize>,
+    /// 显式媒体资源目录（来自 `--media-dir` 或实际解析到的默认 `assets/audio` 路径）。
+    pub media_dir: String,
+    pub media_dir_status: Option<String>,
+    pub media_dir_error: Option<String>,
+    /// 当前正在后台解码的曲目名（供 HUD 展示非阻塞加载状态）。
+    pub track_loading_label: Option<String>,
+    track_decode_request_id: u64,
+    track_decode_worker: Mutex<Option<TrackDecodeWorker>>,
+    decoded_cache_order: VecDeque<usize>,
     pub speaker_catalog: Vec<SpeakerEntry>,
     pub active_speaker_idx: usize,
     pub layout_mode: SpeakerLayoutMode,
@@ -218,6 +420,10 @@ pub struct AudioBridge {
     /// Phase 3C：启动时的 HRTF 路径 / 输出设备（`.sabundle` 热重载重建会话时原样复用）。
     hrtf_path: Option<PathBuf>,
     device_name: Option<String>,
+    /// 可用音频输出设备清单（供 Renderer 输出设备下拉框展示与切换）。
+    pub available_output_devices: Vec<OutputDeviceInfo>,
+    /// 输出设备枚举或切换失败时的错误提示（非致命，失败时自动回滚到先前设备或降级）。
+    pub output_device_error: Option<String>,
     /// 房间声学产物代数：每完成一次 `.sabundle` 热重载 +1。
     pub bundle_generation: u64,
     /// 进行中的 `.sabundle` 热重载计划（增益斜坡淡出 → 换包 → 淡入）。
@@ -248,11 +454,18 @@ pub struct AudioBridge {
     small_speaker_geometry: (f32, f32),
     line_array_geometry: (f32, f32),
     bundle: Arc<Bundle>,
+    startup_bundle: Arc<Bundle>,
     fallback_floor_z: f64,
     stage_anchor_rart: [f64; 3],
     stage_fwd_rart: [f64; 2],
     mp1_target_rart: [f64; 3],
     mp1_floor_z_rart: f64,
+    startup_stage_anchor_rart: [f64; 3],
+    startup_mp1_target_rart: [f64; 3],
+    startup_mp1_floor_z_rart: f64,
+    startup_stereo_spacing_m: f32,
+    startup_toe_in_deg: f32,
+    startup_rigs_snapshot: Option<StartupRoomRigsSnapshot>,
     eye_height_seated_m: f64,
     base_gain_db: f64,
     base_tracks_channels: Vec<TrackAudio>,
@@ -300,6 +513,7 @@ impl std::fmt::Debug for HotReloadPrepared {
 
 /// 热重载相位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum HotReloadPhase {
     /// 主增益逐帧下探到静音下限。
     FadeOut,
@@ -381,6 +595,7 @@ fn bundle_geometry_is_valid(bundle: &Bundle) -> bool {
 
 impl AudioBridge {
     /// 启动实时空间音频会话（找不到 WAV 时自动合成内置立体声测试和弦，保证零依赖即开即响）。
+    #[allow(dead_code)]
     pub fn start(
         room: &LoadedRoom,
         hrtf_path: Option<&Path>,
@@ -389,6 +604,57 @@ impl AudioBridge {
         device_name: Option<String>,
         gain_db: f32,
         no_audio: bool,
+    ) -> Self {
+        Self::start_for_mode(
+            room,
+            hrtf_path,
+            audio_override,
+            speaker_override,
+            device_name,
+            gain_db,
+            no_audio,
+            false,
+        )
+    }
+
+    /// 按初始应用模式启动音频桥接：当 `start_in_baker == true`（例如 `--import` 直接进入 Baker）时，
+    /// 不在启动期打开任何 `cpal` 音频设备或启动音频线程，直到用户进入 `AppMode::Renderer` 后再按需启动。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_mode(
+        room: &LoadedRoom,
+        hrtf_path: Option<&Path>,
+        audio_override: Option<&Path>,
+        speaker_override: Option<&Path>,
+        device_name: Option<String>,
+        gain_db: f32,
+        no_audio: bool,
+        start_in_baker: bool,
+    ) -> Self {
+        Self::start_for_mode_with_media(
+            room,
+            hrtf_path,
+            None,
+            audio_override,
+            speaker_override,
+            device_name,
+            gain_db,
+            no_audio,
+            start_in_baker,
+        )
+    }
+
+    /// 完整启动入口（支持显式 `--media-dir` 媒体资源目录 + `--audio` 单文件覆盖 + Baker 离线启动）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_mode_with_media(
+        room: &LoadedRoom,
+        hrtf_path: Option<&Path>,
+        media_dir_override: Option<&Path>,
+        audio_override: Option<&Path>,
+        speaker_override: Option<&Path>,
+        device_name: Option<String>,
+        gain_db: f32,
+        no_audio: bool,
+        start_in_baker: bool,
     ) -> Self {
         let gain_db = clamp_master_gain_db(gain_db);
         let initial_listener = room.pack.initial_scene().listener;
@@ -414,12 +680,23 @@ impl AudioBridge {
             .map(|s| [s.pos_rart[0], s.pos_rart[1], s.pos_rart[2] + room.pack.eye_height_seated_m])
             .unwrap_or(initial_listener);
 
-        let (track_catalog, active_track_idx) = build_track_catalog(room, audio_override);
+        let (
+            track_catalog,
+            active_track_idx,
+            media_dir,
+            media_dir_status,
+            media_dir_error,
+            active_decoded,
+        ) = build_track_catalog_with_media_dir(room, media_dir_override, audio_override);
         let active_track = &track_catalog[active_track_idx];
-        let base_tracks_channels = active_track.channels.clone();
-        let base_tracks_stereo = active_track.stereo.clone();
-        let base_track_mono = active_track.mono.clone();
+        let base_tracks_channels = active_decoded.channels.clone();
+        let base_tracks_stereo = active_decoded.stereo.clone();
+        let base_track_mono = active_decoded.mono.clone();
         let audio_label = active_track.label_en.clone();
+        let mut decoded_cache_order = VecDeque::new();
+        if track_catalog[active_track_idx].is_loaded() {
+            decoded_cache_order.push_back(active_track_idx);
+        }
 
         let dsp_params = LineArrayDspParams::default();
         let active_spk = &speaker_catalog[active_speaker_idx];
@@ -488,12 +765,25 @@ impl AudioBridge {
             session: None,
             init_error: None,
             no_audio,
+            suspended_in_baker_mode: start_in_baker,
+            suspended_for_baker: None,
+            active_bundle_path: room.bundle_path.clone(),
+            startup_bundle_path: room.bundle_path.clone(),
+            is_startup_bundle: true,
             scene,
             master_gain_db: gain_db,
             playing: false,
             audio_label,
             track_catalog,
-            active_track_idx,
+            active_track_idx: Some(active_track_idx),
+            pending_track_idx: None,
+            media_dir,
+            media_dir_status,
+            media_dir_error,
+            track_loading_label: None,
+            track_decode_request_id: 0,
+            track_decode_worker: Mutex::new(None),
+            decoded_cache_order,
             speaker_catalog,
             active_speaker_idx,
             layout_mode,
@@ -512,6 +802,8 @@ impl AudioBridge {
             visual_revision: 1,
             hrtf_path: hrtf_path.map(Path::to_path_buf),
             device_name: device_name.clone(),
+            available_output_devices: Vec::new(),
+            output_device_error: None,
             bundle_generation: 1,
             hot_reload: None,
             reload_results: VecDeque::new(),
@@ -535,11 +827,18 @@ impl AudioBridge {
             small_speaker_geometry,
             line_array_geometry,
             bundle: Arc::clone(&room.bundle),
+            startup_bundle: Arc::clone(&room.bundle),
             fallback_floor_z,
             stage_anchor_rart,
             stage_fwd_rart,
             mp1_target_rart,
             mp1_floor_z_rart,
+            startup_stage_anchor_rart: stage_anchor_rart,
+            startup_mp1_target_rart: mp1_target_rart,
+            startup_mp1_floor_z_rart: mp1_floor_z_rart,
+            startup_stereo_spacing_m: stereo_spacing_m,
+            startup_toe_in_deg: toe_in_deg,
+            startup_rigs_snapshot: None,
             eye_height_seated_m: room.pack.eye_height_seated_m,
             base_gain_db,
             base_tracks_channels,
@@ -557,6 +856,30 @@ impl AudioBridge {
         if no_audio {
             bridge.init_error = Some("Audio disabled via --no-audio".into());
             bridge.audio_label = "Muted (--no-audio)".into();
+            if start_in_baker {
+                bridge.suspended_for_baker = Some(SuspendedAudioSnapshot {
+                    was_playing: false,
+                    was_live_input_active: false,
+                    tracker_mode: None,
+                });
+            }
+            return bridge;
+        }
+
+        // 启动时枚举一次可用输出设备（仅元数据查询，不打开音频流；失败时安全记录错误）
+        bridge.refresh_output_devices();
+
+        if start_in_baker {
+            // 直接进入 Baker 离线构建模式：零设备打开、零音频线程、零 CPU，
+            // 直到进入 Renderer 时由 `resume_from_baker()` 按需创建实时会话。
+            bridge.suspended_for_baker = Some(SuspendedAudioSnapshot {
+                was_playing: true,
+                was_live_input_active: false,
+                tracker_mode: None,
+            });
+            eprintln!(
+                "[rart-ar audio] Started in Baker offline mode — real-time SpatialSession deferred until entering Renderer"
+            );
             return bridge;
         }
 
@@ -583,10 +906,740 @@ impl AudioBridge {
         bridge
     }
 
+    /// 当前实时音频引擎是否已为 Baker 离线构建模式硬挂起（与 Renderer 降级重试态严格区分）。
+    #[inline]
+    pub fn is_audio_suspended(&self) -> bool {
+        self.suspended_in_baker_mode
+    }
+
+    /// 当前是否有活跃运行中的 `SpatialSession`。
+    #[inline]
+    pub fn is_audio_active(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// 当前实时会话**实际打开**的输出设备名称（会话活跃时返回真实底层设备名，绝不伪装）。
+    #[inline]
+    pub fn active_output_device_name(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.device_name())
+    }
+
+    /// 刷新系统可用音频输出设备列表（失败时保留已有列表并记录 `output_device_error`，绝不 panic）。
+    pub fn refresh_output_devices(&mut self) {
+        match list_output_devices() {
+            Ok(list) => {
+                self.available_output_devices = list;
+                self.output_device_error = None;
+            }
+            Err(e) => {
+                self.output_device_error = Some(e);
+            }
+        }
+    }
+
+    /// 当前用户选择的目标输出设备偏好（`None` 表示操作系统默认设备）。
+    #[inline]
+    pub fn selected_output_device_preference(&self) -> Option<&str> {
+        self.device_name.as_deref()
+    }
+
+    /// 切换音频输出设备（`None` = 系统默认；`Some(name)` = 指定输出设备）。
+    ///
+    /// - `--no-audio` 或真正处于 Baker 离线模式（`suspended_in_baker_mode == true`）下：仅更新设备偏好并清空错误，绝不启动音频会话；
+    /// - Renderer 降级态且保留有 `suspended_for_baker` 恢复意图时：立即设置新设备并调用 `resume_from_baker()` 尝试一键恢复，无需再点 Retry；
+    /// - Renderer 运行态下：若偏好未变且会话健康则直接返回；若 `restart_session` 在释放旧流之前就失败（例如 HRTF 读取失败），
+    ///   完好保留当前正在工作的会话；若在释放旧流后失败，尝试回滚原设备，双失败进入降级态时保留恢复意图快照。
+    pub fn select_output_device(&mut self, device_name: Option<String>) -> Result<(), String> {
+        let normalized = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if self.no_audio || self.suspended_in_baker_mode {
+            self.device_name = normalized;
+            self.output_device_error = None;
+            return Ok(());
+        }
+
+        if self.device_name == normalized && self.session.is_some() {
+            self.output_device_error = None;
+            return Ok(());
+        }
+
+        // M2：处于 Renderer 降级态（`suspended_in_baker_mode == false`）但保留了恢复快照时，
+        // 选择新输出设备直接尝试 `resume_from_baker()` 恢复原播放/输入/头追意图。
+        if self.session.is_none() && self.suspended_for_baker.is_some() {
+            let prev_device_pref = self.device_name.clone();
+            self.device_name = normalized;
+            self.output_device_error = None;
+            return match self.resume_from_baker() {
+                Ok(()) => {
+                    self.output_device_error = None;
+                    Ok(())
+                }
+                Err(e) => {
+                    let err_msg = format!("切换输出设备失败 / Output device switch failed: {e}");
+                    self.device_name = prev_device_pref;
+                    self.output_device_error = Some(err_msg.clone());
+                    Err(err_msg)
+                }
+            };
+        }
+
+        // 若正处于热重载淡变中，先干净恢复用户目标增益，避免重启后增益卡在静音下限
+        if let Some(plan) = self.hot_reload.take() {
+            self.master_gain_db = plan.restore_db;
+        }
+
+        let prev_had_session = self.session.is_some();
+        let prev_device_pref = self.device_name.clone();
+        let prev_playing = self.playing;
+        let prev_gain = self.master_gain_db;
+        let prev_live_input = self.live_input_active;
+        let prev_tracker = self.live_tracker_mode().or_else(|| {
+            if !prev_had_session && self.tracker_ui_mode != HeadTrackerMode::ExternalMouse {
+                Some(self.tracker_ui_mode)
+            } else {
+                None
+            }
+        });
+
+        self.device_name = normalized;
+        self.output_device_error = None;
+        let tracks = self.active_tracks_for_session();
+        match self.restart_session(tracks, prev_tracker) {
+            Ok(()) => {
+                self.master_gain_db = prev_gain;
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(prev_gain);
+                }
+                self.init_error = None;
+                self.output_device_error = None;
+                eprintln!(
+                    "[rart-ar audio] Switched output device to {:?}",
+                    self.session
+                        .as_ref()
+                        .map(|s| s.device_name().to_string())
+                        .or_else(|| self.device_name.clone())
+                );
+                Ok(())
+            }
+            Err(e) => {
+                let err_msg = format!("切换输出设备失败 / Output device switch failed: {e}");
+                self.device_name = prev_device_pref;
+                self.playing = prev_playing;
+                self.live_input_active = prev_live_input;
+                self.master_gain_db = prev_gain;
+
+                // M1：若 `restart_session` 在释放旧会话前就失败（如 HRTF 读取/解析失败），
+                // 旧会话仍然完好运行——直接恢复偏好并报错，绝不破坏当前工作中的会话！
+                if self.session.is_some() {
+                    if let Some(s) = &self.session {
+                        s.set_master_gain_db(prev_gain);
+                    }
+                    self.output_device_error = Some(err_msg.clone());
+                    return Err(err_msg);
+                }
+
+                if prev_had_session {
+                    let rec_tracks = self.active_tracks_for_session();
+                    match self.restart_session(rec_tracks, prev_tracker) {
+                        Ok(()) => {
+                            if let Some(s) = &self.session {
+                                s.set_master_gain_db(prev_gain);
+                            }
+                            self.init_error = None;
+                        }
+                        Err(re) => {
+                            // 双失败进入降级态：保留恢复意图快照，供后续重连/切换设备完整还原
+                            self.suspended_in_baker_mode = false;
+                            self.suspended_for_baker = Some(SuspendedAudioSnapshot {
+                                was_playing: prev_playing,
+                                was_live_input_active: prev_live_input,
+                                tracker_mode: prev_tracker,
+                            });
+                            self.playing = false;
+                            self.live_input_active = false;
+                            self.enter_degraded_audio(format!(
+                                "{err_msg}（回滚原设备失败 / Rollback failed: {re}）"
+                            ));
+                        }
+                    }
+                } else {
+                    self.playing = false;
+                    self.live_input_active = false;
+                    self.enter_degraded_audio(err_msg.clone());
+                }
+                self.output_device_error = Some(err_msg.clone());
+                Err(err_msg)
+            }
+        }
+    }
+
+    /// 进入 Baker 离线构建模式：捕获播放 / 实时输入 / 硬件头追快照后彻底释放 `SpatialSession`，
+    /// 物理关闭 `cpal` 输出/输入流、`SceneRebuildWorker` 与头追线程（0 dB 静音、0% CPU、0 句柄）。
+    pub fn suspend_for_baker(&mut self) {
+        // 幂等保护：已在 Baker 挂起态且会话为空时不覆盖原始快照
+        if self.suspended_in_baker_mode && self.suspended_for_baker.is_some() && self.session.is_none() {
+            self.live_input_active = false;
+            self.playing = false;
+            return;
+        }
+        // 若此前在 Renderer 降级态已保留了一份恢复意图快照且会话为空，进入 Baker 时保留该原始意图不覆写
+        if !self.suspended_in_baker_mode && self.session.is_none() && self.suspended_for_baker.is_some() {
+            self.suspended_in_baker_mode = true;
+            self.live_input_active = false;
+            self.playing = false;
+            self.pending_move = false;
+            return;
+        }
+
+        // 1. 必须在 drop session 之前捕获真实运行态
+        let was_playing = self.playing;
+        let was_live_input_active = self.live_input_active;
+        let tracker_mode = self.live_tracker_mode().or_else(|| {
+            if self.session.is_none() && self.tracker_mode != HeadTrackerMode::ExternalMouse {
+                Some(self.tracker_mode)
+            } else {
+                None
+            }
+        });
+
+        // 2. 干净取消任何进行中的热重载淡变（恢复用户目标增益，避免留在静音下限）
+        if let Some(plan) = self.hot_reload.take() {
+            self.master_gain_db = plan.restore_db;
+        }
+
+        // 3. 物理释放整个 SpatialSession（关闭 cpal 输出流、实时输入流、重建线程与头追线程）
+        let old_session = self.session.take();
+        drop(old_session);
+
+        self.live_input_active = false;
+        self.playing = false;
+        self.pending_move = false;
+        self.tracker_mode = HeadTrackerMode::ExternalMouse;
+        self.tracker_status = None;
+        self.tracker_connected_at = None;
+        self.suspended_in_baker_mode = true;
+        self.suspended_for_baker = Some(SuspendedAudioSnapshot {
+            was_playing,
+            was_live_input_active,
+            tracker_mode,
+        });
+        eprintln!(
+            "[rart-ar audio] Suspended for Baker offline mode (was_playing={was_playing}, was_live_input={was_live_input_active}, tracker={tracker_mode:?})"
+        );
+    }
+
+    /// 返回 Renderer 实时试听模式：按当前确认的 `.sabundle` 重建 `SpatialSession`，
+    /// 恢复 `master_gain_db`、`rigs`/`placements`/`scene`、`playing`、`channel_routes`、
+    /// `live_input` 与硬件头追（设备拔出时干净降级为鼠标模式）。
+    ///
+    /// 进入时立即清除 `suspended_in_baker_mode = false`；若重启失败，**保留** `suspended_for_baker`
+    /// 恢复意图，供用户点击「重试音频」或直接切换新输出设备时完整恢复原状态。
+    pub fn resume_from_baker(&mut self) -> Result<(), String> {
+        self.suspended_in_baker_mode = false;
+        let snap = self.suspended_for_baker;
+        if snap.is_none() && self.session.is_some() {
+            return Ok(());
+        }
+        let (was_playing, was_live_input, tracker_mode) = match snap {
+            Some(s) => (s.was_playing, s.was_live_input_active, s.tracker_mode),
+            None => (!self.no_audio, false, None),
+        };
+        if self.no_audio {
+            self.suspended_for_baker = None;
+            self.session = None;
+            self.playing = false;
+            self.live_input_active = false;
+            self.tracker_mode = HeadTrackerMode::ExternalMouse;
+            self.tracker_status = None;
+            self.tracker_connected_at = None;
+            return Ok(());
+        }
+
+        self.playing = was_playing;
+        self.live_input_active = was_live_input;
+        let tracks = self.active_tracks_for_session();
+        match self.restart_session(tracks, tracker_mode) {
+            Ok(()) => {
+                self.suspended_for_baker = None;
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(self.master_gain_db);
+                }
+                self.init_error = None;
+                eprintln!(
+                    "[rart-ar audio] Resumed real-time SpatialSession for Renderer (playing={}, gain={:.1} dB, live_input={}, tracker={:?})",
+                    self.playing, self.master_gain_db, self.live_input_active, self.tracker_mode
+                );
+                Ok(())
+            }
+            Err(e) => {
+                // 恢复失败：保留原始快照以便「重试音频」或选择新输出设备时仍能恢复 playing / live_input / tracker_mode
+                self.suspended_for_baker = snap;
+                self.playing = false;
+                self.live_input_active = false;
+                let cause = format!("恢复实时音频会话失败 / Resume audio failed: {e}");
+                self.enter_degraded_audio(cause.clone());
+                Err(cause)
+            }
+        }
+    }
+
+    /// 计算当前扬声器 `placements` 的声学中心质心（用于 Renderer 舞台方位/距离与归零朝向）。
+    pub fn placements_centroid_rart(&self) -> Option<[f64; 3]> {
+        if self.placements.is_empty() {
+            return None;
+        }
+        let n = self.placements.len() as f64;
+        let mut sum = [0.0; 3];
+        for p in &self.placements {
+            sum[0] += p.acoustic_pos_rart[0];
+            sum[1] += p.acoustic_pos_rart[1];
+            sum[2] += p.acoustic_pos_rart[2];
+        }
+        Some([sum[0] / n, sum[1] / n, sum[2] / n])
+    }
+
+    /// 判断三维点是否严格落在包围盒 `[lo, hi]` 内（含极小容差）。
+    fn point_inside_bbox(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> bool {
+        const EPS: f64 = 1e-6;
+        p[0] >= lo[0] - EPS
+            && p[0] <= hi[0] + EPS
+            && p[1] >= lo[1] - EPS
+            && p[1] <= hi[1] + EPS
+            && p[2] >= lo[2] - EPS
+            && p[2] <= hi[2] + EPS
+    }
+
+    /// 当前活动房间的立体声箱距合法区间 `(min_m, max_m)`：
+    /// - 启动房间（如 CR4 大礼堂）沿用 `(1.5, 15.0)`；
+    /// - 自定义烘焙房按舞台横向净宽裁剪为 `max = (room_width - 0.5).clamp(0.6, 15.0)`、`min = 0.4.min(max)`，
+    ///   防止滑块把音箱推到 2 m 小房墙外。
+    pub fn active_room_spacing_bounds_m(&self) -> (f32, f32) {
+        if self.is_startup_bundle {
+            return (1.5, 15.0);
+        }
+        let (lo, hi) = bundle_bbox_rart(&self.bundle);
+        let ext_x = (hi[0] - lo[0]).abs();
+        let ext_y = (hi[1] - lo[1]).abs();
+        let right = [-self.stage_fwd_rart[1], self.stage_fwd_rart[0]];
+        let room_width = (ext_x * right[0].abs() + ext_y * right[1].abs()).max(0.2);
+        let max_sp = ((room_width - 0.5) as f32).clamp(0.6, 15.0);
+        let min_sp = 0.4_f32.min(max_sp);
+        (min_sp, max_sp)
+    }
+
+    /// 计算房间包围盒内部安全留边 `(pad_x, pad_y, pad_z)`，确保音箱与墙面/顶棚保持最小内缩余量。
+    fn bbox_interior_padding(lo: [f64; 3], hi: [f64; 3]) -> [f64; 3] {
+        let ext_x = (hi[0] - lo[0]).abs().max(0.2);
+        let ext_y = (hi[1] - lo[1]).abs().max(0.2);
+        let ext_z = (hi[2] - lo[2]).abs().max(0.2);
+        [
+            0.35_f64.min(ext_x * 0.20),
+            0.35_f64.min(ext_y * 0.20),
+            0.35_f64.min(ext_z * 0.20),
+        ]
+    }
+
+    /// 判断点是否严格落在 `[lo + margin, hi - margin]` 内部。
+    fn point_inside_bbox_with_margin(p: [f64; 3], lo: [f64; 3], hi: [f64; 3], margin: [f64; 3]) -> bool {
+        p[0] >= lo[0] + margin[0]
+            && p[0] <= hi[0] - margin[0]
+            && p[1] >= lo[1] + margin[1]
+            && p[1] <= hi[1] - margin[1]
+            && p[2] >= lo[2] + margin[2]
+            && p[2] <= hi[2] - margin[2]
+    }
+
+    /// 将单只参数化装配严格钳位在房间包围盒 `[lo + pad, hi - pad]` 内部并重新朝向目标点。
+    fn clamp_rig_inside_bbox(
+        rig: &mut SpeakerRigNode,
+        lo: [f64; 3],
+        hi: [f64; 3],
+        target: [f64; 3],
+    ) {
+        let pad = Self::bbox_interior_padding(lo, hi);
+        let ext_z = (hi[2] - lo[2]).abs().max(0.2);
+        let clamp_p = |p: [f64; 3]| -> [f64; 3] {
+            [
+                clamp_axis(p[0], lo[0] + pad[0], hi[0] - pad[0]),
+                clamp_axis(p[1], lo[1] + pad[1], hi[1] - pad[1]),
+                clamp_axis(p[2], lo[2] + pad[2], hi[2] - pad[2]),
+            ]
+        };
+
+        match &mut rig.mount {
+            MountAssembly::FloorStand {
+                anchor_rart,
+                stand_height_m,
+                ..
+            } => {
+                anchor_rart[0] = clamp_axis(anchor_rart[0], lo[0] + pad[0], hi[0] - pad[0]);
+                anchor_rart[1] = clamp_axis(anchor_rart[1], lo[1] + pad[1], hi[1] - pad[1]);
+                anchor_rart[2] = clamp_axis(lo[2], lo[2], hi[2] - pad[2]);
+                let max_stand = ((hi[2] - lo[2]) - 0.55).max(0.30) as f32;
+                *stand_height_m = stand_height_m.clamp(0.30, max_stand.max(0.30));
+            }
+            MountAssembly::WallBracket { anchor_rart, .. } => {
+                *anchor_rart = clamp_p(*anchor_rart);
+            }
+            MountAssembly::CeilingRig {
+                ceiling_anchor_rart,
+                drop_length_m,
+                ..
+            } => {
+                ceiling_anchor_rart[0] =
+                    clamp_axis(ceiling_anchor_rart[0], lo[0] + pad[0], hi[0] - pad[0]);
+                ceiling_anchor_rart[1] =
+                    clamp_axis(ceiling_anchor_rart[1], lo[1] + pad[1], hi[1] - pad[1]);
+                ceiling_anchor_rart[2] = clamp_axis(hi[2] - 0.05, lo[2] + pad[2], hi[2]);
+                *drop_length_m = drop_length_m.clamp(0.15, ((ext_z * 0.45) as f32).max(0.15));
+            }
+            MountAssembly::FreeMount {
+                acoustic_pos_rart, ..
+            } => {
+                *acoustic_pos_rart = clamp_p(*acoustic_pos_rart);
+            }
+        }
+        aim_rig_at_target(rig, target);
+        // 终验：若经运动学求值后声学中心或底座仍越界，退化为严格钳位在包围盒内的 FreeMount
+        let ev = evaluate_rig_kinematics(rig);
+        if !Self::point_inside_bbox(ev.acoustic_pos_rart, lo, hi)
+            || !Self::point_inside_bbox(ev.floor_pos_rart, lo, hi)
+        {
+            let clamped = clamp_p(ev.acoustic_pos_rart);
+            rig.mount = MountAssembly::FreeMount {
+                acoustic_pos_rart: clamped,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+            };
+            aim_rig_at_target(rig, target);
+        }
+    }
+
+    /// 按当前 `self.bundle` 的真实几何包围盒重适配舞台锚点、MP1 目标与扬声器装配：
+    /// - 切回启动 `RoomPack` 时优先无损还原离开前保存的自定义装配/通道路由/子低延迟快照；
+    /// - 切入自定义烘焙房时，若已有自定义装配且全部严格落在目标房间包围盒内（带安全余量），
+    ///   直接保留用户自定义装配而不盲目覆盖；否则按新房间尺寸重新生成并严格钳位在包围盒内。
+    fn refit_speakers_for_current_bundle(&mut self, is_startup: bool, prev_is_startup: bool) {
+        if is_startup {
+            self.stage_anchor_rart = self.startup_stage_anchor_rart;
+            self.mp1_target_rart = self.startup_mp1_target_rart;
+            self.mp1_floor_z_rart = self.startup_mp1_floor_z_rart;
+            if prev_is_startup {
+                // H1：`startup → startup` 原地重载时保留用户已编辑的自定义装配、通道路由与子低延迟，
+                // 绝不因 `startup_rigs_snapshot` 为空而误重置回默认模板！
+                let saved_routes = self.channel_routes;
+                let saved_sub_delay = self.last_sub_delay_ms;
+                if self.custom_rigs_active && !self.rigs.is_empty() {
+                    self.sync_rigs_to_audio_internal(false, 0.080);
+                    self.channel_routes = saved_routes;
+                    self.last_sub_delay_ms = saved_sub_delay;
+                } else {
+                    self.rebuild_stage_sources_internal(false, 0.080, true);
+                    self.channel_routes = saved_routes;
+                }
+                return;
+            }
+            if let Some(snap) = self.startup_rigs_snapshot.take() {
+                self.stereo_spacing_m = snap.stereo_spacing_m;
+                self.toe_in_deg = snap.toe_in_deg;
+                self.layout_mode = snap.layout_mode;
+                self.rigs = snap.rigs;
+                self.custom_rigs_active = snap.custom_rigs_active;
+                self.channel_routes = snap.channel_routes;
+                if self.custom_rigs_active && !self.rigs.is_empty() {
+                    self.sync_rigs_to_audio_internal(false, 0.080);
+                    self.channel_routes = snap.channel_routes;
+                    self.last_sub_delay_ms = snap.last_sub_delay_ms;
+                } else {
+                    self.rebuild_stage_sources_internal(false, 0.080, true);
+                    self.channel_routes = snap.channel_routes;
+                }
+            } else {
+                self.stereo_spacing_m = self.startup_stereo_spacing_m;
+                self.toe_in_deg = self.startup_toe_in_deg;
+                self.custom_rigs_active = false;
+                self.rebuild_stage_sources_internal(false, 0.080, true);
+            }
+            return;
+        }
+
+        let (lo, hi) = bundle_bbox_rart(&self.bundle);
+        let ext_x = (hi[0] - lo[0]).abs().max(0.2);
+        let ext_y = (hi[1] - lo[1]).abs().max(0.2);
+        let ext_z = (hi[2] - lo[2]).abs().max(0.2);
+        let cx = 0.5 * (lo[0] + hi[0]);
+        let cy = 0.5 * (lo[1] + hi[1]);
+        let pad = Self::bbox_interior_padding(lo, hi);
+
+        // 1. 重算 MP1 听音位与舞台锚点（严格落在 [lo + pad, hi - pad] 内）
+        let safe_eye_h = (ext_z - 0.35)
+            .min(self.eye_height_seated_m)
+            .max((ext_z * 0.45).min(0.65));
+        let mp1_z = clamp_axis(lo[2] + safe_eye_h, lo[2] + 0.05, hi[2] - 0.05);
+        self.mp1_floor_z_rart = lo[2];
+        self.mp1_target_rart = [cx, cy, mp1_z];
+
+        let shift = 2.5_f64.min(0.35 * ext_x);
+        let sx = clamp_axis(
+            cx - self.stage_fwd_rart[0] * shift,
+            lo[0] + pad[0],
+            hi[0] - pad[0],
+        );
+        let sy = clamp_axis(
+            cy - self.stage_fwd_rart[1] * shift,
+            lo[1] + pad[1],
+            hi[1] - pad[1],
+        );
+        self.stage_anchor_rart = [sx, sy, lo[2]];
+
+        // H1：若用户处于自定义装配模式且全部现存装配已经严格位于新房间包围盒内（带内缩余量），
+        // 直接保留用户的自定义装配，绝不因为 `prev_is_startup` 而盲目覆写！
+        let fit_margin = [
+            pad[0].min(0.05),
+            pad[1].min(0.05),
+            pad[2].min(0.05),
+        ];
+        if self.custom_rigs_active && !self.rigs.is_empty() {
+            let all_custom_fit = self.rigs.iter().all(|r| {
+                let ev = evaluate_rig_kinematics(r);
+                Self::point_inside_bbox_with_margin(ev.acoustic_pos_rart, lo, hi, fit_margin)
+                    && Self::point_inside_bbox(ev.floor_pos_rart, lo, hi)
+            });
+            if all_custom_fit {
+                self.sync_rigs_to_audio_internal(false, 0.080);
+                return;
+            }
+        }
+
+        // 2. 若任一现存扬声器落在自定义房包围盒外，或刚从启动房切换过来（非适配自定义装配），则按新房间尺寸重新拟合装配
+        let any_outside = self.placements.is_empty()
+            || self.rigs.is_empty()
+            || self.placements.iter().any(|p| {
+                !Self::point_inside_bbox(p.acoustic_pos_rart, lo, hi)
+                    || !Self::point_inside_bbox(p.floor_pos_rart, lo, hi)
+            })
+            || self
+                .scene
+                .sources
+                .iter()
+                .any(|s| !Self::point_inside_bbox(s.pos, lo, hi));
+        if !(any_outside || prev_is_startup) {
+            return;
+        }
+
+        let active_spk = self.active_speaker().cloned();
+        let raw_kind = active_spk
+            .as_ref()
+            .map(|s| s.visual_kind)
+            .unwrap_or(SpeakerVisualKind::GenericMonitor);
+        // 矮房（< 4 m）自动把大型舞台吊挂线阵替换为标准监听箱体，避免 3.25 m 线阵穿出天花板
+        let visual_kind = if raw_kind == SpeakerVisualKind::JblVtxA8B18LineArray && ext_z < 4.0 {
+            SpeakerVisualKind::GenericMonitor
+        } else {
+            raw_kind
+        };
+        let spk_key = active_spk.as_ref().map(speaker_entry_key);
+        let (min_sp, max_sp) = self.active_room_spacing_bounds_m();
+        let fit_spacing = ((ext_x.min(ext_y) * 0.55) as f32).clamp(min_sp, max_sp);
+        let fit_toe = self.toe_in_deg.clamp(5.0, 35.0);
+        let mut fitted_rigs = generate_template_rigs(
+            &self.bundle,
+            self.fallback_floor_z,
+            self.stage_anchor_rart,
+            self.stage_fwd_rart,
+            self.mp1_target_rart,
+            self.layout_mode,
+            fit_spacing,
+            fit_toe,
+            self.base_gain_db + visual_kind.relative_preamp_db(),
+            visual_kind,
+            spk_key,
+        );
+
+        for rig in &mut fitted_rigs {
+            Self::clamp_rig_inside_bbox(rig, lo, hi, self.mp1_target_rart);
+        }
+
+        self.stereo_spacing_m = fit_spacing;
+        self.rigs = fitted_rigs;
+        self.custom_rigs_active = true;
+        self.sync_rigs_to_audio_internal(false, 0.080);
+    }
+
+    /// 将一份已烘焙并校验通过的 `.sabundle` 提升为 Renderer 当前确认声学场景。
+    ///
+    /// - 用于在 Baker 中点击「进入 Renderer 试听 / Open in Renderer」，或在 Renderer 内切换 A/B 快照；
+    /// - 若当前处于 Baker 挂起态：只原子更新 `bundle` / `active_bundle_path` / `bundle_generation` /
+    ///   `fallback_floor_z` 与扬声器适配，随后由 `OnEnter(AppMode::Renderer)` 中的 `resume_from_baker()` 一次性开启会话；
+    /// - 若当前已在 Renderer 运行：立即原子切换 `SpatialSession` 并恢复主增益（失败则回滚到上一代产物）。
+    pub fn load_confirmed_bundle_for_renderer(
+        &mut self,
+        bundle_path: &Path,
+    ) -> Result<([f64; 6], usize), String> {
+        let bundle = Bundle::read(bundle_path)
+            .map_err(|e| format!("读取确认产物 {} 失败: {e}", bundle_path.display()))?;
+        if !bundle_geometry_is_valid(&bundle) {
+            return Err(format!(
+                "产物 {} 几何非法（空几何或含非有限顶点）",
+                bundle_path.display()
+            ));
+        }
+        let prepared = prepare_hot_reload(Arc::new(bundle))?;
+        if !prepared.room_cache_ok {
+            return Err("RoomAcousticsCache 构建失败，拒绝加载到 Renderer".into());
+        }
+        let is_startup = bundle_path == self.startup_bundle_path;
+        self.apply_confirmed_bundle_inner(
+            prepared,
+            bundle_path.to_path_buf(),
+            is_startup,
+        )
+    }
+
+    /// 将已在后台完成校验与 `RoomAcousticsCache` 预热的 `.sabundle` 提升为 Renderer 当前确认声学场景
+    /// （供 Renderer 异步磁盘产物加载系统直接调用，主线程零磁盘 I/O）。
+    pub fn apply_prepared_bundle_for_renderer(
+        &mut self,
+        prepared: HotReloadPrepared,
+        bundle_path: PathBuf,
+    ) -> Result<([f64; 6], usize), String> {
+        if !bundle_geometry_is_valid(&prepared.bundle) {
+            return Err(format!(
+                "产物 {} 几何非法（空几何或含非有限顶点）",
+                bundle_path.display()
+            ));
+        }
+        if !prepared.room_cache_ok {
+            return Err("RoomAcousticsCache 构建失败，拒绝加载到 Renderer".into());
+        }
+        let is_startup = canonical_opt(&bundle_path)
+            .zip(canonical_opt(&self.startup_bundle_path))
+            .map(|(a, b)| a == b)
+            .unwrap_or_else(|| bundle_path == self.startup_bundle_path);
+        self.apply_confirmed_bundle_inner(prepared, bundle_path, is_startup)
+    }
+
+    /// 在 Renderer 中切回启动时加载的原始 `RoomPack` `.sabundle`（例如从自定义烘焙房回到 CR4 礼堂）。
+    pub fn restore_startup_bundle_for_renderer(&mut self) -> Result<([f64; 6], usize), String> {
+        let prepared = prepare_hot_reload(Arc::clone(&self.startup_bundle))?;
+        if !prepared.room_cache_ok {
+            return Err("原始房间 RoomAcousticsCache 构建失败".into());
+        }
+        let path = self.startup_bundle_path.clone();
+        self.apply_confirmed_bundle_inner(prepared, path, true)
+    }
+
+    fn apply_confirmed_bundle_inner(
+        &mut self,
+        prepared: HotReloadPrepared,
+        bundle_path: PathBuf,
+        is_startup: bool,
+    ) -> Result<([f64; 6], usize), String> {
+        if let Some(plan) = self.hot_reload.take() {
+            self.master_gain_db = plan.restore_db;
+        }
+        let prev_bundle = Arc::clone(&self.bundle);
+        let prev_path = self.active_bundle_path.clone();
+        let prev_is_startup = self.is_startup_bundle;
+        let prev_gen = self.bundle_generation;
+        let prev_vis = self.visual_revision;
+        let prev_floor = self.fallback_floor_z;
+        let prev_stage_anchor = self.stage_anchor_rart;
+        let prev_mp1_target = self.mp1_target_rart;
+        let prev_mp1_floor = self.mp1_floor_z_rart;
+        let prev_spacing = self.stereo_spacing_m;
+        let prev_toe = self.toe_in_deg;
+        let prev_layout_mode = self.layout_mode;
+        let prev_custom_rigs = self.custom_rigs_active;
+        let prev_rigs = self.rigs.clone();
+        let prev_placements = self.placements.clone();
+        let prev_scene = self.scene.clone();
+        let prev_dirs = self.source_directivities.clone();
+        let prev_dsp = self.source_dsp.clone();
+        let prev_channel_routes = self.channel_routes;
+        let prev_last_sub_delay_ms = self.last_sub_delay_ms;
+        let prev_startup_rigs_snapshot = self.startup_rigs_snapshot.clone();
+        let prev_tracker = self.live_tracker_mode();
+
+        // H1：离开原始启动房（如 CR4）前保存其当前装配、通道路由与子低对齐延迟，返回时无损恢复
+        if prev_is_startup && !is_startup {
+            self.startup_rigs_snapshot = Some(StartupRoomRigsSnapshot {
+                rigs: self.rigs.clone(),
+                custom_rigs_active: self.custom_rigs_active,
+                channel_routes: self.channel_routes,
+                last_sub_delay_ms: self.last_sub_delay_ms,
+                stereo_spacing_m: self.stereo_spacing_m,
+                toe_in_deg: self.toe_in_deg,
+                layout_mode: self.layout_mode,
+            });
+        }
+
+        self.bundle = Arc::clone(&prepared.bundle);
+        self.active_bundle_path = bundle_path;
+        self.is_startup_bundle = is_startup;
+        self.bundle_generation = self.bundle_generation.wrapping_add(1).max(2);
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+        let (lo, _) = bundle_bbox_rart(&self.bundle);
+        self.fallback_floor_z = lo[2];
+
+        // 按新房间包围盒重适配舞台锚点、MP1 与扬声器装配（避免旧房间坐标悬在新房间外部）
+        self.refit_speakers_for_current_bundle(is_startup, prev_is_startup);
+
+        // 仅在非 Baker 挂起态且允许音频时立即重建会话；若仍在挂起态则留给 resume_from_baker 一次启动
+        if !self.is_audio_suspended() && !self.no_audio {
+            let tracks = self.active_tracks_for_session();
+            if let Err(e) = self.restart_session(tracks, prev_tracker) {
+                self.bundle = prev_bundle;
+                self.active_bundle_path = prev_path;
+                self.is_startup_bundle = prev_is_startup;
+                self.bundle_generation = prev_gen;
+                self.visual_revision = prev_vis;
+                self.fallback_floor_z = prev_floor;
+                self.stage_anchor_rart = prev_stage_anchor;
+                self.mp1_target_rart = prev_mp1_target;
+                self.mp1_floor_z_rart = prev_mp1_floor;
+                self.stereo_spacing_m = prev_spacing;
+                self.toe_in_deg = prev_toe;
+                self.layout_mode = prev_layout_mode;
+                self.custom_rigs_active = prev_custom_rigs;
+                self.rigs = prev_rigs;
+                self.placements = prev_placements;
+                self.scene = prev_scene;
+                self.source_directivities = prev_dirs;
+                self.source_dsp = prev_dsp;
+                self.channel_routes = prev_channel_routes;
+                self.last_sub_delay_ms = prev_last_sub_delay_ms;
+                self.startup_rigs_snapshot = prev_startup_rigs_snapshot;
+                let rec_tracks = self.active_tracks_for_session();
+                match self.restart_session(rec_tracks, prev_tracker) {
+                    Ok(()) => {
+                        if let Some(s) = &self.session {
+                            s.set_master_gain_db(self.master_gain_db);
+                        }
+                    }
+                    Err(_) => {
+                        self.enter_degraded_audio(format!("切换 Renderer 产物失败: {e}"));
+                    }
+                }
+                return Err(format!("切换 Renderer 产物失败: {e}"));
+            }
+            if let Some(s) = &self.session {
+                s.set_master_gain_db(self.master_gain_db);
+            }
+            self.init_error = None;
+        }
+        Ok((prepared.t60_s, prepared.tri_count))
+    }
+
     pub fn set_playing(&mut self, playing: bool) {
         self.playing = playing;
-        if let Some(s) = &self.session {
-            s.set_playing(playing);
+        if !self.is_audio_suspended() {
+            if let Some(s) = &self.session {
+                s.set_playing(playing);
+            }
         }
     }
 
@@ -598,8 +1651,10 @@ impl AudioBridge {
             plan.restore_db = clamped;
             return;
         }
-        if let Some(s) = &self.session {
-            s.set_master_gain_db(clamped);
+        if !self.is_audio_suspended() {
+            if let Some(s) = &self.session {
+                s.set_master_gain_db(clamped);
+            }
         }
     }
 
@@ -622,6 +1677,7 @@ impl AudioBridge {
     ///
     /// 09：已存在进行中的热重载计划时**明确拒绝重入**（不覆盖、不排队），调用方应等
     /// `hot_reload_active()` 归零后再提交。
+    #[allow(dead_code)]
     pub fn stage_hot_reload(&mut self, prepared: HotReloadPrepared) -> Result<(), String> {
         if let Some(plan) = self.hot_reload.as_ref() {
             return Err(format!(
@@ -711,6 +1767,7 @@ impl AudioBridge {
     ///
     /// 每次 `Swap` 恰好产生一条；`stage_hot_reload` 的同步拒绝（重入 / 缓存失败）不产生回执，
     /// 直接以 `Err` 返回给提交方。无人取走时只保留最近 `MAX_PENDING_RELOAD_RESULTS` 条。
+    #[allow(dead_code)]
     pub fn take_reload_result(&mut self) -> Option<Result<bool, String>> {
         self.reload_results.pop_front()
     }
@@ -741,8 +1798,18 @@ impl AudioBridge {
         self.fallback_floor_z = snapshot.fallback_floor_z;
     }
 
-    /// 当前布局下应由会话渲染的音轨（换包重建与失败回滚共用）。
+    /// 当前布局与自定义装配下应由会话渲染的音轨（换包重建、曲目热切换与失败回滚共用）。
     fn active_tracks_for_session(&self) -> Vec<TrackAudio> {
+        if self.custom_rigs_active && !self.rigs.is_empty() {
+            return build_tracks_for_rig_count(
+                self.rigs.len(),
+                self.layout_mode,
+                true,
+                &self.base_tracks_channels,
+                &self.base_tracks_stereo,
+                &self.base_track_mono,
+            );
+        }
         let is_line_array = self
             .active_speaker()
             .map(|s| s.is_line_array_rig())
@@ -943,9 +2010,10 @@ impl AudioBridge {
             session.set_channel_route(i, *r);
         }
         self.session = Some(session);
-        // 恢复硬件头追（重连失败 → 干净回退，不留过期状态）
+        // 恢复硬件头追（先清陈旧错误，重连失败则保留新的 tracker_error 供 HUD 展示）
         self.tracker_status = None;
         self.tracker_connected_at = None;
+        self.tracker_error = None;
         if let Some(mode) = tracker_mode {
             let ref_yaw = self.last_tracker_ref_yaw_deg;
             self.connect_tracker(mode, ref_yaw);
@@ -986,11 +2054,17 @@ impl AudioBridge {
 
     /// 手动重连音频会话（M4：初始化失败 / 换包降级后由 HUD 的「重连音频 / Retry Audio」调用）。
     ///
-    /// 用**当前** `bundle` 重新打开设备，并按 `tracker_ui_mode` 恢复硬件头追。
-    /// 失败时进入显式静音降级（`session = None` + 清空过期"已连接"状态），并把原因回给调用方。
+    /// - 若存在未消费的 `suspended_for_baker` 快照（此前 `resume_from_baker()` 失败），直接委托给
+    ///   [`Self::resume_from_baker`] 以完整恢复原 `playing` / `live_input_active` / `tracker_mode`；
+    /// - 用**当前** `bundle` 重新打开设备并按 `tracker_ui_mode` 恢复硬件头追，绝不覆写重连过程中
+    ///   `connect_tracker` 产生的新 `tracker_error`；
+    /// - 失败时进入显式静音降级并把原因回给调用方。
     pub fn retry_audio_session(&mut self) -> Result<(), String> {
         if self.no_audio {
             return Err("音频已被 --no-audio 禁用 / Audio disabled via --no-audio".into());
+        }
+        if self.suspended_for_baker.is_some() {
+            return self.resume_from_baker();
         }
         let tracks = self.active_tracks_for_session();
         // 用户意图存在 `tracker_ui_mode` 中（降级时只清 `tracker_mode`），重连时据此恢复。
@@ -999,10 +2073,13 @@ impl AudioBridge {
         } else {
             None
         };
+        self.tracker_error = None;
         match self.restart_session(tracks, desired) {
             Ok(()) => {
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(self.master_gain_db);
+                }
                 self.init_error = None;
-                self.tracker_error = None;
                 eprintln!("[rart-ar audio] 音频会话已重新连接");
                 Ok(())
             }
@@ -1018,31 +2095,255 @@ impl AudioBridge {
         self.speaker_catalog.get(self.active_speaker_idx)
     }
 
-    /// 实时无缝热切换试听干声曲目（弦乐四重奏 HF ↔ 流行摇滚律动 LF 或多声道干声）。
+    /// 实时无缝热切换试听干声曲目（已缓存条目立即切换；未解码条目经单条持久化后台线程异步解码，绝不阻塞 UI）。
     pub fn select_track(&mut self, idx: usize) {
-        if idx >= self.track_catalog.len() || idx == self.active_track_idx {
+        if idx >= self.track_catalog.len() {
             return;
         }
-        self.active_track_idx = idx;
-        let entry = &self.track_catalog[idx];
-        self.base_tracks_channels = entry.channels.clone();
-        self.base_tracks_stereo = entry.stereo.clone();
-        self.base_track_mono = entry.mono.clone();
-        self.audio_label = entry.label_en.clone();
-        let is_line_array = self
-            .active_speaker()
-            .map(|s| s.is_line_array_rig())
-            .unwrap_or(false);
-        if let Some(s) = &self.session {
-            let active_tracks = build_tracks_for_stage(
-                self.layout_mode,
-                is_line_array,
-                &self.base_tracks_channels,
-                &self.base_tracks_stereo,
-                &self.base_track_mono,
-            );
-            let _ = s.request_tracks_update(active_tracks);
+        if self.active_track_idx == Some(idx)
+            && self.track_catalog[idx].is_loaded()
+            && self.track_loading_label.is_none()
+        {
+            return;
         }
+        if let Some(decoded) = self.track_catalog[idx].loaded().cloned() {
+            // 取消任何过期的后台解码请求
+            self.track_decode_request_id = self.track_decode_request_id.wrapping_add(1);
+            self.pending_track_idx = None;
+            self.track_loading_label = None;
+            self.commit_loaded_track(idx, decoded, !self.is_audio_suspended());
+        } else {
+            self.request_select_track_async(idx);
+        }
+    }
+
+    /// 触发指定曲目的后台异步解码（M7：单条持久化工作线程 + 最新槽位覆盖合并，连点零线程风暴）。
+    pub fn request_select_track_async(&mut self, idx: usize) {
+        let Some(entry) = self.track_catalog.get(idx) else {
+            return;
+        };
+        let path = match &entry.data {
+            TrackAudioData::Unloaded(p) => p.clone(),
+            TrackAudioData::Loaded(d) => {
+                let d_clone = d.clone();
+                self.commit_loaded_track(idx, d_clone, !self.is_audio_suspended());
+                return;
+            }
+        };
+        let label = entry.label_en.clone();
+        self.track_decode_request_id = self.track_decode_request_id.wrapping_add(1);
+        let req_id = self.track_decode_request_id;
+        self.pending_track_idx = Some(idx);
+        self.track_loading_label = Some(label);
+        self.media_dir_error = None;
+
+        let submit_res = match self.track_decode_worker.lock() {
+            Ok(mut guard) => {
+                if guard.is_none() {
+                    match TrackDecodeWorker::spawn() {
+                        Ok(w) => {
+                            *guard = Some(w);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                }
+                .map(|()| {
+                    if let Some(w) = guard.as_ref() {
+                        w.submit(TrackDecodeJob {
+                            request_id: req_id,
+                            catalog_idx: idx,
+                            path,
+                        });
+                    }
+                })
+            }
+            Err(_) => Err("音频解码工作线程锁已损坏".into()),
+        };
+        if let Err(e) = submit_res {
+            self.pending_track_idx = None;
+            self.track_loading_label = None;
+            self.media_dir_error = Some(e);
+        }
+    }
+
+    /// 非阻塞轮询后台曲目解码结果。
+    ///
+    /// - `in_renderer == true` 且音频未挂起：热替换实时会话音轨（保留播放/暂停态与当前扬声器布局）；
+    /// - `in_renderer == false`（Baker 离线模式）：静默更新目录缓存与选中曲目，**绝不启动或触碰音频会话**；
+    /// - 解码失败（损坏/不支持的文件）：保持当前播放与 `active_track_idx` 零变动，并显示非致命 `media_dir_error`。
+    pub fn poll_track_decode(&mut self, in_renderer: bool) {
+        let mut drained: Vec<TrackDecodeResult> = Vec::new();
+        let mut disconnected = false;
+        {
+            let Ok(mut guard) = self.track_decode_worker.lock() else {
+                return;
+            };
+            let Some(worker) = guard.as_ref() else {
+                return;
+            };
+            loop {
+                match worker.rx.try_recv() {
+                    Ok(msg) => drained.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                *guard = None;
+            }
+        }
+
+        if disconnected && drained.is_empty() && self.track_loading_label.is_some() {
+            self.pending_track_idx = None;
+            self.track_loading_label = None;
+            self.media_dir_error = Some("音频解码线程异常退出".into());
+            return;
+        }
+
+        // 只处理与最新 `track_decode_request_id` 匹配的结果，自动丢弃快速连点产生的过期条目
+        let Some(msg) = drained
+            .into_iter()
+            .rev()
+            .find(|m| m.request_id == self.track_decode_request_id)
+        else {
+            return;
+        };
+
+        self.pending_track_idx = None;
+        self.track_loading_label = None;
+        match msg.result {
+            Ok(decoded) => {
+                let path_matches = self
+                    .track_catalog
+                    .get(msg.catalog_idx)
+                    .and_then(|e| e.path.as_ref())
+                    .map(|p| p == &msg.path)
+                    .unwrap_or(false);
+                if !path_matches {
+                    return;
+                }
+                self.track_catalog[msg.catalog_idx].data = TrackAudioData::Loaded(decoded.clone());
+                self.media_dir_error = None;
+                self.commit_loaded_track(
+                    msg.catalog_idx,
+                    decoded,
+                    in_renderer && !self.is_audio_suspended(),
+                );
+            }
+            Err(e) => {
+                // M6：损坏文件绝不修改 `active_track_idx`，保持当前真实播放曲目与非致命错误提示
+                self.media_dir_error = Some(e);
+            }
+        }
+    }
+
+    fn commit_loaded_track(
+        &mut self,
+        idx: usize,
+        decoded: DecodedTrackAudio,
+        push_to_live_session: bool,
+    ) {
+        self.active_track_idx = Some(idx);
+        self.pending_track_idx = None;
+        self.base_tracks_channels = decoded.channels;
+        self.base_tracks_stereo = decoded.stereo;
+        self.base_track_mono = decoded.mono;
+        self.audio_label = self.track_catalog[idx].label_en.clone();
+        self.touch_decoded_cache(idx);
+
+        if push_to_live_session && !self.is_audio_suspended() {
+            if self.session.is_some() {
+                let active_tracks = self.active_tracks_for_session();
+                if let Some(s) = &self.session {
+                    let _ = s.request_tracks_update(active_tracks);
+                }
+            }
+        }
+    }
+
+    fn touch_decoded_cache(&mut self, idx: usize) {
+        self.decoded_cache_order.retain(|&i| i != idx);
+        self.decoded_cache_order.push_back(idx);
+        while self.decoded_cache_order.len() > MAX_DECODED_TRACK_CACHE {
+            let Some(evict_idx) = self.decoded_cache_order.pop_front() else {
+                break;
+            };
+            if self.active_track_idx == Some(evict_idx) {
+                self.decoded_cache_order.push_back(evict_idx);
+                break;
+            }
+            if let Some(entry) = self.track_catalog.get_mut(evict_idx) {
+                if let Some(path) = entry.path.clone() {
+                    entry.data = TrackAudioData::Unloaded(path);
+                }
+            }
+        }
+    }
+
+    /// 重新扫描显式媒体资源目录（纯路径枚举，零阻塞；M6：绝不在第 0 首解码完成前将其标为活动曲目，
+    /// 空目录或缺失目录平滑回退到内置测试和弦）。
+    pub fn rescan_media_dir(&mut self, dir_override: Option<&str>) {
+        if let Some(raw) = dir_override {
+            self.media_dir = crate::import::sanitize_path_input(raw);
+        } else {
+            self.media_dir = crate::import::sanitize_path_input(&self.media_dir);
+        }
+        // 失效任何在途旧曲目解码
+        self.track_decode_request_id = self.track_decode_request_id.wrapping_add(1);
+        self.pending_track_idx = None;
+        self.track_loading_label = None;
+
+        let clean = self.media_dir.clone();
+        if clean.is_empty() {
+            self.fallback_to_builtin_chord(
+                "未指定媒体资源目录，已回退内置测试和弦 / Media dir empty, using built-in test chord"
+                    .into(),
+            );
+            return;
+        }
+        match scan_media_dir(Path::new(&clean)) {
+            Ok(entries) if !entries.is_empty() => {
+                let n = entries.len();
+                self.track_catalog = entries;
+                // M6：在第 0 首实际解码成功前保持 `active_track_idx = None`，
+                // 避免新目录首文件损坏或尚未解码时被误高亮为「正在播放」
+                self.active_track_idx = None;
+                self.decoded_cache_order.clear();
+                self.media_dir_error = None;
+                self.media_dir_status = Some(format!("{n} files"));
+                // 异步解码新目录第 0 首（当前播放不受阻塞）
+                self.request_select_track_async(0);
+            }
+            Ok(_) => {
+                self.fallback_to_builtin_chord(format!(
+                    "目录中未找到 .flac / .wav 文件，已回退内置测试和弦 / No .flac/.wav in {clean}"
+                ));
+            }
+            Err(e) => {
+                self.fallback_to_builtin_chord(format!(
+                    "{e}（已回退内置测试和弦 / fallback to built-in test chord）"
+                ));
+            }
+        }
+    }
+
+    fn fallback_to_builtin_chord(&mut self, warning: String) {
+        let builtin = TrackEntry::builtin_test_chord();
+        let decoded = builtin
+            .loaded()
+            .cloned()
+            .expect("built-in chord is always loaded");
+        self.track_catalog = vec![builtin];
+        self.decoded_cache_order.clear();
+        self.media_dir_status = Some("0 files (built-in chord)".into());
+        self.media_dir_error = Some(warning);
+        self.commit_loaded_track(0, decoded, !self.is_audio_suspended());
     }
 
     /// 当前是否有硬件 / UDP / JSONL 外部头追已挂载到会话（可能处于等待/断流或正常跟踪态）。
@@ -1257,6 +2558,11 @@ impl AudioBridge {
             .unwrap_or_else(|| device_substr.to_string());
         self.selected_input_device = Some(matched);
         self.input_source = AudioInputSource::LiveVirtualAudio;
+        if let Some(snap) = self.suspended_for_baker.as_mut() {
+            // 启动直接进入 Baker：仅记录意图，待进入 Renderer 时由 resume_from_baker 启动捕获
+            snap.was_live_input_active = true;
+            return;
+        }
         self.start_live_input();
         if let Some(ref err) = self.live_input_error {
             eprintln!("[rart-ar audio] --live-input '{device_substr}' 启动失败: {err}");
@@ -1278,6 +2584,13 @@ impl AudioBridge {
             }
             StartupTrackerSpec::Jsonl => HeadTrackerMode::JsonlBridge,
         };
+        if let Some(snap) = self.suspended_for_baker.as_mut() {
+            // 启动直接进入 Baker：仅记录意图，待进入 Renderer 时由 resume_from_baker 连接头追
+            self.tracker_ui_mode = mode;
+            self.last_tracker_ref_yaw_deg = reference_yaw_deg;
+            snap.tracker_mode = Some(mode);
+            return;
+        }
         self.connect_tracker(mode, reference_yaw_deg);
         if let Some(ref err) = self.tracker_error {
             eprintln!("[rart-ar tracker] --tracker 连接失败: {err}");
@@ -1353,8 +2666,10 @@ impl AudioBridge {
         if let Some(rig) = self.rigs.get_mut(src_idx) {
             rig.channel_route = sanitized;
         }
-        if let Some(session) = &self.session {
-            session.set_channel_route(src_idx, sanitized);
+        if !self.is_audio_suspended() {
+            if let Some(session) = &self.session {
+                session.set_channel_route(src_idx, sanitized);
+            }
         }
     }
 
@@ -1473,6 +2788,10 @@ impl AudioBridge {
 
     /// 将权威 `self.rigs` 同步至 `placements`、`Scene.sources`、指向性、逐路 DSP 与音频引擎。
     pub fn sync_rigs_to_audio(&mut self, crossfade_s: f64) {
+        self.sync_rigs_to_audio_internal(true, crossfade_s);
+    }
+
+    fn sync_rigs_to_audio_internal(&mut self, push_to_session: bool, crossfade_s: f64) {
         if self.rigs.is_empty() {
             return;
         }
@@ -1537,8 +2856,10 @@ impl AudioBridge {
             if i < MAX_LIVE_SOURCES {
                 let route = rig.channel_route.filter(|&c| (c as usize) < MAX_LIVE_SOURCES);
                 self.channel_routes[i] = route;
-                if let Some(session) = &self.session {
-                    session.set_channel_route(i, route);
+                if push_to_session && !self.is_audio_suspended() {
+                    if let Some(session) = &self.session {
+                        session.set_channel_route(i, route);
+                    }
                 }
             }
         }
@@ -1551,26 +2872,28 @@ impl AudioBridge {
         self.last_sub_delay_ms = 0.0;
         self.visual_revision = self.visual_revision.wrapping_add(1);
 
-        if let Some(s) = &self.session {
-            let tracks = if new_n_src != prev_n_src || self.custom_rigs_active {
-                Some(build_tracks_for_rig_count(
-                    new_n_src,
-                    self.layout_mode,
-                    self.custom_rigs_active,
-                    &self.base_tracks_channels,
-                    &self.base_tracks_stereo,
-                    &self.base_track_mono,
-                ))
-            } else {
-                None
-            };
-            let _ = s.request_full_update(SceneUpdateRequest {
-                scene: Some(self.scene.clone()),
-                directivities: Some(self.source_directivities.clone()),
-                source_dsp: Some(self.source_dsp.clone()),
-                tracks,
-                crossfade_s,
-            });
+        if push_to_session && !self.is_audio_suspended() {
+            if let Some(s) = &self.session {
+                let tracks = if new_n_src != prev_n_src || self.custom_rigs_active {
+                    Some(build_tracks_for_rig_count(
+                        new_n_src,
+                        self.layout_mode,
+                        self.custom_rigs_active,
+                        &self.base_tracks_channels,
+                        &self.base_tracks_stereo,
+                        &self.base_track_mono,
+                    ))
+                } else {
+                    None
+                };
+                let _ = s.request_full_update(SceneUpdateRequest {
+                    scene: Some(self.scene.clone()),
+                    directivities: Some(self.source_directivities.clone()),
+                    source_dsp: Some(self.source_dsp.clone()),
+                    tracks,
+                    crossfade_s,
+                });
+            }
         }
     }
 
@@ -1818,9 +3141,11 @@ impl AudioBridge {
         })
     }
 
-    /// 实时调节立体声箱距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步。
+    /// 实时调节立体声箱距（米）与 Toe-in 内拗角（度），声学发射轴与 3D 音箱建模严格同步，
+    /// 并按当前房间可用宽度自动钳位箱距（H2：绝不把音箱推出小房间包围盒）。
     pub fn set_stereo_geometry(&mut self, spacing_m: f32, toe_in_deg: f32) {
-        let sp = spacing_m.clamp(1.5, 15.0);
+        let (min_sp, max_sp) = self.active_room_spacing_bounds_m();
+        let sp = spacing_m.clamp(min_sp, max_sp);
         let ti = toe_in_deg.clamp(0.0, 45.0);
         if (sp - self.stereo_spacing_m).abs() < 1e-3 && (ti - self.toe_in_deg).abs() < 1e-2 {
             return;
@@ -1833,6 +3158,12 @@ impl AudioBridge {
             self.small_speaker_geometry = (sp, ti);
         }
         self.rebuild_stage_sources(0.080, false);
+    }
+
+    /// 便捷入口：单独调整立体声箱距（自动钳位到当前活动房间的可用宽度并刷新声学与 3D 装配）。
+    #[allow(dead_code)]
+    pub fn set_stereo_spacing_m(&mut self, spacing_m: f32) {
+        self.set_stereo_geometry(spacing_m, self.toe_in_deg);
     }
 
     /// 根据当前箱距，一键计算并对齐使两只音箱主轴精确指向目标听音位（如皇帝位 MP1）。
@@ -1884,6 +3215,15 @@ impl AudioBridge {
     }
 
     fn rebuild_stage_sources(&mut self, crossfade_s: f64, force_tracks: bool) {
+        self.rebuild_stage_sources_internal(true, crossfade_s, force_tracks);
+    }
+
+    fn rebuild_stage_sources_internal(
+        &mut self,
+        push_to_session: bool,
+        crossfade_s: f64,
+        force_tracks: bool,
+    ) {
         let active_spk = match self.speaker_catalog.get(self.active_speaker_idx) {
             Some(s) => s.clone(),
             None => return,
@@ -1897,9 +3237,15 @@ impl AudioBridge {
             trim_height_m: self.array_trim_height_m,
         };
 
+        // H2：非启动自定义房间下按房间净宽自动钳位箱距，确保后续模板与放置严格留在包围盒内
+        let (min_sp, max_sp) = self.active_room_spacing_bounds_m();
+        if !self.is_startup_bundle {
+            self.stereo_spacing_m = self.stereo_spacing_m.clamp(min_sp, max_sp);
+        }
+
         // 若当前为环绕/全景声模板（5.1 / 7.1.4 / 9.1.6），统一经参数化 rigs 单源求值生成声源与支架；
         // 若为 2.0 / 1.0，则同时同步刷新 `self.rigs` 以保持装配编辑器与模板一致。
-        let generated_rigs = generate_template_rigs(
+        let mut generated_rigs = generate_template_rigs(
             &self.bundle,
             self.fallback_floor_z,
             self.stage_anchor_rart,
@@ -1912,14 +3258,20 @@ impl AudioBridge {
             active_spk.visual_kind,
             Some(speaker_entry_key(&active_spk)),
         );
+        if !self.is_startup_bundle {
+            let (lo, hi) = bundle_bbox_rart(&self.bundle);
+            for rig in &mut generated_rigs {
+                Self::clamp_rig_inside_bbox(rig, lo, hi, self.mp1_target_rart);
+            }
+        }
         self.rigs = generated_rigs;
 
         if self.layout_mode.is_surround() {
-            self.sync_rigs_to_audio(crossfade_s);
+            self.sync_rigs_to_audio_internal(push_to_session, crossfade_s);
             return;
         }
 
-        let stage = compute_stage_placements(
+        let mut stage = compute_stage_placements(
             &self.bundle,
             self.fallback_floor_z,
             self.stage_anchor_rart,
@@ -1932,6 +3284,28 @@ impl AudioBridge {
             &active_spk,
             dsp_params,
         );
+        if !self.is_startup_bundle {
+            let (lo, hi) = bundle_bbox_rart(&self.bundle);
+            let pad = Self::bbox_interior_padding(lo, hi);
+            let clamp_in = |p: [f64; 3]| -> [f64; 3] {
+                [
+                    clamp_axis(p[0], lo[0] + pad[0], hi[0] - pad[0]),
+                    clamp_axis(p[1], lo[1] + pad[1], hi[1] - pad[1]),
+                    clamp_axis(p[2], lo[2] + pad[2], hi[2] - pad[2]),
+                ]
+            };
+            for (i, pl) in stage.placements.iter_mut().enumerate() {
+                pl.acoustic_pos_rart = clamp_in(pl.acoustic_pos_rart);
+                pl.floor_pos_rart = [
+                    clamp_axis(pl.floor_pos_rart[0], lo[0] + pad[0], hi[0] - pad[0]),
+                    clamp_axis(pl.floor_pos_rart[1], lo[1] + pad[1], hi[1] - pad[1]),
+                    clamp_axis(pl.floor_pos_rart[2], lo[2], hi[2] - pad[2]),
+                ];
+                if let Some(src) = stage.sources.get_mut(i) {
+                    src.pos = pl.acoustic_pos_rart;
+                }
+            }
+        }
         let new_n_src = stage.sources.len();
         self.placements = stage.placements;
         self.scene.sources = stage.sources;
@@ -1940,25 +3314,27 @@ impl AudioBridge {
         self.last_sub_delay_ms = stage.sub_delay_ms;
         self.visual_revision = self.visual_revision.wrapping_add(1);
 
-        if let Some(s) = &self.session {
-            let tracks = if force_tracks || new_n_src != prev_n_src {
-                Some(build_tracks_for_stage(
-                    self.layout_mode,
-                    active_spk.is_line_array_rig(),
-                    &self.base_tracks_channels,
-                    &self.base_tracks_stereo,
-                    &self.base_track_mono,
-                ))
-            } else {
-                None
-            };
-            let _ = s.request_full_update(SceneUpdateRequest {
-                scene: Some(self.scene.clone()),
-                directivities: Some(self.source_directivities.clone()),
-                source_dsp: Some(self.source_dsp.clone()),
-                tracks,
-                crossfade_s,
-            });
+        if push_to_session && !self.is_audio_suspended() {
+            if let Some(s) = &self.session {
+                let tracks = if force_tracks || new_n_src != prev_n_src {
+                    Some(build_tracks_for_stage(
+                        self.layout_mode,
+                        active_spk.is_line_array_rig(),
+                        &self.base_tracks_channels,
+                        &self.base_tracks_stereo,
+                        &self.base_track_mono,
+                    ))
+                } else {
+                    None
+                };
+                let _ = s.request_full_update(SceneUpdateRequest {
+                    scene: Some(self.scene.clone()),
+                    directivities: Some(self.source_directivities.clone()),
+                    source_dsp: Some(self.source_dsp.clone()),
+                    tracks,
+                    crossfade_s,
+                });
+            }
         }
     }
 
@@ -1967,14 +3343,16 @@ impl AudioBridge {
         self.last_committed_listener = listener_rart;
         self.pending_move = false;
         self.last_move_at = Instant::now();
-        if let Some(s) = &self.session {
-            let _ = s.request_full_update(SceneUpdateRequest {
-                scene: Some(self.scene.clone()),
-                directivities: Some(self.source_directivities.clone()),
-                source_dsp: Some(self.source_dsp.clone()),
-                tracks: None,
-                crossfade_s,
-            });
+        if !self.is_audio_suspended() {
+            if let Some(s) = &self.session {
+                let _ = s.request_full_update(SceneUpdateRequest {
+                    scene: Some(self.scene.clone()),
+                    directivities: Some(self.source_directivities.clone()),
+                    source_dsp: Some(self.source_dsp.clone()),
+                    tracks: None,
+                    crossfade_s,
+                });
+            }
         }
     }
 }
@@ -2775,14 +4153,13 @@ fn format_track_labels(path: &Path) -> (String, String) {
     }
 }
 
-/// 原生加载 `.flac`（`claxon` 无损解码，支持 1..=12 ch）或 `.wav`（支持多声道）干声文件。
-pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
+/// 原生解码 `.flac`（`claxon` 无损解码，支持 1..=16 ch）或 `.wav`（支持多声道）干声文件。
+pub fn decode_track_from_path(path: &Path) -> Result<DecodedTrackAudio, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (label_en, label_zh) = format_track_labels(path);
 
     let (fs, channels, stereo, mono) = if ext == "flac" {
         let mut reader = claxon::FlacReader::open(path)
@@ -2857,20 +4234,43 @@ pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
         return Err(format!("干声文件 {} 无有效音频样本", path.display()));
     }
 
-    Ok(TrackEntry {
-        label_en,
-        label_zh,
-        canonical_key: canonical_opt(path),
+    Ok(DecodedTrackAudio {
         channels,
         stereo,
         mono,
     })
 }
 
-fn discover_audio_dir(dir_path: &Path, catalog: &mut Vec<TrackEntry>) {
-    let Ok(rd) = std::fs::read_dir(dir_path) else {
-        return;
-    };
+/// 同步加载单首 `.flac` / `.wav` 干声文件（用于单测与外部同步加载工具）。
+#[allow(dead_code)]
+pub fn load_track_entry_from_path(path: &Path) -> Result<TrackEntry, String> {
+    let (label_en, label_zh) = format_track_labels(path);
+    let decoded = decode_track_from_path(path)?;
+    Ok(TrackEntry {
+        label_en,
+        label_zh,
+        path: Some(path.to_path_buf()),
+        canonical_key: canonical_opt(path),
+        data: TrackAudioData::Loaded(decoded),
+    })
+}
+
+/// 轻量扫描媒体资源目录：仅枚举顶层 `.flac` / `.wav` 文件路径（忽略大小写、内置曲目优先、上限 500 首），
+/// **绝不执行任何音频解码**！
+pub fn scan_media_dir(raw_dir: &Path) -> Result<Vec<TrackEntry>, String> {
+    let clean = crate::import::sanitize_path_input(&raw_dir.to_string_lossy());
+    if clean.is_empty() {
+        return Err("媒体资源目录为空".into());
+    }
+    let dir_path = PathBuf::from(&clean);
+    if !dir_path.exists() {
+        return Err(format!("媒体资源目录不存在: {}", dir_path.display()));
+    }
+    if !dir_path.is_dir() {
+        return Err(format!("媒体资源路径不是目录: {}", dir_path.display()));
+    }
+    let rd = std::fs::read_dir(&dir_path)
+        .map_err(|e| format!("读取媒体资源目录 {} 失败: {e}", dir_path.display()))?;
     let mut paths: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|x| x.path()))
         .filter(|p| {
@@ -2901,30 +4301,80 @@ fn discover_audio_dir(dir_path: &Path, catalog: &mut Vec<TrackEntry>) {
         (rank, name)
     });
 
+    let mut catalog: Vec<TrackEntry> = Vec::new();
     for path in paths {
+        if catalog.len() >= MAX_MEDIA_DIR_TRACKS {
+            break;
+        }
         let canon = canonical_opt(&path);
         if canon.is_some() && catalog.iter().any(|t| t.canonical_key == canon) {
             continue;
         }
-        match load_track_entry_from_path(&path) {
-            Ok(entry) => catalog.push(entry),
-            Err(e) => eprintln!("[rart-ar audio] 跳过曲目 {}: {e}", path.display()),
-        }
+        catalog.push(TrackEntry::unloaded_from_path(path));
     }
+    Ok(catalog)
 }
 
-fn build_track_catalog(
+fn resolve_default_media_dir() -> PathBuf {
+    let cwd = PathBuf::from("assets/audio");
+    if cwd.is_dir() {
+        return cwd;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/audio");
+    if manifest.is_dir() {
+        return manifest;
+    }
+    cwd
+}
+
+fn build_track_catalog_with_media_dir(
     room: &LoadedRoom,
+    media_dir_override: Option<&Path>,
     audio_override: Option<&Path>,
-) -> (Vec<TrackEntry>, usize) {
-    let mut catalog = Vec::new();
-    discover_audio_dir(Path::new("assets/audio"), &mut catalog);
-    discover_audio_dir(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/audio"),
-        &mut catalog,
-    );
+) -> (
+    Vec<TrackEntry>,
+    usize,
+    String,
+    Option<String>,
+    Option<String>,
+    DecodedTrackAudio,
+) {
+    let resolved_dir = match media_dir_override {
+        Some(p) => PathBuf::from(crate::import::sanitize_path_input(&p.to_string_lossy())),
+        None => resolve_default_media_dir(),
+    };
+    let media_dir_str = resolved_dir.to_string_lossy().into_owned();
+    let mut media_dir_status: Option<String> = None;
+    let mut media_dir_error: Option<String> = None;
+
+    let mut catalog = match scan_media_dir(&resolved_dir) {
+        Ok(entries) => {
+            if entries.is_empty() {
+                media_dir_status = Some("0 files".into());
+                if media_dir_override.is_some() {
+                    media_dir_error = Some(format!(
+                        "媒体目录中未找到 .flac / .wav 文件: {}",
+                        resolved_dir.display()
+                    ));
+                }
+            } else {
+                media_dir_status = Some(format!("{} files", entries.len()));
+            }
+            entries
+        }
+        Err(e) => {
+            if media_dir_override.is_some() {
+                media_dir_error = Some(e);
+            }
+            Vec::new()
+        }
+    };
 
     let preferred_path = audio_override.map(Path::to_path_buf).or_else(|| {
+        // 用户显式指定 `--media-dir` 时，以该目录曲目为唯一真源（不再自动追加 room_pack 默认音频）
+        if media_dir_override.is_some() {
+            return None;
+        }
         room.pack
             .default_sources
             .first()
@@ -2933,7 +4383,7 @@ fn build_track_catalog(
             .filter(|p| p.exists())
     });
 
-    let active_idx = if let Some(ref p) = preferred_path {
+    let mut active_idx = if let Some(ref p) = preferred_path {
         let canon = canonical_opt(p);
         if let Some(pos) = canon
             .as_ref()
@@ -2941,39 +4391,88 @@ fn build_track_catalog(
         {
             pos
         } else {
-            match load_track_entry_from_path(p) {
-                Ok(entry) => {
-                    let pos = catalog.len();
-                    catalog.push(entry);
-                    pos
-                }
-                Err(e) => {
-                    eprintln!("[rart-ar audio] 加载指定干声 {} 失败: {e}", p.display());
-                    0
-                }
-            }
+            let pos = catalog.len();
+            catalog.push(TrackEntry::unloaded_from_path(p.clone()));
+            pos
         }
     } else {
         0
     };
 
     if catalog.is_empty() {
-        let fs = 48_000.0;
-        let (l, r, m) = synth_test_stereo_arpeggio(fs, 4.0);
-        let stereo = [TrackAudio::new(l, fs), TrackAudio::new(r, fs)];
-        catalog.push(TrackEntry {
-            label_en: "Built-in Stereo Test Pluck (48 kHz)".into(),
-            label_zh: "内置立体声测试拨弦 (48 kHz)".into(),
-            canonical_key: None,
-            channels: vec![stereo[0].clone(), stereo[1].clone()],
-            stereo,
-            mono: TrackAudio::new(m, fs),
-        });
-        return (catalog, 0);
+        let builtin = TrackEntry::builtin_test_chord();
+        let decoded = builtin
+            .loaded()
+            .cloned()
+            .expect("built-in chord is always loaded");
+        catalog.push(builtin);
+        return (
+            catalog,
+            0,
+            media_dir_str,
+            Some("0 files (built-in chord)".into()),
+            media_dir_error,
+            decoded,
+        );
     }
 
-    let idx = active_idx.min(catalog.len() - 1);
-    (catalog, idx)
+    active_idx = active_idx.min(catalog.len() - 1);
+    // 启动期**仅解码当前活动的那 1 首**（其余保持 Unloaded，按需异步解码）
+    let mut active_decoded: Option<DecodedTrackAudio> = None;
+    let try_order: Vec<usize> = std::iter::once(active_idx)
+        .chain((0..catalog.len()).filter(|&i| i != active_idx))
+        .collect();
+    for idx in try_order {
+        let maybe_path = match &catalog[idx].data {
+            TrackAudioData::Unloaded(p) => Some(p.clone()),
+            TrackAudioData::Loaded(d) => {
+                active_idx = idx;
+                active_decoded = Some(d.clone());
+                break;
+            }
+        };
+        if let Some(p) = maybe_path {
+            match decode_track_from_path(&p) {
+                Ok(decoded) => {
+                    catalog[idx].data = TrackAudioData::Loaded(decoded.clone());
+                    active_idx = idx;
+                    active_decoded = Some(decoded);
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("[rart-ar audio] 解码初始干声 {} 失败: {e}", p.display());
+                    media_dir_error = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(decoded) = active_decoded {
+        (
+            catalog,
+            active_idx,
+            media_dir_str,
+            media_dir_status,
+            media_dir_error,
+            decoded,
+        )
+    } else {
+        let builtin = TrackEntry::builtin_test_chord();
+        let decoded = builtin
+            .loaded()
+            .cloned()
+            .expect("built-in chord is always loaded");
+        let idx = catalog.len();
+        catalog.push(builtin);
+        (
+            catalog,
+            idx,
+            media_dir_str,
+            media_dir_status,
+            media_dir_error,
+            decoded,
+        )
+    }
 }
 
 fn synth_test_stereo_arpeggio(fs: f64, dur_s: f64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -3012,6 +4511,15 @@ fn synth_test_stereo_arpeggio(fs: f64, dur_s: f64) -> (Vec<f32>, Vec<f32>, Vec<f
         }
     }
     (left, right, mono)
+}
+
+/// 轻量后台音频曲目解码轮询系统（无条件运行）：
+/// 仅收割后台曲目解码结果；在 `AppMode::Baker` 期间绝不唤醒或触碰 `SpatialSession`。
+pub fn poll_audio_background_system(
+    mode: Res<State<crate::ui::AppMode>>,
+    mut audio: NonSendMut<AudioBridge>,
+) {
+    audio.poll_track_decode(*mode.get() == crate::ui::AppMode::Renderer);
 }
 
 /// 三段式连续漫游音频同步（`PLAN25 Phase 1.5`）。
@@ -3298,12 +4806,14 @@ mod tests {
         let pr = audio_dir.join("pop_rock_protofunk.flac");
         let t1 = load_track_entry_from_path(&sq).expect("应能原生解码弦乐四重奏 FLAC");
         let t2 = load_track_entry_from_path(&pr).expect("应能原生解码流行摇滚 FLAC");
-        assert!((t1.mono.fs - 48_000.0).abs() < 1.0);
-        assert!((t2.mono.fs - 48_000.0).abs() < 1.0);
-        assert!(t1.stereo[0].samples.len() > 48_000 * 60);
-        assert!(t2.stereo[0].samples.len() > 48_000 * 60);
-        let peak1 = t1.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-        let peak2 = t2.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        let d1 = t1.loaded().expect("t1 应已解码");
+        let d2 = t2.loaded().expect("t2 应已解码");
+        assert!((d1.mono.fs - 48_000.0).abs() < 1.0);
+        assert!((d2.mono.fs - 48_000.0).abs() < 1.0);
+        assert!(d1.stereo[0].samples.len() > 48_000 * 60);
+        assert!(d2.stereo[0].samples.len() > 48_000 * 60);
+        let peak1 = d1.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        let peak2 = d2.mono.samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(peak1 > 0.1 && peak1 <= 1.05, "弦乐峰值异常: {peak1}");
         assert!(peak2 > 0.1 && peak2 <= 1.05, "摇滚峰值异常: {peak2}");
     }
@@ -4318,5 +5828,922 @@ mod tests {
 
         // M4：`--no-audio` 下重连必须明确拒绝，不得伪装成功
         assert!(bridge.retry_audio_session().is_err());
+    }
+
+    /// P0 事实隔离单测：`suspend_for_baker()` 必须丢弃会话、清空实时输入/头追运行态、
+    /// 取消进行中的热重载淡变、完整保留恢复快照，且 `resume_from_baker()` 干净恢复不泄漏标志。
+    #[test]
+    fn suspend_for_baker_drops_session_and_preserves_state_for_resume() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -3.5, true);
+        assert!(!bridge.is_audio_suspended());
+
+        // 模拟运行中的 Renderer 状态：正在播放 + 实时虚拟输入开启 + RP2040 头追 + 进行中的热重载淡出
+        bridge.playing = true;
+        bridge.live_input_active = true;
+        bridge.tracker_mode = HeadTrackerMode::Rp2040Serial;
+        bridge.tracker_ui_mode = HeadTrackerMode::Rp2040Serial;
+        bridge.tracker_status = Some("RP2040 (COM4)".into());
+        bridge.tracker_connected_at = Some(Instant::now());
+        let prepared = prepare_hot_reload(Arc::clone(&room.bundle)).expect("预处理");
+        bridge.stage_hot_reload(prepared).expect("提交热重载");
+        assert!(bridge.hot_reload_active());
+        // 推进一帧淡出，确保 suspend_for_baker 能干净取消淡变并恢复 master_gain_db
+        bridge.tick_hot_reload();
+
+        bridge.suspend_for_baker();
+
+        assert!(bridge.is_audio_suspended(), "进入 Baker 后必须处于硬挂起态");
+        assert!(bridge.session.is_none(), "进入 Baker 后必须释放 SpatialSession");
+        assert!(!bridge.live_input_active, "进入 Baker 后必须关闭 live_input_active");
+        assert!(!bridge.playing, "进入 Baker 后 playing 必须为 false");
+        assert!(!bridge.hot_reload_active(), "进行中的热重载淡变必须被干净取消");
+        assert!(
+            (bridge.master_gain_db - (-3.5)).abs() < 1e-6,
+            "取消淡变后 master_gain_db 必须回到目标值，实际 {}",
+            bridge.master_gain_db
+        );
+        assert_eq!(bridge.tracker_mode, HeadTrackerMode::ExternalMouse);
+        assert!(bridge.tracker_status.is_none());
+        assert!(bridge.tracker_connected_at.is_none());
+
+        let snap = bridge
+            .suspended_for_baker
+            .expect("必须保存 SuspendedAudioSnapshot");
+        assert!(snap.was_playing, "必须保留 was_playing");
+        assert!(snap.was_live_input_active, "必须保留 was_live_input_active");
+        assert_eq!(
+            snap.tracker_mode,
+            Some(HeadTrackerMode::Rp2040Serial),
+            "必须保留 tracker_mode"
+        );
+
+        // 幂等性校验：重复调用 suspend_for_baker 不得把已捕获快照覆写成 false/None
+        bridge.suspend_for_baker();
+        assert_eq!(bridge.suspended_for_baker, Some(snap));
+
+        // 挂起期间修改布局/音箱参数仅更新视觉修订号，不崩溃、不打开会话
+        let vis0 = bridge.visual_revision;
+        bridge.set_layout_mode(SpeakerLayoutMode::MonoCenter);
+        assert!(bridge.visual_revision > vis0);
+        assert!(bridge.session.is_none());
+        assert!(bridge.is_audio_suspended());
+
+        // resume_from_baker 必须消耗快照且在 --no-audio 下不泄漏过期的播放/输入/头追状态
+        bridge
+            .resume_from_baker()
+            .expect("--no-audio 下 resume_from_baker 应干净返回 Ok");
+        assert!(!bridge.is_audio_suspended(), "恢复后挂起快照必须被消费");
+        assert!(bridge.session.is_none());
+        assert!(!bridge.playing, "--no-audio 下不得泄漏 playing=true");
+        assert!(!bridge.live_input_active, "--no-audio 下不得泄漏 live_input_active=true");
+        assert!(bridge.tracker_status.is_none());
+
+        // 直接以 Baker 模式启动（例如 --import）：启动期永不打开会话，处于挂起态
+        let baker_boot =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, false, true);
+        assert!(baker_boot.session.is_none(), "Baker 启动期不得打开 SpatialSession");
+        assert!(baker_boot.is_audio_suspended(), "Baker 启动期应直接处于挂起态");
+        assert!(!baker_boot.playing);
+        assert_eq!(
+            baker_boot.suspended_for_baker,
+            Some(SuspendedAudioSnapshot {
+                was_playing: true,
+                was_live_input_active: false,
+                tracker_mode: None,
+            })
+        );
+
+        // load_confirmed_bundle_for_renderer 在挂起态加载确认产物：不抢跑开设备，更新代数与 T60
+        let mut baker_boot = baker_boot;
+        let gen_before = baker_boot.bundle_generation;
+        let (t60, tris) = baker_boot
+            .load_confirmed_bundle_for_renderer(&room.bundle_path)
+            .expect("加载确认 .sabundle 应成功");
+        assert!(baker_boot.session.is_none(), "挂起态下加载产物不得提前开启音频流");
+        assert!(baker_boot.bundle_generation > gen_before);
+        assert_eq!(tris, room.bundle.geometry.num_triangles());
+        assert!(t60.iter().all(|v| v.is_finite()));
+    }
+
+    /// [HIGH #2] 提升一个 `2×2×2 m` 的自定义烘焙产物时，必须把所有扬声器 `placements`
+    /// 与 `scene.sources` 重适配到 `[-1, 1] × [-1, 1] × [0, 2]` 内部；切回启动 CR4 时恢复原锚点。
+    #[test]
+    fn promoting_small_baked_bundle_refits_all_speakers_inside_new_bbox() {
+        let room = cr4_room();
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, true, false);
+        let cr4_anchor = bridge.stage_anchor_rart;
+        let cr4_mp1 = bridge.mp1_target_rart;
+        let lo = [-1.0, -1.0, 0.0];
+        let hi = [1.0, 1.0, 2.0];
+        assert!(
+            bridge
+                .placements
+                .iter()
+                .any(|p| !AudioBridge::point_inside_bbox(p.acoustic_pos_rart, lo, hi)),
+            "CR4 初始扬声器应位于大礼堂坐标（超出 2×2×2 m 盒子）"
+        );
+
+        // 构造一个 2×2×2 m 的有效闭合盒子 .sabundle（基于 CR4 产物克隆拓扑/核并替换为 2×2×2 m 顶点）
+        let mut small = (*room.bundle).clone();
+        small.geometry.vertices = vec![
+            -1.0, -1.0, 0.0,
+             1.0, -1.0, 0.0,
+             1.0,  1.0, 0.0,
+            -1.0,  1.0, 0.0,
+            -1.0, -1.0, 2.0,
+             1.0, -1.0, 2.0,
+             1.0,  1.0, 2.0,
+            -1.0,  1.0, 2.0,
+        ];
+        small.geometry.triangles = vec![
+            0, 2, 1, 0, 3, 2, // bottom
+            4, 5, 6, 4, 6, 7, // top
+            0, 1, 5, 0, 5, 4, // front
+            3, 7, 6, 3, 6, 2, // back
+            0, 4, 7, 0, 7, 3, // left
+            1, 2, 6, 1, 6, 5, // right
+        ];
+        small.geometry.normals = vec![
+             0.0,  0.0, -1.0,  0.0,  0.0, -1.0,
+             0.0,  0.0,  1.0,  0.0,  0.0,  1.0,
+             0.0, -1.0,  0.0,  0.0, -1.0,  0.0,
+             0.0,  1.0,  0.0,  0.0,  1.0,  0.0,
+            -1.0,  0.0,  0.0, -1.0,  0.0,  0.0,
+             1.0,  0.0,  0.0,  1.0,  0.0,  0.0,
+        ];
+        small.geometry.material_ids = vec![0; 12];
+        small.topology.volume_m3 = 8.0;
+        small.topology.surface_m2 = 24.0;
+
+        let prepared = HotReloadPrepared {
+            bundle: Arc::new(small),
+            tri_count: 12,
+            t60_s: [0.45; 6],
+            room_cache_ok: true,
+        };
+        let (t60, tris) = bridge
+            .apply_confirmed_bundle_inner(prepared, PathBuf::from("small_2x2x2.sabundle"), false)
+            .expect("提升 2×2×2 m 烘焙产物应成功");
+        assert_eq!(tris, 12);
+        assert!(t60.iter().all(|v| v.is_finite()));
+        assert!(!bridge.is_startup_bundle);
+        assert!(!bridge.placements.is_empty());
+        assert!(!bridge.scene.sources.is_empty());
+
+        let lo = [-1.0, -1.0, 0.0];
+        let hi = [1.0, 1.0, 2.0];
+        for (i, pl) in bridge.placements.iter().enumerate() {
+            assert!(
+                AudioBridge::point_inside_bbox(pl.acoustic_pos_rart, lo, hi),
+                "placement[{i}] acoustic_pos {:?} 必须严格落在 2×2×2 m 包围盒内",
+                pl.acoustic_pos_rart
+            );
+            assert!(
+                AudioBridge::point_inside_bbox(pl.floor_pos_rart, lo, hi),
+                "placement[{i}] floor_pos {:?} 必须严格落在 2×2×2 m 包围盒内",
+                pl.floor_pos_rart
+            );
+        }
+        for (i, src) in bridge.scene.sources.iter().enumerate() {
+            assert!(
+                AudioBridge::point_inside_bbox(src.pos, lo, hi),
+                "scene.sources[{i}] pos {:?} 必须严格落在 2×2×2 m 包围盒内",
+                src.pos
+            );
+        }
+        let centroid = bridge
+            .placements_centroid_rart()
+            .expect("placements 质心必须存在");
+        assert!(
+            AudioBridge::point_inside_bbox(centroid, lo, hi),
+            "HUD 舞台方位质心 {:?} 必须在 2×2×2 m 盒子内",
+            centroid
+        );
+
+        // 切回启动 CR4：锚点、MP1 与启动标识必须完整还原
+        bridge
+            .restore_startup_bundle_for_renderer()
+            .expect("切回启动 CR4 应成功");
+        assert!(bridge.is_startup_bundle);
+        assert_eq!(bridge.stage_anchor_rart, cr4_anchor);
+        assert_eq!(bridge.mp1_target_rart, cr4_mp1);
+    }
+
+    /// [MEDIUM #6] 失败的 `resume_from_baker()` 必须保留 `suspended_for_baker` 意图供
+    /// `retry_audio_session()` 重用；且重连中头追连接失败的新 `tracker_error` 不得被清空。
+    #[test]
+    fn failed_resume_preserves_suspended_intent_and_tracker_error() {
+        let room = cr4_room();
+        // start_in_baker=true, no_audio=false：启动期不打开设备，使用不存在的 HRTF 确定性触发失败
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -2.0, false, true);
+        bridge.hrtf_path = Some(PathBuf::from("__nonexistent_rart_test_hrtf__.sahrf"));
+        let expected_snap = SuspendedAudioSnapshot {
+            was_playing: true,
+            was_live_input_active: true,
+            tracker_mode: Some(HeadTrackerMode::Rp2040Serial),
+        };
+        bridge.suspended_for_baker = Some(expected_snap);
+        bridge.tracker_ui_mode = HeadTrackerMode::Rp2040Serial;
+
+        // 1. resume_from_baker 失败后不得丢弃恢复意图
+        let err1 = bridge
+            .resume_from_baker()
+            .expect_err("缺失 HRTF 时 resume_from_baker 必须返回 Err");
+        assert!(err1.contains("HRTF") || err1.contains("失败"), "{err1}");
+        assert_eq!(
+            bridge.suspended_for_baker,
+            Some(expected_snap),
+            "resume_from_baker 失败后必须完整保留 suspended_for_baker 快照"
+        );
+        assert!(bridge.session.is_none());
+        assert!(!bridge.playing);
+        assert!(!bridge.live_input_active);
+
+        // 2. retry_audio_session 必须委托到 resume_from_baker 并在再次失败后仍保留原快照
+        let err2 = bridge
+            .retry_audio_session()
+            .expect_err("缺失 HRTF 时 retry_audio_session 必须返回 Err");
+        assert!(err2.contains("HRTF") || err2.contains("失败"), "{err2}");
+        assert_eq!(
+            bridge.suspended_for_baker,
+            Some(expected_snap),
+            "retry_audio_session 失败后必须继续保留 suspended_for_baker 快照"
+        );
+        assert!(
+            bridge.tracker_error.is_some(),
+            "降级后必须保留 tracker_error 说明，供 HUD 展示"
+        );
+
+        // 3. 头追连接失败时 tracker_error 必须写入且保持可见
+        bridge.selected_serial_port = "__NO_SUCH_PORT_999__".into();
+        bridge.connect_tracker(HeadTrackerMode::Rp2040Serial, 0.0);
+        assert!(
+            bridge.tracker_error.is_some(),
+            "connect_tracker 失败必须设置 tracker_error"
+        );
+        assert_eq!(bridge.tracker_mode, HeadTrackerMode::ExternalMouse);
+    }
+
+    /// 写入一份最小合法的 16-bit PCM 立体声 WAV 文件（用于单测，零外部依赖）。
+    fn write_test_pcm_wav(path: &Path, sample_rate: u32, frames: usize) {
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * block_align as u32;
+        let data_size = (frames as u32) * block_align as u32;
+        let riff_size = 36 + data_size;
+        let mut buf = Vec::with_capacity((44 + data_size) as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            let l = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12000.0) as i16;
+            let r = ((2.0 * std::f32::consts::PI * 554.37 * t).sin() * 12000.0) as i16;
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    /// 媒体目录惰性扫描 + 异步按需解码 + 损坏 WAV 容错 + 空目录回退 + Baker 模式隔离守卫。
+    #[test]
+    fn media_dir_lazy_scan_async_decode_corrupt_error_and_baker_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "rart_ar_media_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_wav = dir.join("alpha_tone.wav");
+        let good_wav_2 = dir.join("beta_tone.WAV");
+        let corrupt_wav = dir.join("corrupt_bad.wav");
+        let readme_txt = dir.join("notes.txt");
+        write_test_pcm_wav(&good_wav, 48_000, 4800);
+        write_test_pcm_wav(&good_wav_2, 48_000, 2400);
+        std::fs::write(&corrupt_wav, b"NOT_A_VALID_WAV_HEADER").unwrap();
+        std::fs::write(&readme_txt, b"ignore me").unwrap();
+
+        // 1. 轻量扫描：枚举 .wav/.WAV，忽略 .txt，且**零提前解码**（全部处于 Unloaded）
+        let quoted = PathBuf::from(format!("\"{}\"", dir.display()));
+        let scanned = scan_media_dir(&quoted).expect("扫描媒体目录应成功");
+        assert_eq!(scanned.len(), 3, "应枚举 3 个音频文件并忽略 .txt: {}", scanned.len());
+        assert!(
+            scanned.iter().all(|e| !e.is_loaded()),
+            "目录扫描绝不能提前解码任何曲目"
+        );
+
+        // 2. 在 AudioBridge 上按需异步解码 + 损坏 WAV 容错不打断当前活动曲目
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start_for_mode_with_media(
+            &room,
+            None,
+            Some(&dir),
+            None,
+            None,
+            None,
+            -1.0,
+            true,
+            false,
+        );
+        assert_eq!(bridge.track_catalog.len(), 3);
+        assert!(bridge.track_catalog[0].is_loaded(), "启动时应只解码首条活动曲目");
+        assert!(!bridge.track_catalog[1].is_loaded(), "其余曲目必须保持惰性 Unloaded");
+        assert!(!bridge.track_catalog[2].is_loaded());
+
+        // 切到第 1 首（beta_tone.WAV）：异步解码完成并更新活动曲目
+        bridge.select_track(1);
+        assert!(bridge.track_loading_label.is_some());
+        for _ in 0..200 {
+            bridge.poll_track_decode(true);
+            if bridge.track_loading_label.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(bridge.track_loading_label.is_none());
+        assert_eq!(bridge.active_track_idx, Some(1));
+        assert!(bridge.track_catalog[1].is_loaded());
+        assert!(bridge.media_dir_error.is_none());
+
+        // 切到损坏 WAV（索引 2）：保留当前第 1 首活动曲目且给出非致命 media_dir_error
+        bridge.select_track(2);
+        for _ in 0..200 {
+            bridge.poll_track_decode(true);
+            if bridge.track_loading_label.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bridge.active_track_idx, Some(1), "损坏文件解码失败不得打断当前曲目");
+        assert!(bridge.media_dir_error.is_some(), "损坏文件必须展示清晰错误");
+
+        // 3. 模式隔离守卫：在 Baker 挂起态完成异步解码时，静默更新缓存，绝不恢复/启动音频会话
+        let mut baker_bridge = AudioBridge::start_for_mode_with_media(
+            &room,
+            None,
+            Some(&dir),
+            None,
+            None,
+            None,
+            -1.0,
+            false,
+            true,
+        );
+        assert!(baker_bridge.is_audio_suspended());
+        assert!(baker_bridge.session.is_none());
+        baker_bridge.select_track(1);
+        for _ in 0..200 {
+            baker_bridge.poll_track_decode(false);
+            if baker_bridge.track_loading_label.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(baker_bridge.active_track_idx, Some(1), "Baker 下仍应记录目标曲目供返回 Renderer 使用");
+        assert!(baker_bridge.session.is_none(), "Baker 下完成曲目解码绝不能打开 SpatialSession");
+        assert!(baker_bridge.is_audio_suspended(), "Baker 下必须继续保持硬挂起态");
+
+        // 4. 空目录回退到内置合成立体声测试和弦（绝不空目录 panic）
+        let empty_dir = dir.join("empty_sub");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        bridge.rescan_media_dir(Some(&empty_dir.to_string_lossy()));
+        assert_eq!(bridge.track_catalog.len(), 1);
+        assert!(bridge.track_catalog[0].is_loaded());
+        assert!(bridge.track_catalog[0].label_en.contains("Built-in"));
+        assert!(bridge.media_dir_error.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 输出设备切换在 Baker 硬挂起态与 `--no-audio` 下仅更新偏好，绝不偷偷打开音频流。
+    #[test]
+    fn output_device_selector_respects_baker_suspension_and_no_audio() {
+        let room = cr4_room();
+
+        // 1. Baker 离线挂起态
+        let mut baker_bridge = AudioBridge::start_for_mode(
+            &room,
+            None,
+            None,
+            None,
+            None,
+            -1.0,
+            false,
+            true,
+        );
+        assert!(baker_bridge.is_audio_suspended());
+        assert!(baker_bridge.session.is_none());
+        assert_eq!(baker_bridge.selected_output_device_preference(), None);
+
+        baker_bridge
+            .select_output_device(Some("KM_HA04_Pro".into()))
+            .expect("Baker 挂起态切换偏好应返回 Ok");
+        assert_eq!(
+            baker_bridge.selected_output_device_preference(),
+            Some("KM_HA04_Pro")
+        );
+        assert!(baker_bridge.output_device_error.is_none());
+        assert!(baker_bridge.session.is_none(), "Baker 下绝不能启动实时音频会话");
+        assert!(baker_bridge.is_audio_suspended());
+
+        // 空白字符串或 None 应归一为系统默认
+        baker_bridge
+            .select_output_device(Some("   ".into()))
+            .expect("空白设备名应归一为系统默认");
+        assert_eq!(baker_bridge.selected_output_device_preference(), None);
+        assert!(baker_bridge.session.is_none());
+
+        // 2. `--no-audio` 模式
+        let mut muted_bridge = AudioBridge::start_for_mode(
+            &room,
+            None,
+            None,
+            None,
+            None,
+            -1.0,
+            true,
+            false,
+        );
+        assert!(muted_bridge.no_audio);
+        assert!(muted_bridge.session.is_none());
+        muted_bridge
+            .select_output_device(Some("USB Reference DAC".into()))
+            .expect("--no-audio 下更新设备偏好应返回 Ok");
+        assert_eq!(
+            muted_bridge.selected_output_device_preference(),
+            Some("USB Reference DAC")
+        );
+        assert!(muted_bridge.output_device_error.is_none());
+        assert!(muted_bridge.session.is_none());
+    }
+
+    /// 切换到不存在的输出设备失败时，必须回滚原设备偏好、记录 `output_device_error` 且不 panic。
+    #[test]
+    fn output_device_switch_failure_rolls_back_and_records_error() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start_for_mode(
+            &room,
+            None,
+            None,
+            None,
+            Some("Prev_Working_DAC".into()),
+            -1.0,
+            false,
+            true,
+        );
+        // 模拟已在 Renderer 运行态但请求切换到拔出/不存在的 DAC
+        bridge.suspended_in_baker_mode = false;
+        bridge.suspended_for_baker = None;
+        let err = bridge
+            .select_output_device(Some("__rart_ar_nonexistent_dac_99999__".into()))
+            .expect_err("不存在的输出设备必须返回 Err");
+        assert!(
+            err.contains("Output device switch failed") || err.contains("切换输出设备失败"),
+            "错误信息应包含清晰切换失败说明: {err}"
+        );
+        assert_eq!(
+            bridge.selected_output_device_preference(),
+            Some("Prev_Working_DAC"),
+            "切换失败后必须把偏好回滚为先前的设备"
+        );
+        assert!(
+            bridge.output_device_error.is_some(),
+            "切换失败后必须记录 output_device_error 供 HUD 展示"
+        );
+    }
+
+    fn make_2x2x2_prepared(room: &LoadedRoom) -> HotReloadPrepared {
+        let mut small = (*room.bundle).clone();
+        small.geometry.vertices = vec![
+            -1.0, -1.0, 0.0,
+             1.0, -1.0, 0.0,
+             1.0,  1.0, 0.0,
+            -1.0,  1.0, 0.0,
+            -1.0, -1.0, 2.0,
+             1.0, -1.0, 2.0,
+             1.0,  1.0, 2.0,
+            -1.0,  1.0, 2.0,
+        ];
+        small.geometry.triangles = vec![
+            0, 2, 1, 0, 3, 2,
+            4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4,
+            3, 7, 6, 3, 6, 2,
+            0, 4, 7, 0, 7, 3,
+            1, 2, 6, 1, 6, 5,
+        ];
+        small.geometry.normals = vec![
+             0.0,  0.0, -1.0,  0.0,  0.0, -1.0,
+             0.0,  0.0,  1.0,  0.0,  0.0,  1.0,
+             0.0, -1.0,  0.0,  0.0, -1.0,  0.0,
+             0.0,  1.0,  0.0,  0.0,  1.0,  0.0,
+            -1.0,  0.0,  0.0, -1.0,  0.0,  0.0,
+             1.0,  0.0,  0.0,  1.0,  0.0,  0.0,
+        ];
+        small.geometry.material_ids = vec![0; 12];
+        small.topology.volume_m3 = 8.0;
+        small.topology.surface_m2 = 24.0;
+        HotReloadPrepared {
+            bundle: Arc::new(small),
+            tri_count: 12,
+            t60_s: [0.45; 6],
+            room_cache_ok: true,
+        }
+    }
+
+    /// [H1] 切离 CR4 再切回时必须完整恢复用户的自定义 CR4 rigs / channel_routes / last_sub_delay_ms；
+    /// 切入自定义房间时若用户自定义 rigs 已完整落在新房间内则不得盲目覆写；
+    /// 且 `apply_confirmed_bundle_inner` 失败回滚必须一并还原 `channel_routes` 与 `last_sub_delay_ms`。
+    #[test]
+    fn h1_custom_rigs_preserved_across_ab_switch_and_rollback_restores_routes_and_sub_delay() {
+        let room = cr4_room();
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, true, false);
+
+        // 1. 在 CR4 原始房添加自定义装配 + 自定义通道路由 + 自定义 sub delay
+        let custom_idx = bridge
+            .add_rig(
+                MountAssembly::FreeMount {
+                    acoustic_pos_rart: [0.2, 0.3, 1.2],
+                    yaw_deg: 0.0,
+                    pitch_deg: 0.0,
+                    roll_deg: 0.0,
+                },
+                SpeakerRole::CompactSubwoofer,
+            )
+            .expect("新增自定义装配应成功");
+        let custom_id = bridge.rigs[custom_idx].id.clone();
+        bridge.channel_routes[0] = Some(5);
+        bridge.last_sub_delay_ms = 4.25;
+        let orig_rig_count = bridge.rigs.len();
+        assert!(bridge.custom_rigs_active);
+
+        // 2. 切入 2×2×2 m 烘焙房（CR4 的旧 rigs 越界会被重适配到 2×2×2 m 内）
+        let small_prep = make_2x2x2_prepared(&room);
+        bridge
+            .apply_confirmed_bundle_inner(small_prep, PathBuf::from("small_h1.sabundle"), false)
+            .expect("切入 2×2×2 m 房间应成功");
+        assert!(!bridge.is_startup_bundle);
+
+        // 3. 切回 CR4 启动房：必须无损还原自定义装配、custom_rigs_active、channel_routes 与 last_sub_delay_ms
+        bridge
+            .restore_startup_bundle_for_renderer()
+            .expect("切回 CR4 启动房应成功");
+        assert!(bridge.is_startup_bundle);
+        assert!(bridge.custom_rigs_active, "返回 CR4 必须保留 custom_rigs_active");
+        assert_eq!(bridge.rigs.len(), orig_rig_count, "返回 CR4 必须恢复自定义装配数量");
+        assert!(
+            bridge.rigs.iter().any(|r| r.id == custom_id),
+            "返回 CR4 必须恢复用户自定义的 {custom_id}"
+        );
+        assert_eq!(bridge.channel_routes[0], Some(5), "返回 CR4 必须恢复 channel_routes");
+        assert!(
+            (bridge.last_sub_delay_ms - 4.25).abs() < 1e-6,
+            "返回 CR4 必须恢复 last_sub_delay_ms"
+        );
+
+        // 4. 若自定义 rigs 本身已经全部严格落在目标自定义房包围盒内，切入时不盲目覆写
+        let mut fit_bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, true, false);
+        fit_bridge.rigs = vec![SpeakerRigNode {
+            id: "IN_BOX_CUSTOM".into(),
+            label: "In-Box Custom".into(),
+            role: SpeakerRole::FullRange,
+            visual_kind: SpeakerVisualKind::GenericMonitor,
+            speaker_key: None,
+            gain_db: -6.0,
+            channel_route: Some(3),
+            mirror_pair_id: None,
+            mount: MountAssembly::FreeMount {
+                acoustic_pos_rart: [0.0, 0.0, 1.0],
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+            },
+        }];
+        fit_bridge.custom_rigs_active = true;
+        fit_bridge.sync_rigs_to_audio(0.080);
+        fit_bridge
+            .apply_confirmed_bundle_inner(
+                make_2x2x2_prepared(&room),
+                PathBuf::from("small_keep_custom.sabundle"),
+                false,
+            )
+            .expect("切入 2×2×2 m 房间应成功");
+        assert_eq!(fit_bridge.rigs.len(), 1);
+        assert_eq!(
+            fit_bridge.rigs[0].id, "IN_BOX_CUSTOM",
+            "已完全落在新房间包围盒内的自定义装配绝不能被盲目覆写"
+        );
+
+        // 5. 失败回滚：模拟 Renderer 活跃态下因 HRTF 缺失导致换包失败，必须回滚 channel_routes 与 last_sub_delay_ms
+        let mut rb_bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, false, true);
+        rb_bridge.suspended_in_baker_mode = false;
+        rb_bridge.suspended_for_baker = None;
+        rb_bridge.hrtf_path = Some(PathBuf::from("__missing_hrtf_h1_rollback__.sahrf"));
+        rb_bridge.channel_routes[0] = Some(7);
+        rb_bridge.last_sub_delay_ms = 6.75;
+        let err = rb_bridge
+            .apply_confirmed_bundle_inner(
+                make_2x2x2_prepared(&room),
+                PathBuf::from("small_fail.sabundle"),
+                false,
+            )
+            .expect_err("缺失 HRTF 时换包应失败并触发回滚");
+        assert!(err.contains("失败"), "{err}");
+        assert!(rb_bridge.is_startup_bundle, "失败回滚必须恢复原 startup 标记");
+        assert_eq!(
+            rb_bridge.channel_routes[0],
+            Some(7),
+            "失败回滚必须恢复 channel_routes"
+        );
+        assert!(
+            (rb_bridge.last_sub_delay_ms - 6.75).abs() < 1e-6,
+            "失败回滚必须恢复 last_sub_delay_ms"
+        );
+    }
+
+    /// [H2] 在 `2×2×2 m` 自定义房间中调大 `set_stereo_spacing_m(10.0)` 或切换 `Surround51` 布局，
+    /// 所有 `placements`、`scene.sources` 与 `rigs` 都必须严格落在 `[-1, 1] × [-1, 1] × [0, 2]` 内。
+    #[test]
+    fn h2_small_room_speaker_edits_clamp_all_placements_and_rigs_inside_bbox() {
+        let room = cr4_room();
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, true, false);
+        bridge
+            .apply_confirmed_bundle_inner(
+                make_2x2x2_prepared(&room),
+                PathBuf::from("small_h2.sabundle"),
+                false,
+            )
+            .expect("提升 2×2×2 m 房间应成功");
+
+        let lo = [-1.0, -1.0, 0.0];
+        let hi = [1.0, 1.0, 2.0];
+        let (min_sp, max_sp) = bridge.active_room_spacing_bounds_m();
+        assert!(min_sp <= 0.4 + 1e-6 && max_sp <= 1.5 + 1e-6, "2 m 房箱距上限应受房间净宽约束: ({min_sp}, {max_sp})");
+
+        // 1. 拉满箱距 10 m
+        bridge.set_stereo_spacing_m(10.0);
+        assert!(
+            bridge.stereo_spacing_m <= max_sp + 1e-4,
+            "stereo_spacing_m 必须被钳位到房间可用宽度内: {}",
+            bridge.stereo_spacing_m
+        );
+        for pl in &bridge.placements {
+            assert!(
+                AudioBridge::point_inside_bbox(pl.acoustic_pos_rart, lo, hi)
+                    && AudioBridge::point_inside_bbox(pl.floor_pos_rart, lo, hi),
+                "Stereo 10m 钳位后 placement {} 越界: ac={:?}, fl={:?}",
+                pl.id,
+                pl.acoustic_pos_rart,
+                pl.floor_pos_rart
+            );
+        }
+        for src in &bridge.scene.sources {
+            assert!(
+                AudioBridge::point_inside_bbox(src.pos, lo, hi),
+                "Stereo 10m 钳位后 source {} 越界: {:?}",
+                src.name,
+                src.pos
+            );
+        }
+
+        // 2. 切换 5.1 环绕布局（6 声道）
+        bridge.set_layout_mode(SpeakerLayoutMode::Surround51);
+        assert_eq!(bridge.placements.len(), 6);
+        assert_eq!(bridge.scene.sources.len(), 6);
+        assert_eq!(bridge.rigs.len(), 6);
+        for pl in &bridge.placements {
+            assert!(
+                AudioBridge::point_inside_bbox(pl.acoustic_pos_rart, lo, hi)
+                    && AudioBridge::point_inside_bbox(pl.floor_pos_rart, lo, hi),
+                "Surround51 placement {} 越界: ac={:?}, fl={:?}",
+                pl.id,
+                pl.acoustic_pos_rart,
+                pl.floor_pos_rart
+            );
+        }
+        for src in &bridge.scene.sources {
+            assert!(
+                AudioBridge::point_inside_bbox(src.pos, lo, hi),
+                "Surround51 source {} 越界: {:?}",
+                src.name,
+                src.pos
+            );
+        }
+        for rig in &bridge.rigs {
+            let ev = evaluate_rig_kinematics(rig);
+            assert!(
+                AudioBridge::point_inside_bbox(ev.acoustic_pos_rart, lo, hi)
+                    && AudioBridge::point_inside_bbox(ev.floor_pos_rart, lo, hi),
+                "Surround51 rig {} 越界: ac={:?}, fl={:?}",
+                rig.id,
+                ev.acoustic_pos_rart,
+                ev.floor_pos_rart
+            );
+        }
+    }
+
+    /// [M1 + M2] Renderer 降级态（`suspended_in_baker_mode == false` 但保留 `suspended_for_baker` 恢复意图）下，
+    /// 选择新输出设备必须立即触发重连尝试（绝不静默 defer），失败时回滚偏好、记录错误并保留原恢复意图。
+    #[test]
+    fn m1_m2_degraded_renderer_device_switch_attempts_resume_and_preserves_intent() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start_for_mode(
+            &room,
+            None,
+            None,
+            None,
+            Some("Old_Unplugged_DAC".into()),
+            -2.0,
+            false,
+            true,
+        );
+        bridge.hrtf_path = Some(PathBuf::from("__missing_hrtf_m1_m2__.sahrf"));
+        let expected_snap = SuspendedAudioSnapshot {
+            was_playing: true,
+            was_live_input_active: true,
+            tracker_mode: Some(HeadTrackerMode::OpenTrackUdp),
+        };
+        bridge.suspended_for_baker = Some(expected_snap);
+        assert!(bridge.suspended_in_baker_mode);
+
+        // 1. 尝试进入 Renderer 失败：退出 Baker 挂起态（`suspended_in_baker_mode == false`），但保留 `suspended_for_baker`
+        assert!(bridge.resume_from_baker().is_err());
+        assert!(
+            !bridge.suspended_in_baker_mode,
+            "resume_from_baker 失败后已进入 Renderer 降级态，suspended_in_baker_mode 必须为 false"
+        );
+        assert!(!bridge.is_audio_suspended());
+        assert_eq!(bridge.suspended_for_baker, Some(expected_snap));
+
+        // 2. 在降级态切换新输出设备：绝不当作 Baker 态静默返回 Ok，必须立刻触发 resume_from_baker 重连尝试
+        let err = bridge
+            .select_output_device(Some("New_USB_DAC".into()))
+            .expect_err("降级态选设备必须立即触发重连尝试并在 HRTF 缺失时返回 Err");
+        assert!(
+            err.contains("Output device switch failed") || err.contains("切换输出设备失败"),
+            "{err}"
+        );
+        assert_eq!(
+            bridge.selected_output_device_preference(),
+            Some("Old_Unplugged_DAC"),
+            "重连失败后必须回滚设备偏好"
+        );
+        assert!(bridge.output_device_error.is_some());
+        assert_eq!(
+            bridge.suspended_for_baker,
+            Some(expected_snap),
+            "重连失败后必须完整保留原恢复意图快照供下次选择好设备时还原"
+        );
+    }
+
+    /// [M6] `rescan_media_dir` 遇到损坏的首个 `.wav` 时，绝不得将该损坏文件标为 `active_track_idx`，
+    /// 同时保留当前真实播放曲目标签与非致命错误提示，后续切到有效曲目才更新 `active_track_idx`。
+    #[test]
+    fn m6_rescan_media_dir_with_corrupt_first_wav_never_marks_corrupt_track_active() {
+        let base = std::env::temp_dir().join(format!(
+            "rart_ar_m6_media_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let good_dir = base.join("good_initial");
+        let mixed_dir = base.join("mixed_corrupt_first");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::create_dir_all(&mixed_dir).unwrap();
+
+        write_test_pcm_wav(&good_dir.join("initial_valid.wav"), 48_000, 2400);
+        std::fs::write(mixed_dir.join("00_corrupt.wav"), b"BAD_WAV_DATA").unwrap();
+        write_test_pcm_wav(&mixed_dir.join("01_valid.wav"), 48_000, 2400);
+
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start_for_mode_with_media(
+            &room,
+            None,
+            Some(&good_dir),
+            None,
+            None,
+            None,
+            -1.0,
+            true,
+            false,
+        );
+        assert_eq!(bridge.active_track_idx, Some(0));
+        let initial_label = bridge.audio_label.clone();
+
+        // 切到以损坏文件打头的新目录：解码完成前 active_track_idx 必须为 None（绝不预标 0）
+        bridge.rescan_media_dir(Some(&mixed_dir.to_string_lossy()));
+        assert_eq!(
+            bridge.active_track_idx, None,
+            "新目录首曲未解码成功前不得误标为 active"
+        );
+        assert_eq!(bridge.pending_track_idx, Some(0));
+
+        // 轮询直到异步解码返回错误：active_track_idx 必须保持 None，播放标签保持旧曲目
+        for _ in 0..200 {
+            bridge.poll_track_decode(true);
+            if bridge.track_loading_label.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bridge.active_track_idx, None,
+            "首曲损坏解码失败后绝不能高亮损坏曲目为 active"
+        );
+        assert_eq!(bridge.pending_track_idx, None);
+        assert!(bridge.media_dir_error.is_some());
+        assert_eq!(
+            bridge.audio_label, initial_label,
+            "损坏文件失败时 audio_label 必须仍反映当前真实播放曲目"
+        );
+
+        // 点击第 1 首有效 WAV：解码成功后 active_track_idx 精确变为 Some(1) 且清空错误
+        bridge.select_track(1);
+        for _ in 0..200 {
+            bridge.poll_track_decode(true);
+            if bridge.track_loading_label.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bridge.active_track_idx, Some(1));
+        assert!(bridge.media_dir_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// [H1 边界回归] `startup → startup` 重载（例如经磁盘产物列表重新加载当前启动 CR4 `.sabundle` 或再次调用
+    /// `restore_startup_bundle_for_renderer`）必须完整保留用户自定义装配、`custom_rigs_active == true`、
+    /// `channel_routes` 与 `last_sub_delay_ms`，绝不回退为默认模板。
+    #[test]
+    fn h1_startup_to_startup_reload_preserves_custom_rigs() {
+        let room = cr4_room();
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -1.0, true, false);
+        assert!(bridge.is_startup_bundle);
+
+        // 自定义编辑启动房间的装配、通道路由与子低延迟
+        let added_idx = bridge
+            .add_rig(
+                MountAssembly::FreeMount {
+                    acoustic_pos_rart: [0.5, -0.4, 1.35],
+                    yaw_deg: 0.0,
+                    pitch_deg: 0.0,
+                    roll_deg: 0.0,
+                },
+                SpeakerRole::CompactSubwoofer,
+            )
+            .expect("新增自定义装配应成功");
+        let added_id = bridge.rigs[added_idx].id.clone();
+        let expected_rig_count = bridge.rigs.len();
+        bridge.channel_routes[0] = Some(6);
+        bridge.last_sub_delay_ms = 3.75;
+        assert!(bridge.custom_rigs_active);
+
+        // 1. 通过磁盘路径原地重载启动 CR4 .sabundle（startup → startup）
+        let prepared = prepare_hot_reload(Arc::clone(&room.bundle)).unwrap();
+        bridge
+            .apply_prepared_bundle_for_renderer(prepared, room.bundle_path.clone())
+            .expect("startup → startup 磁盘重载应成功");
+        assert!(bridge.is_startup_bundle);
+        assert!(
+            bridge.custom_rigs_active,
+            "startup → startup 重载必须保持 custom_rigs_active == true"
+        );
+        assert_eq!(bridge.rigs.len(), expected_rig_count);
+        assert!(
+            bridge.rigs.iter().any(|r| r.id == added_id),
+            "startup → startup 重载必须保留自定义装配 {added_id}"
+        );
+        assert_eq!(bridge.channel_routes[0], Some(6));
+        assert!((bridge.last_sub_delay_ms - 3.75).abs() < 1e-6);
+
+        // 2. 再次调用 restore_startup_bundle_for_renderer（startup → startup）同样无损保留
+        bridge
+            .restore_startup_bundle_for_renderer()
+            .expect("重复 restore_startup_bundle_for_renderer 应成功");
+        assert!(bridge.custom_rigs_active);
+        assert_eq!(bridge.rigs.len(), expected_rig_count);
+        assert!(bridge.rigs.iter().any(|r| r.id == added_id));
+        assert_eq!(bridge.channel_routes[0], Some(6));
+        assert!((bridge.last_sub_delay_ms - 3.75).abs() < 1e-6);
     }
 }

@@ -52,6 +52,13 @@ pub struct StageSpotLight;
 #[derive(Component)]
 pub struct StageSpotSecondaryLight;
 
+/// 标记**当前房间壳体**自带的内饰灯光实体（导入新房间时整组回收再按新 bbox 重建）。
+///
+/// 关键作用：`2×2×2 m` 的 `hole.obj` 与 `cr3.obj` 这种大礼堂必须各自按自己包围盒布光，
+/// 否则小房间会被旧大厅的固定灯位漏到壳外（内部一片死黑或过曝）。
+#[derive(Component)]
+pub struct RoomShellLight;
+
 /// 仅当房间包明确为 `cr4_auditorium` 且几何包围盒与 CR4 世界坐标系匹配时启用专属精调布光，
 /// 避免将 CR4 固定世界坐标灯光错误套用到其他大尺度 `.sabundle` 房间。
 fn is_cr4_bespoke_layout(pack: &RoomPack, lo_rart: [f64; 3], hi_rart: [f64; 3]) -> bool {
@@ -106,6 +113,7 @@ pub fn spawn_room_lighting(
     // 2. 柔和大尺度建筑顶补方向光（不投射阴影，避免封闭礼堂屋顶在 High 画质下将厅内整片遮黑）
     commands.spawn((
         Name::new("ArchitecturalFillLight"),
+        RoomShellLight,
         DirectionalLight {
             illuminance: (if is_studio { 420.0 } else { 320.0 }) * scale,
             shadow_maps_enabled: false,
@@ -123,6 +131,7 @@ pub fn spawn_room_lighting(
         let spot_l_tgt = Vec3::new(3.5, 0.8, 0.2);
         commands.spawn((
             Name::new("StageKeySpotLight_L"),
+            RoomShellLight,
             StageSpotLight,
             SpotLight {
                 color: Color::srgb(1.0, 0.906, 0.761),
@@ -141,6 +150,7 @@ pub fn spawn_room_lighting(
         let spot_r_tgt = Vec3::new(-3.5, 0.8, 0.2);
         commands.spawn((
             Name::new("StageKeySpotLight_R"),
+            RoomShellLight,
             StageSpotSecondaryLight,
             SpotLight {
                 color: Color::srgb(1.0, 0.906, 0.761),
@@ -196,6 +206,7 @@ pub fn spawn_room_lighting(
         for (name, pos, color, intensity, range) in pts {
             commands.spawn((
                 Name::new(name),
+                RoomShellLight,
                 PointLight {
                     intensity,
                     range,
@@ -230,6 +241,7 @@ pub fn spawn_room_lighting(
             let src_bevy = rart_to_bevy_vec3(src_rart);
             commands.spawn((
                 Name::new("StageKeySpotLight"),
+                RoomShellLight,
                 StageSpotLight,
                 SpotLight {
                     color: Color::srgb(1.0, 0.91, 0.76),
@@ -254,6 +266,7 @@ pub fn spawn_room_lighting(
             let p = rart_to_bevy_vec3([*rx, center_rart[1], light_y as f64]);
             commands.spawn((
                 Name::new(format!("CeilingCanopyLight_{i}")),
+                RoomShellLight,
                 PointLight {
                     intensity: 750_000.0 * scale,
                     range,
@@ -266,6 +279,105 @@ pub fn spawn_room_lighting(
             ));
         }
     }
+}
+
+/// 按**导入房间自身的精确包围盒**重建室内布光（导入/重标定后由场景系统调用）。
+///
+/// 与 [`spawn_room_lighting`] 的差别：这里没有任何 `.sabundle` 房间包的既有灯位假设，
+/// 所有灯都在 `(lo, hi)` 内部按比例摆放，因此
+/// `2×2×2 m` 的 `hole.obj` 与 `20×20×12 m` 的 `cr3.obj` 都能被均匀照亮：
+/// - 天花主光高度 `light_y = (hi_z - 0.25).max(lo_z + 0.5)`，**永远在壳内**；
+/// - 环境光 + 无阴影方向补光保证封闭小盒子不出死黑；
+/// - 灯强度与射程按房间对角尺度缩放，不会把小房间烧成白屏。
+pub fn spawn_interior_lighting_for_bbox(
+    commands: &mut Commands,
+    lo_rart: [f64; 3],
+    hi_rart: [f64; 3],
+    intensity_scale: f32,
+) {
+    let scale = intensity_scale.clamp(0.2, 4.0);
+    let center_rart = [
+        0.5 * (lo_rart[0] + hi_rart[0]),
+        0.5 * (lo_rart[1] + hi_rart[1]),
+        0.5 * (lo_rart[2] + hi_rart[2]),
+    ];
+    let center_bevy = rart_to_bevy_vec3(center_rart);
+    let ext_x = (hi_rart[0] - lo_rart[0]).abs().max(0.4);
+    let ext_y = (hi_rart[1] - lo_rart[1]).abs().max(0.4);
+    let ext_z = (hi_rart[2] - lo_rart[2]).abs().max(0.4);
+    let lo_z = lo_rart[2] as f32;
+    let hi_z = hi_rart[2] as f32;
+    // 天花主光高度：既在壳顶之下，又至少离地 0.5 m（矮房 hole.obj 也不会穿顶）。
+    let light_y = (hi_z - 0.25).max(lo_z + 0.5);
+    // 房间对角尺度：驱动光强与射程，避免小房间过曝 / 大礼堂死黑。
+    let diag = (ext_x * ext_x + ext_y * ext_y + ext_z * ext_z).sqrt() as f32;
+    let range = (diag * 1.6).clamp(2.0, 60.0);
+    let point_intensity = interior_point_intensity_lm(diag) * scale;
+
+    // 1. 柔和中性地色环境光（封闭壳体的兜底亮度，永不死黑）
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::srgb(0.93, 0.94, 0.99),
+        brightness: 220.0 * scale,
+        ..default()
+    });
+
+    // 2. 无阴影方向补光：从壳外斜上方照入，给平面法向提供层次（不投阴影 ⇒ 屋顶不会整片遮黑）
+    commands.spawn((
+        Name::new("ImportedRoomFillLight"),
+        RoomShellLight,
+        DirectionalLight {
+            illuminance: 260.0 * scale,
+            shadow_maps_enabled: false,
+            color: Color::srgb(1.0, 0.95, 0.88),
+            ..default()
+        },
+        Transform::from_xyz(center_bevy.x + 4.0, hi_z + 6.0, center_bevy.z - 3.0)
+            .looking_at(center_bevy, Vec3::Y),
+    ));
+
+    // 3. 天花主光三点阵（沿房间长轴均布，全部严格落在 bbox 内部）
+    let axis_len = ext_x.max(ext_y) as f32;
+    let inset = (axis_len * 0.28).clamp(0.15, 6.0);
+    let xs = [
+        center_bevy.x - inset,
+        center_bevy.x,
+        center_bevy.x + inset,
+    ];
+    for (i, x) in xs.iter().enumerate() {
+        commands.spawn((
+            Name::new(format!("ImportedRoomCanopyLight_{i}")),
+            RoomShellLight,
+            PointLight {
+                intensity: point_intensity,
+                range,
+                radius: 0.25,
+                color: Color::srgb(1.0, 0.96, 0.90),
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(*x, light_y, center_bevy.z),
+        ));
+    }
+}
+
+/// 室内点光强度标定（`Exposure { ev100: 7.5 }` 下目标地面照度约 250–350 lux）。
+///
+/// 平方反比照度 `E = I / r²` ⇒ `I = r² · E`；取 `r_eff = max(0.35·diag, 1.0)` 作为有效
+/// 落光距离、`E = 3_800`（含 Bevy 点光 intensity 与室内曝光 EV100 = 7.5 的整体比例）。
+///
+/// 实测区间：
+/// - `2×2×2 m` 小盒（`diag ≈ 3.46`）⇒ 约 6.0k，干净、不糊成白屏；
+/// - `28×20×12 m` 大厅（`diag ≈ 36.4`）⇒ 约 6.2e5，与旧音乐厅样板同量级。
+///
+/// 上下夹紧保证极端房间（0.4 m 鞋盒 / 200 m 巨型厂房）都不会过曝或死黑。
+pub fn interior_point_intensity_lm(diag_m: f32) -> f32 {
+    let diag_m = if diag_m.is_finite() {
+        diag_m.max(0.0)
+    } else {
+        0.0
+    };
+    let r_eff = (0.35 * diag_m).max(1.0);
+    (r_eff * r_eff * 3_800.0).clamp(6_000.0, 2_200_000.0)
 }
 
 /// 构造轻量指数空气透视雾（严格对齐 showcase `FogExp2(0x12100f, 0.0085)`，保留 30 m 纵深而不发灰发暗）。
@@ -310,6 +422,34 @@ pub fn sync_quality_lights_system(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// [MEDIUM-6] 室内布光强度标定：小盒不糊白、大厅不鬼影，且随尺度单调不减。
+    #[test]
+    fn interior_point_intensity_is_calibrated_for_small_boxes_and_large_halls() {
+        let diag = |e: [f64; 3]| {
+            ((e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()) as f32
+        };
+        // hole.obj：2×2×2 m 小盒 —— 落在下限 6.0k，绝不把内壁烧成白屏
+        let small = interior_point_intensity_lm(diag([2.0, 2.0, 2.0]));
+        assert!((small - 6_000.0).abs() < 1e-3, "2 m 小盒应取下限 6.0k，实际 {small}");
+        // cr3 / cr4 量级大厅：28×20×12 m ⇒ 6e5–1.8e6 区间内
+        let hall = interior_point_intensity_lm(diag([28.0, 20.0, 12.0]));
+        assert!(
+            (600_000.0..=1_800_000.0).contains(&hall),
+            "大厅光强应落在 6e5–1.8e6，实际 {hall}"
+        );
+        // 单调不减 + 上下夹紧
+        let mut prev = 0.0f32;
+        for d in [0.0f32, 0.5, 1.0, 2.0, 3.464, 8.0, 20.0, 36.4, 100.0, 500.0] {
+            let v = interior_point_intensity_lm(d);
+            assert!(v >= prev, "光强必须随房间尺度单调不减 (d={d})");
+            assert!((6_000.0..=2_200_000.0).contains(&v), "越界: {v} at d={d}");
+            prev = v;
+        }
+        // 异常输入不得产生 NaN
+        assert!(interior_point_intensity_lm(f32::NAN).is_finite());
+        assert!(interior_point_intensity_lm(-5.0).is_finite());
+    }
 
     #[test]
     fn bespoke_cr4_lighting_requires_cr4_id_and_matching_bounds() {

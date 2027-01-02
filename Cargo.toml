@@ -55,6 +55,8 @@ image = { version = "0.25", default-features = false, features = [
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rart-spatial = { git = "https://github.com/tk166/rart-spatial-renderer.git", branch = "main", features = ["realtime"] }
 bevy = { version = "0.20", default-features = false, features = ["multi_threaded"] }
+# P3-UX: 原生文件浏览对话框（导入模型 / 工程装载-保存），零冲突（windows-sys 0.61 / raw-window-handle 0.6）
+rfd = "0.18"
 
 # Linux desktop: support both X11 and native Wayland (HiDPI & AR glasses display)
 [target.'cfg(target_os = "linux")'.dependencies]

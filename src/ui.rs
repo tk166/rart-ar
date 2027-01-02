@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use avian3d::prelude::*;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use rart_spatial::{CalibrationStatus, PitchAxisCalibrationStatus, MAX_LIVE_SOURCES};
@@ -13,15 +14,17 @@ use crate::audio::{AudioBridge, AudioInputSource, HeadTrackerMode};
 use crate::acoustic_elements::{
     AbGroup, AcousticElementState, ElementKind,
 };
-use crate::baker_sidecar::{BakePreset, BakerSidecar};
+use crate::baker_sidecar::{BakePreset, BakerSidecar, RendererBundleSwitch};
 use crate::constraints::{constrain_rig_to_room, GameLayer};
 use crate::coords::bevy_to_rart_vec3;
 use crate::editor::{mirror_selected_partner, AssemblyEditorState, EditorGizmoMode};
 use crate::face_select::{
-    AcousticPreset, FaceGroupStat, FaceMaterial, FacePainterState, FaceSelectTool,
+    AcousticPreset, FaceMaterial, FacePainterState, FaceSelectTool,
     SurfaceNormalClass, BAND_HZ,
 };
-use crate::import::{write_obj_file, PreflightOverlay, RoomImportState, UnitScale, SourceUpAxis};
+use crate::import::{
+    write_obj_file, PreflightOverlay, RoomImportState, SourceUpAxis, UnitScale,
+};
 use crate::player::PlayerState;
 use crate::project::RartProject;
 use crate::rigs::{
@@ -107,6 +110,133 @@ impl UiLang {
     }
 }
 
+/// 顶层 Bevy 应用状态：**实时渲染**（`Renderer`）↔ **离线场景构建与烘焙**（`Baker`）。
+///
+/// 两个模式由 Bevy `States` 调度层严格隔离：
+/// - `AppMode::Baker`：实时音频引擎硬挂起（`session = None`，0 CPU / 0 设备句柄），自由漫游，
+///   全窗 Mono 视角，仅运行 Baker 导入/画师/构件/装配/侧车系统；
+/// - `AppMode::Renderer`：实时空间音频与硬件头追全开，3D 场景严格与当前确认 `.sabundle` 一致，
+///   零 Baker 编辑控件与零幽灵几何错配。
+#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppMode {
+    /// 实时空间音频试听与 AR 显示。
+    #[default]
+    Renderer,
+    /// 场景建模 / 面材质 / 声学构件 / 离线烘焙。
+    Baker,
+}
+
+/// 兼容别名：`AppWorkspaceMode` 即 `AppMode`（单一真源，绝不分叉）。
+pub type AppWorkspaceMode = AppMode;
+
+impl AppMode {
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Baker, true) => "Baker · 场景与烘焙",
+            (Self::Baker, false) => "Baker · Scene & Bake",
+            (Self::Renderer, true) => "Renderer · 实时渲染",
+            (Self::Renderer, false) => "Renderer · Live Audio",
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Baker => "🛠 Baker",
+            Self::Renderer => "🎧 Renderer",
+        }
+    }
+}
+
+/// Baker 工作区里**互斥**的 4 个 3D 左键工具。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BakerTool {
+    /// 漫游：仅相机（LMB+RMB 自由旋转）。
+    #[default]
+    Navigate,
+    /// 选面刷材质：LMB 选择/刷面，RMB 旋转相机。
+    PaintFaces,
+    /// 放声学件：LMB 在房间表面放置构件，RMB 旋转相机。
+    PlaceElements,
+    /// 摆音箱：LMB 拾取/拖拽 Gizmo，RMB 旋转相机。
+    RigSpeakers,
+}
+
+impl BakerTool {
+    pub const ALL: [Self; 4] = [
+        Self::Navigate,
+        Self::PaintFaces,
+        Self::PlaceElements,
+        Self::RigSpeakers,
+    ];
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Navigate, true) => "漫游",
+            (Self::Navigate, false) => "Navigate",
+            (Self::PaintFaces, true) => "选面刷材质",
+            (Self::PaintFaces, false) => "Paint Faces",
+            (Self::PlaceElements, true) => "放声学件",
+            (Self::PlaceElements, false) => "Place Elements",
+            (Self::RigSpeakers, true) => "摆音箱",
+            (Self::RigSpeakers, false) => "Rig Speakers",
+        }
+    }
+
+    /// 当前工具的一行鼠标提示（用户永远知道左键会做什么）。
+    pub fn mouse_hint(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Navigate, true) => "左键拖拽 / 右键拖拽：自由旋转相机 · WASD 漫游",
+            (Self::Navigate, false) => "LMB drag / RMB drag: free orbit · WASD to walk",
+            (Self::PaintFaces, true) => "左键：点选或刷面（滚轮调笔刷半径）· 右键拖拽：旋转相机",
+            (Self::PaintFaces, false) => {
+                "LMB: pick / brush faces (wheel = radius) · RMB drag: orbit camera"
+            }
+            (Self::PlaceElements, true) => "左键：在房间表面放置声学件 · 右键拖拽：旋转相机",
+            (Self::PlaceElements, false) => {
+                "LMB: place element on room surface · RMB drag: orbit camera"
+            }
+            (Self::RigSpeakers, true) => "左键：拾取音箱 / 拖动 Gizmo · 右键拖拽：旋转相机",
+            (Self::RigSpeakers, false) => "LMB: pick speaker / drag gizmo · RMB drag: orbit camera",
+        }
+    }
+}
+
+/// Baker 工作区的 4 个干净子标签页（替代无穷无尽的可折叠长列表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BakerTab {
+    /// ① 导入房间模型。
+    #[default]
+    Import,
+    /// ② 面材质画师。
+    Materials,
+    /// ③ 声学构件与音箱装配。
+    SceneLayout,
+    /// ④ 烘焙与 A/B 对比。
+    Bake,
+}
+
+impl BakerTab {
+    pub const ALL: [Self; 4] = [
+        Self::Import,
+        Self::Materials,
+        Self::SceneLayout,
+        Self::Bake,
+    ];
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Import, true) => "① 导入",
+            (Self::Import, false) => "① Import",
+            (Self::Materials, true) => "② 材质",
+            (Self::Materials, false) => "② Materials",
+            (Self::SceneLayout, true) => "③ 构件与音箱",
+            (Self::SceneLayout, false) => "③ Elements & Rigs",
+            (Self::Bake, true) => "④ 烘焙",
+            (Self::Bake, false) => "④ Bake",
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct HudState {
     pub visible: bool,
@@ -119,6 +249,12 @@ pub struct HudState {
     pub t60_summary: [f64; 6],
     /// 点击 "Reset Peak" 时记录的过载/限幅样本基线，用于 HUD 增量展示。
     pub clipped_baseline: u64,
+    /// 顶层工作区模式（Baker ↔ Renderer）。
+    pub workspace_mode: AppWorkspaceMode,
+    /// Baker 内互斥的 3D 左键工具。
+    pub baker_tool: BakerTool,
+    /// Baker 当前子标签页。
+    pub baker_tab: BakerTab,
 }
 
 impl HudState {
@@ -129,6 +265,91 @@ impl HudState {
             &self.room_title_en
         }
     }
+
+    /// 是否处于 Baker（场景与烘焙）工作区。
+    #[inline]
+    pub fn is_baker(&self) -> bool {
+        self.workspace_mode == AppWorkspaceMode::Baker
+    }
+
+    /// 是否处于 Renderer（实时渲染）工作区。
+    #[allow(dead_code)]
+    #[inline]
+    pub fn is_renderer(&self) -> bool {
+        self.workspace_mode == AppWorkspaceMode::Renderer
+    }
+}
+
+/// **唯一的**工作区模式 / Baker 工具互斥收敛器。
+///
+/// 只在「模式」或「Baker 工具」发生变化时调用一次（不逐帧调用，否则会把用户在面板里
+/// 手动打开的开关反复拍回去）。它保证：
+///
+/// - `Renderer`：`editor.enabled`、`editor.surface_snap_armed`、`painter.enabled`、
+///   `elements.armed`、`painter.qc_view`、`preflight_overlay.visible` 全部强制为 false，
+///   实时试听时鼠标绝不可能误改房间或误放构件。
+/// - `Baker`：4 个左键工具严格互斥，任意时刻最多只有一个工具真正接管左键
+///   （`Navigate` 一个都不接管，因此 LMB+RMB 都能自由旋转相机）。
+pub fn sync_workspace_mode_and_tool(
+    hud: &HudState,
+    editor: &mut AssemblyEditorState,
+    painter: &mut FacePainterState,
+    elements: &mut AcousticElementState,
+    preflight: &mut PreflightOverlay,
+) {
+    match hud.workspace_mode {
+        AppWorkspaceMode::Renderer => {
+            editor.enabled = false;
+            editor.surface_snap_armed = false;
+            painter.enabled = false;
+            elements.armed = false;
+            painter.qc_view = false;
+            preflight.visible = false;
+        }
+        AppWorkspaceMode::Baker => {
+            match hud.baker_tool {
+                BakerTool::Navigate => {
+                    editor.enabled = false;
+                    editor.surface_snap_armed = false;
+                    painter.enabled = false;
+                    elements.armed = false;
+                }
+                BakerTool::PaintFaces => {
+                    painter.enabled = true;
+                    editor.enabled = false;
+                    editor.surface_snap_armed = false;
+                    elements.armed = false;
+                }
+                BakerTool::PlaceElements => {
+                    elements.armed = true;
+                    painter.enabled = false;
+                    editor.enabled = false;
+                    editor.surface_snap_armed = false;
+                }
+                BakerTool::RigSpeakers => {
+                    editor.enabled = true;
+                    painter.enabled = false;
+                    editor.surface_snap_armed = false;
+                    elements.armed = false;
+                }
+            }
+            // 回到 Baker：有缝隙的房间立刻显示红色泄漏叠加（hole.obj 的 3 条开放边）。
+            preflight.visible = preflight
+                .report
+                .as_ref()
+                .map(|r| !r.is_watertight)
+                .unwrap_or(false);
+        }
+    }
+}
+
+#[derive(SystemParam)]
+pub struct BakerHudParams<'w> {
+    pub import_state: ResMut<'w, RoomImportState>,
+    pub preflight: ResMut<'w, PreflightOverlay>,
+    pub painter: ResMut<'w, FacePainterState>,
+    pub elements: ResMut<'w, AcousticElementState>,
+    pub baker: ResMut<'w, BakerSidecar>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,6 +357,9 @@ pub fn hud_ui_system(
     mut font_ready: Local<bool>,
     keys: Res<ButtonInput<KeyCode>>,
     mut contexts: EguiContexts,
+    app_mode: Res<State<AppMode>>,
+    mut next_mode: ResMut<NextState<AppMode>>,
+    active_world: Res<crate::ActiveWorldKind>,
     room: Res<StartupRoom>,
     mut hud: ResMut<HudState>,
     mut player: ResMut<PlayerState>,
@@ -143,12 +367,15 @@ pub fn hud_ui_system(
     mut editor: ResMut<AssemblyEditorState>,
     spatial_query: SpatialQuery,
     mut audio: NonSendMut<AudioBridge>,
-    mut import_state: ResMut<RoomImportState>,
-    mut preflight: ResMut<PreflightOverlay>,
-    mut painter: ResMut<FacePainterState>,
-    mut elements: ResMut<AcousticElementState>,
-    mut baker: ResMut<BakerSidecar>,
+    baker_params: BakerHudParams,
 ) {
+    let BakerHudParams {
+        mut import_state,
+        mut preflight,
+        mut painter,
+        mut elements,
+        mut baker,
+    } = baker_params;
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
@@ -160,32 +387,37 @@ pub fn hud_ui_system(
         *font_ready = true;
     }
 
+    let current_mode = *app_mode.get();
     let is_zh = hud.lang.is_zh();
 
-    // 底部居中座位交互提示条（即使隐藏侧栏也始终可见）
-    let prompt = if let Some(idx) = player.seated_idx {
-        let lbl = player
-            .pack
-            .seats
-            .get(idx)
-            .map(|s| s.display_label(is_zh))
-            .unwrap_or(if is_zh { "座位" } else { "Seat" });
-        if is_zh {
-            Some(format!("已落座: {lbl}   |   [F] / [WASD] 起身"))
+    // 底部居中座位交互提示条：仅在 Renderer + 原始启动 RoomPack 下显示，Baker 及自定义烘焙房绝不显示
+    let prompt = if current_mode == AppMode::Renderer && active_world.is_startup_room_pack {
+        if let Some(idx) = player.seated_idx {
+            let lbl = player
+                .pack
+                .seats
+                .get(idx)
+                .map(|s| s.display_label(is_zh))
+                .unwrap_or(if is_zh { "座位" } else { "Seat" });
+            if is_zh {
+                Some(format!("已落座: {lbl}   |   [F] / [WASD] 起身"))
+            } else {
+                Some(format!("Seated: {lbl}   |   [F] / [WASD] Stand up"))
+            }
+        } else if let Some((idx, dist)) = player.nearest_seat {
+            let lbl = player
+                .pack
+                .seats
+                .get(idx)
+                .map(|s| s.display_label(is_zh))
+                .unwrap_or(if is_zh { "座位" } else { "Seat" });
+            if is_zh {
+                Some(format!("[F] 落座 · {lbl} ({dist:.1} m)"))
+            } else {
+                Some(format!("[F] Sit down · {lbl} ({dist:.1} m)"))
+            }
         } else {
-            Some(format!("Seated: {lbl}   |   [F] / [WASD] Stand up"))
-        }
-    } else if let Some((idx, dist)) = player.nearest_seat {
-        let lbl = player
-            .pack
-            .seats
-            .get(idx)
-            .map(|s| s.display_label(is_zh))
-            .unwrap_or(if is_zh { "座位" } else { "Seat" });
-        if is_zh {
-            Some(format!("[F] 落座 · {lbl} ({dist:.1} m)"))
-        } else {
-            Some(format!("[F] Sit down · {lbl} ({dist:.1} m)"))
+            None
         }
     } else {
         None
@@ -239,6 +471,14 @@ pub fn hud_ui_system(
                 });
             });
             let is_zh = hud.lang.is_zh();
+
+            // ── 顶层：🛠 Baker ↔ 🎧 Renderer 两个大号高对比互斥模式按钮（严格走 NextState<AppMode>）──
+            if let Some(target_mode) = draw_workspace_mode_bar(ui, current_mode, is_zh) {
+                next_mode.set(target_mode);
+            }
+            // ── 显式运行时状态徽标（绝不隐藏真实音频引擎运行/停止态）──
+            draw_runtime_mode_badge(ui, current_mode, &mut audio, is_zh);
+
             if is_zh {
                 ui.label(format!(
                     "容积: {:.0} m³  |  网格: {} 面",
@@ -261,6 +501,27 @@ pub fn hud_ui_system(
             ));
             ui.separator();
 
+            let renderer_mode = current_mode == AppMode::Renderer;
+            if renderer_mode {
+            // 若在 Baker 编辑/导入了未烘焙场景后直接返回 Renderer，显式说明 Renderer 展示的是上次已烘焙场景
+            if let Some((ref en, ref zh)) = active_world.renderer_notice {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(30, 58, 95, 210))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 165, 250)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh { zh } else { en })
+                                .small()
+                                .color(egui::Color32::from_rgb(219, 234, 254)),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+            // ── Renderer 顶部紧凑 A/B 试听与烘焙产物目录栏（始终可见，支持跨会话加载磁盘 .sabundle）──
+            draw_renderer_ab_audition_bar(ui, &mut baker, &audio, &room.0, is_zh);
+            ui.separator();
             // 听者位置与姿态
             let (y, p, r) = player.head_quat_rart.to_ypr_deg();
             if is_zh {
@@ -282,7 +543,10 @@ pub fn hud_ui_system(
                     y, p, r
                 ));
             }
-            if let Some(target_pos) = crate::room_pack::sources_centroid_rart(&player.pack.default_sources) {
+            if let Some(target_pos) = audio
+                .placements_centroid_rart()
+                .or_else(|| crate::room_pack::sources_centroid_rart(&player.pack.default_sources))
+            {
                 let q_audio = audio
                     .session
                     .as_ref()
@@ -323,8 +587,8 @@ pub fn hud_ui_system(
                 }
             }
 
-            // 快捷座位切换
-            if !player.pack.seats.is_empty() {
+            // 快捷座位切换（仅原始启动 RoomPack 存在真实听音座位时显示，自定义烘焙房隐藏 CR4 幽灵座位）
+            if active_world.is_startup_room_pack && !player.pack.seats.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(if is_zh {
@@ -364,6 +628,119 @@ pub fn hud_ui_system(
                 })
                 .strong(),
             );
+            if !audio.no_audio {
+                let pref = audio.selected_output_device_preference().map(str::to_string);
+                let active_resolved = if audio.is_audio_active() {
+                    audio.active_output_device_name().map(str::to_string)
+                } else {
+                    None
+                };
+                // H3：音频会话活跃时必须优先展示底层**实际打开**的设备名，绝不用偏好字符串掩盖错配
+                let selected_text = if let Some(ref actual) = active_resolved {
+                    if pref.is_none() {
+                        format!(
+                            "{} ({actual})",
+                            if is_zh { "系统默认" } else { "System Default" }
+                        )
+                    } else {
+                        actual.clone()
+                    }
+                } else {
+                    match pref.as_deref() {
+                        None => (if is_zh { "系统默认" } else { "System Default" }).to_string(),
+                        Some(p) => p.to_string(),
+                    }
+                };
+                let pref_mismatch_warning = match (pref.as_deref(), active_resolved.as_deref()) {
+                    (Some(req), Some(actual)) if !req.eq_ignore_ascii_case(actual) => {
+                        Some(if is_zh {
+                            format!("⚠ 请求设备 \"{req}\"，实际打开 \"{actual}\"（子串匹配）")
+                        } else {
+                            format!("⚠ Requested \"{req}\", opened \"{actual}\" (substring match)")
+                        })
+                    }
+                    _ => None,
+                };
+
+                let mut picked_output_device: Option<Option<String>> = None;
+                let mut do_refresh_output_devices = false;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "输出设备:"
+                        } else {
+                            "Output Device:"
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    egui::ComboBox::from_id_salt("renderer_output_device_combo")
+                        .width(175.0)
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    pref.is_none(),
+                                    if is_zh {
+                                        "系统默认"
+                                    } else {
+                                        "System Default"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                picked_output_device = Some(None);
+                            }
+                            for dev in &audio.available_output_devices {
+                                let star = if dev.is_default { " ★" } else { "" };
+                                let khz = dev.default_fs as f64 / 1000.0;
+                                let label = format!(
+                                    "{} ({:.1} kHz, {}ch){star}",
+                                    dev.name, khz, dev.channels
+                                );
+                                // 活跃时以真实打开设备作为选中真源；未活跃时仅在精确匹配偏好时高亮
+                                let is_selected = if let Some(ref actual) = active_resolved {
+                                    pref.is_some() && dev.name.eq_ignore_ascii_case(actual)
+                                } else {
+                                    pref.as_deref()
+                                        .is_some_and(|p| dev.name.eq_ignore_ascii_case(p))
+                                };
+                                if ui.selectable_label(is_selected, label).clicked() {
+                                    picked_output_device = Some(Some(dev.name.clone()));
+                                }
+                            }
+                        });
+                    if ui
+                        .small_button("↻")
+                        .on_hover_text(if is_zh {
+                            "刷新音频输出设备列表"
+                        } else {
+                            "Refresh audio output devices"
+                        })
+                        .clicked()
+                    {
+                        do_refresh_output_devices = true;
+                    }
+                });
+                if do_refresh_output_devices {
+                    audio.refresh_output_devices();
+                }
+                if let Some(next_dev) = picked_output_device {
+                    let _ = audio.select_output_device(next_dev);
+                }
+                if let Some(warn) = pref_mismatch_warning {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(251, 191, 36),
+                        egui::RichText::new(warn).small(),
+                    );
+                }
+                if let Some(ref err) = audio.output_device_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(248, 113, 113),
+                        egui::RichText::new(err).small(),
+                    );
+                }
+            }
             if let Some(err) = audio.init_error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
                 // M4：初始化失败 / 换包降级后允许手动重连（`--no-audio` 除外）
@@ -467,7 +844,82 @@ pub fn hud_ui_system(
                 }
 
                 if audio.input_source == AudioInputSource::LocalTrack {
-                    // 无损试听干声曲目实时热切换（弦乐四重奏 HF ↔ 流行摇滚 LF）
+                    // 显式媒体资源目录（支持手动路径、Browse… 文件夹对话框与刷新扫描，绝不阻塞 UI）
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "媒体资源目录 (FLAC/WAV):"
+                        } else {
+                            "Media Dir (FLAC/WAV):"
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    let mut trigger_media_rescan = false;
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut audio.media_dir)
+                                .desired_width(155.0)
+                                .hint_text("assets/audio"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            trigger_media_rescan = true;
+                        }
+                        if ui
+                            .small_button(if is_zh { "浏览…" } else { "Browse…" })
+                            .on_hover_text(if is_zh {
+                                "选择包含 .flac / .wav 的媒体资源目录"
+                            } else {
+                                "Pick folder containing .flac / .wav audio files"
+                            })
+                            .clicked()
+                        {
+                            if let Some(dir) = pick_directory(
+                                if is_zh {
+                                    "选择媒体资源目录"
+                                } else {
+                                    "Pick Media Resources Directory"
+                                },
+                                &audio.media_dir,
+                            ) {
+                                audio.media_dir = dir;
+                                trigger_media_rescan = true;
+                            }
+                        }
+                        if ui
+                            .small_button(if is_zh { "刷新" } else { "Rescan" })
+                            .clicked()
+                        {
+                            trigger_media_rescan = true;
+                        }
+                    });
+                    if trigger_media_rescan {
+                        audio.rescan_media_dir(None);
+                    }
+                    if let Some(ref loading) = audio.track_loading_label {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(147, 197, 253),
+                            egui::RichText::new(if is_zh {
+                                format!("⏳ 正在后台解码: {loading}…")
+                            } else {
+                                format!("⏳ Decoding {loading}…")
+                            })
+                            .small(),
+                        );
+                    } else if let Some(ref st) = audio.media_dir_status {
+                        ui.label(
+                            egui::RichText::new(st)
+                                .small()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                    if let Some(ref err) = audio.media_dir_error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(251, 191, 36),
+                            egui::RichText::new(err).small(),
+                        );
+                    }
+
+                    // 无损试听干声曲目实时热切换（已解码条目瞬切，未解码条目后台异步解码；M6 绝不高亮未解码/损坏项）
                     if !audio.track_catalog.is_empty() {
                         ui.label(
                             egui::RichText::new(if is_zh {
@@ -478,15 +930,42 @@ pub fn hud_ui_system(
                             .small()
                             .strong(),
                         );
+                        if audio.active_track_idx.is_none() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {}",
+                                    if is_zh { "当前播放" } else { "Now playing" },
+                                    audio.audio_label
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(134, 239, 172)),
+                            );
+                        }
                         let mut picked_track: Option<usize> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (idx, tr) in audio.track_catalog.iter().enumerate() {
-                                let active = idx == audio.active_track_idx;
-                                if ui.selectable_label(active, tr.display_label(is_zh)).clicked() {
-                                    picked_track = Some(idx);
+                        let draw_tracks = |ui: &mut egui::Ui, picked: &mut Option<usize>| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (idx, tr) in audio.track_catalog.iter().enumerate() {
+                                    let active = audio.active_track_idx == Some(idx);
+                                    let is_pending = audio.pending_track_idx == Some(idx);
+                                    let label = if is_pending && !active {
+                                        format!("⏳ {}", tr.display_label(is_zh))
+                                    } else {
+                                        tr.display_label(is_zh).to_string()
+                                    };
+                                    if ui.selectable_label(active, label).clicked() {
+                                        *picked = Some(idx);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        };
+                        if audio.track_catalog.len() > 6 {
+                            egui::ScrollArea::vertical()
+                                .id_salt("renderer_media_track_list")
+                                .max_height(130.0)
+                                .show(ui, |ui| draw_tracks(ui, &mut picked_track));
+                        } else {
+                            draw_tracks(ui, &mut picked_track);
+                        }
                         if let Some(idx) = picked_track {
                             audio.select_track(idx);
                         }
@@ -516,9 +995,9 @@ pub fn hud_ui_system(
                         .button(if is_zh { "朝向舞台 (R)" } else { "Recenter (R)" })
                         .clicked()
                     {
-                        if let Some(target) =
+                        if let Some(target) = audio.placements_centroid_rart().or_else(|| {
                             crate::room_pack::sources_centroid_rart(&player.pack.default_sources)
-                        {
+                        }) {
                             let yaw = crate::coords::rart_facing_yaw_deg(
                                 player.eye_pos_rart,
                                 target,
@@ -805,10 +1284,12 @@ pub fn hud_ui_system(
                 }
 
                 if audio.layout_mode == crate::speakers::SpeakerLayoutMode::StereoPair {
-                    let mut sp = audio.stereo_spacing_m;
+                    // H2：按当前房间可用净宽动态限制箱距滑块上下界（2 m 小房绝不越墙）
+                    let (min_sp, max_sp) = audio.active_room_spacing_bounds_m();
+                    let mut sp = audio.stereo_spacing_m.clamp(min_sp, max_sp);
                     let mut ti = audio.toe_in_deg;
                     let ch_sp = ui
-                        .add(egui::Slider::new(&mut sp, 1.8..=15.0).text(if is_zh {
+                        .add(egui::Slider::new(&mut sp, min_sp..=max_sp).text(if is_zh {
                             "箱距 Spacing (m)"
                         } else {
                             "Spacing (m)"
@@ -839,37 +1320,122 @@ pub fn hud_ui_system(
             }
 
             ui.separator();
-            draw_assembly_editor_ui(
-                ui,
-                &mut editor,
-                &mut audio,
-                &mut player,
-                &room.0,
-                &spatial_query,
-                &mut painter,
-                &mut elements,
-                is_zh,
-            );
-
-            ui.separator();
             draw_head_tracking_ui(ui, &mut audio, &player, is_zh);
 
-            // ── Phase 3C：房间导入与预检 / 面材质画师 / 声学构件 / 烘焙与 A/B 对比 ──
+            // ── 房间声学摘要（当前确认 .sabundle）──
             ui.separator();
-            draw_room_import_ui(
-                ui,
-                &mut import_state,
-                &mut preflight,
-                &mut painter,
-                is_zh,
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "房间声学摘要"
+                } else {
+                    "Room Acoustics Summary"
+                })
+                .strong(),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    if is_zh { "当前声学包" } else { "Active bundle" },
+                    audio
+                        .active_bundle_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bundle")
+                ))
+                .small()
+                .color(egui::Color32::from_rgb(160, 210, 255)),
+            );
+            if baker.snapshots.is_empty() {
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "暂无烘焙快照（切到 🛠 Baker › ④ 烘焙 生成后可在此 A/B 试听）"
+                    } else {
+                        "No bake snapshots yet (bake in 🛠 Baker › ④ Bake to enable A/B)"
+                    })
+                    .small()
+                    .weak(),
+                );
+            }
+
+            } else {
+            // ── Baker：3D 工具条（互斥）+ 鼠标提示 + 4 个干净子标签页 ──
+            if draw_baker_tool_bar(ui, &mut hud, is_zh) {
+                sync_workspace_mode_and_tool(
+                    &hud,
+                    &mut editor,
+                    &mut painter,
+                    &mut elements,
+                    &mut preflight,
+                );
+            }
+            ui.label(
+                egui::RichText::new(hud.baker_tool.mouse_hint(is_zh))
+                    .small()
+                    .color(egui::Color32::from_rgb(147, 197, 253)),
             );
             ui.separator();
-            draw_face_painter_ui(ui, &mut painter, is_zh);
+            draw_baker_tab_bar(ui, &mut hud, is_zh);
             ui.separator();
-            draw_acoustic_elements_ui(ui, &mut elements, is_zh);
-            ui.separator();
-            draw_baker_ui(ui, &mut baker, &painter, &elements, is_zh);
 
+            // 4 个子标签页：用户永远只在**一页**里工作，不再需要滚过整面折叠框墙。
+            let baker_tab = hud.baker_tab;
+            // [MEDIUM-4] 面板里的开关（启用选择 / 放置 / 装配模式）不得再偷偷改
+            // `painter.enabled` / `elements.armed` / `editor.enabled`：它们只返回"用户想要的
+            // Baker 工具"，由这里统一写回 `hud.baker_tool` 再收敛一次。
+            let mut requested_tool: Option<BakerTool> = None;
+            match baker_tab {
+                BakerTab::Import => {
+                    draw_room_import_ui(
+                        ui,
+                        &mut import_state,
+                        &mut preflight,
+                        &mut painter,
+                        is_zh,
+                    );
+                }
+                BakerTab::Materials => {
+                    requested_tool = draw_face_painter_ui(ui, &mut painter, is_zh);
+                }
+                BakerTab::SceneLayout => {
+                    requested_tool = draw_acoustic_elements_ui(ui, &mut elements, is_zh);
+                    ui.separator();
+                    let rig_tool = draw_assembly_editor_ui(
+                        ui,
+                        &mut editor,
+                        &mut audio,
+                        &mut player,
+                        &room.0,
+                        &spatial_query,
+                        &mut painter,
+                        &mut elements,
+                        is_zh,
+                    );
+                    if rig_tool.is_some() {
+                        requested_tool = rig_tool;
+                    }
+                }
+                BakerTab::Bake => {
+                    if let Some(snap_path) =
+                        draw_baker_ui(ui, &mut baker, &painter, &elements, is_zh)
+                    {
+                        baker.pending_open_in_renderer = Some(snap_path);
+                        next_mode.set(AppMode::Renderer);
+                    }
+                }
+            }
+            if let Some(tool) = requested_tool {
+                hud.baker_tool = tool;
+                sync_workspace_mode_and_tool(
+                    &hud,
+                    &mut editor,
+                    &mut painter,
+                    &mut elements,
+                    &mut preflight,
+                );
+            }
+            } // ── end Baker ──
+
+            if current_mode == AppMode::Renderer {
             ui.separator();
             ui.label(
                 egui::RichText::new(if is_zh {
@@ -939,12 +1505,524 @@ pub fn hud_ui_system(
                     "Show Source & Seat Gizmos"
                 },
             );
-            ui.small(if is_zh {
-                "WASD: 漫游 · Shift: 微调 · 拖拽/方向键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD"
-            } else {
-                "WASD: Walk · Shift: Precision · Drag/Arrows: Look · F: Sit · F10: SBS 3D · F11: Fullscreen · H: HUD"
+            } // ── end Renderer-only（AR 立体显示与画质）──
+            ui.small(match (current_mode, is_zh) {
+                (AppMode::Baker, true) => {
+                    "WASD: 漫游 · 右键拖拽: 旋转相机 · 当前工具：见上方 3D 工具条 · H: HUD"
+                }
+                (AppMode::Baker, false) => {
+                    "WASD: Walk · RMB drag: orbit · Active tool: see 3D tool bar above · H: HUD"
+                }
+                (AppMode::Renderer, true) => {
+                    "WASD: 漫游 · Shift: 微调 · 拖拽/方向键: 环视 · F: 落座 · F10: SBS 3D · F11: 全屏 · H: HUD"
+                }
+                (AppMode::Renderer, false) => {
+                    "WASD: Walk · Shift: Precision · Drag/Arrows: Look · F: Sit · F10: SBS 3D · F11: Fullscreen · H: HUD"
+                }
             });
         });
+}
+
+/// 顶层 `🛠 Baker` / `🎧 Renderer` 两个**大号高对比互斥**模式按钮。
+/// 仅返回目标 `AppMode`（由调用方写入 `NextState<AppMode>`），不直接改任何布尔状态。
+fn draw_workspace_mode_bar(
+    ui: &mut egui::Ui,
+    current_mode: AppMode,
+    is_zh: bool,
+) -> Option<AppMode> {
+    let mut requested = None;
+    let avail = ui.available_width().max(220.0);
+    let btn_w = ((avail - 10.0) * 0.5).clamp(96.0, 260.0);
+    ui.horizontal(|ui| {
+        for mode in [AppMode::Baker, AppMode::Renderer] {
+            let active = current_mode == mode;
+            let (fill, stroke_color, text_color) = if active {
+                (
+                    egui::Color32::from_rgb(24, 148, 196),
+                    egui::Color32::from_rgb(165, 235, 255),
+                    egui::Color32::from_rgb(6, 14, 22),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(42, 49, 58),
+                    egui::Color32::from_rgb(74, 85, 99),
+                    egui::Color32::from_rgb(226, 232, 240),
+                )
+            };
+            let resp = ui
+                .add_sized(
+                    [btn_w, 48.0],
+                    egui::Button::new(
+                        egui::RichText::new(mode.button_label())
+                            .size(16.0)
+                            .strong()
+                            .color(text_color),
+                    )
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(if active { 2.0 } else { 1.0 }, stroke_color))
+                    .corner_radius(9.0),
+                )
+                .on_hover_text(mode.label(is_zh));
+            if resp.clicked() && !active {
+                requested = Some(mode);
+            }
+        }
+    });
+    requested
+}
+
+/// 紧跟顶层模式栏的显式运行时状态徽标：清楚呈现 Baker 离线停机 vs Renderer 实时音频运行态。
+fn draw_runtime_mode_badge(
+    ui: &mut egui::Ui,
+    current_mode: AppMode,
+    audio: &mut AudioBridge,
+    is_zh: bool,
+) {
+    ui.add_space(4.0);
+    match current_mode {
+        AppMode::Baker => {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgba_unmultiplied(45, 52, 64, 220))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(148, 163, 184)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "⏸ 实时音频引擎已停止（Baker 离线构建模式）"
+                        } else {
+                            "⏸ Live Audio Stopped (Baker Offline Mode)"
+                        })
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(226, 232, 240)),
+                    );
+                });
+        }
+        AppMode::Renderer => {
+            if let Some(s) = audio.session.as_ref() {
+                let text = if is_zh {
+                    format!(
+                        "▶ 实时音频运行中 · {} ({:.0} Hz)",
+                        s.device_name(),
+                        s.device_fs()
+                    )
+                } else {
+                    format!(
+                        "▶ Live Audio Active · {} ({:.0} Hz)",
+                        s.device_name(),
+                        s.device_fs()
+                    )
+                };
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(20, 62, 42, 220))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(74, 222, 128)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(187, 247, 208)),
+                        );
+                    });
+            } else if audio.no_audio {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(55, 52, 42, 220))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(251, 191, 36)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "🔇 实时音频已禁用 (--no-audio)"
+                            } else {
+                                "🔇 Live Audio Disabled (--no-audio)"
+                            })
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(254, 240, 138)),
+                        );
+                    });
+            } else {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(78, 28, 32, 220))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(248, 113, 113)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(if is_zh {
+                                    "⚠ 音频会话已降级"
+                                } else {
+                                    "⚠ Live Audio Degraded"
+                                })
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(254, 202, 202)),
+                            );
+                            if ui
+                                .small_button(if is_zh { "重试" } else { "Retry" })
+                                .clicked()
+                            {
+                                let _ = audio.retry_audio_session();
+                            }
+                        });
+                    });
+            }
+        }
+    }
+    ui.add_space(4.0);
+}
+
+/// Renderer 顶部紧凑的「已烘焙房间 / A-B 试听」与共享烘焙产物目录栏：
+/// 合并展示本会话 `BakeSnapshot` 与磁盘扫描到的 `.sabundle`（按规范路径去重），支持异步非阻塞加载。
+fn draw_renderer_ab_audition_bar(
+    ui: &mut egui::Ui,
+    baker: &mut BakerSidecar,
+    audio: &AudioBridge,
+    startup_room: &crate::room_pack::LoadedRoom,
+    is_zh: bool,
+) {
+    ui.label(
+        egui::RichText::new(if is_zh {
+            "已烘焙房间 / A-B 实时试听"
+        } else {
+            "Baked Room / A-B Audition"
+        })
+        .small()
+        .strong()
+        .color(egui::Color32::from_rgb(165, 235, 255)),
+    );
+
+    // 1. 显式共享 Baker 烘焙产物目录选择（TextEdit + Browse… + Scan/刷新；M5：单 .sabundle 选择不污染 Baker out_dir）
+    let mut trigger_rescan = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(if is_zh { "烘焙产物目录:" } else { "Artifacts dir:" }).small(),
+        );
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut baker.artifacts_dir)
+                .desired_width(135.0)
+                .hint_text("rart_bake_out"),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            trigger_rescan = true;
+        }
+        if ui
+            .small_button(if is_zh { "浏览…" } else { "Browse…" })
+            .on_hover_text(if is_zh {
+                "选择 Baker 输出目录或单个 .sabundle 文件夹"
+            } else {
+                "Pick Baker artifacts folder or a single .sabundle directory"
+            })
+            .clicked()
+        {
+            if let Some(dir) = pick_directory(
+                if is_zh {
+                    "选择烘焙产物目录"
+                } else {
+                    "Pick Baker Artifacts Directory"
+                },
+                &baker.artifacts_dir,
+            ) {
+                baker.artifacts_dir = dir;
+                trigger_rescan = true;
+            }
+        }
+        if ui
+            .small_button(if is_zh { "刷新" } else { "Scan" })
+            .clicked()
+        {
+            trigger_rescan = true;
+        }
+    });
+    if trigger_rescan {
+        let dir = baker.artifacts_dir.clone();
+        baker.set_artifacts_dir(dir);
+    }
+    if let Some(ref loading) = baker.disk_loading_label {
+        ui.colored_label(
+            egui::Color32::from_rgb(147, 197, 253),
+            egui::RichText::new(if is_zh {
+                format!("⏳ 正在加载 {loading}…")
+            } else {
+                format!("⏳ Loading {loading}…")
+            })
+            .small(),
+        );
+    } else if let Some(ref st) = baker.disk_scan_status {
+        let col = if baker.disk_scan_dir_missing {
+            egui::Color32::from_rgb(251, 191, 36)
+        } else {
+            egui::Color32::from_rgb(148, 163, 184)
+        };
+        ui.colored_label(col, egui::RichText::new(st).small());
+    }
+    if let Some(ref err) = baker.disk_scan_error {
+        ui.colored_label(
+            egui::Color32::from_rgb(248, 113, 113),
+            egui::RichText::new(err).small(),
+        );
+    }
+
+    // 2. 合并展示：原始房间 + 本会话快照（含 T20/质量告警）+ 磁盘去重产物（异步加载）
+    let mut requested: Option<RendererBundleSwitch> = None;
+    let active_bundle_canon = std::fs::canonicalize(&audio.active_bundle_path).ok();
+    let snap_canons: Vec<Option<std::path::PathBuf>> = baker
+        .snapshots
+        .iter()
+        .map(|s| std::fs::canonicalize(&s.bundle_path).ok())
+        .collect();
+
+    ui.horizontal_wrapped(|ui| {
+        let orig_active = audio.is_startup_bundle && baker.active_audition.is_none();
+        let orig_lbl = if is_zh {
+            format!("{} 原始房间", if orig_active { "▶" } else { "▷" })
+        } else {
+            format!("{} Original Room", if orig_active { "▶" } else { "▷" })
+        };
+        if ui
+            .selectable_label(orig_active, orig_lbl)
+            .on_hover_text(startup_room.bundle_path.display().to_string())
+            .clicked()
+            && !orig_active
+        {
+            requested = Some(RendererBundleSwitch::StartupRoom);
+        }
+
+        // 本会话烘焙快照（保留 T20 / 逃逸光线 / 质量告警富信息）
+        for (i, snap) in baker.snapshots.iter().enumerate() {
+            let active = baker.active_audition == Some(i);
+            let head = if active { "▶" } else { "▷" };
+            let warn = if snap.t60_gate_ok == Some(false) { " ⚠" } else { "" };
+            let t1k = if snap.t20_s[3].is_finite() {
+                format!(" · {:.2}s", snap.t20_s[3])
+            } else {
+                String::new()
+            };
+            let label = format!("{head} #{} ({}){t1k}{warn}", i, snap.label);
+            if ui
+                .selectable_label(active, label)
+                .on_hover_text(format!(
+                    "{}\n{}",
+                    snap.summary(is_zh),
+                    snap.bundle_path.display()
+                ))
+                .clicked()
+                && !active
+            {
+                requested = Some(RendererBundleSwitch::SnapshotPath(snap.bundle_path.clone()));
+            }
+        }
+
+        // 磁盘扫描产物（按规范路径去除与本会话快照重复的项）
+        for entry in &baker.disk_bundles {
+            let dup_in_snaps = baker.snapshots.iter().enumerate().any(|(si, s)| {
+                entry
+                    .canonical_path
+                    .as_ref()
+                    .zip(snap_canons[si].as_ref())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or_else(|| s.bundle_path == entry.path)
+            });
+            if dup_in_snaps {
+                continue;
+            }
+            let active = active_bundle_canon
+                .as_ref()
+                .zip(entry.canonical_path.as_ref())
+                .map(|(a, b)| a == b)
+                .unwrap_or_else(|| {
+                    baker.active_disk_bundle_path.as_ref() == Some(&entry.path)
+                        || audio.active_bundle_path == entry.path
+                });
+            let head = if active { "▶" } else { "▷" };
+            let tris_tag = entry
+                .num_triangles
+                .map(|t| format!(" · {t} tris"))
+                .unwrap_or_default();
+            let disp = entry.display_name().to_string();
+            let label = format!("{head} {disp}{tris_tag}");
+            if ui
+                .selectable_label(active, label)
+                .on_hover_text(format!(
+                    "{}: {}",
+                    if is_zh { "加载试听" } else { "Load & audition" },
+                    entry.path.display()
+                ))
+                .clicked()
+                && !active
+            {
+                requested = Some(RendererBundleSwitch::DiskBundle(entry.path.clone(), disp));
+            }
+        }
+
+        if baker.snapshots.len() >= 2
+            && ui
+                .small_button(if is_zh { "切换 A/B" } else { "Switch A/B" })
+                .clicked()
+        {
+            if let Some(target_path) = baker.next_ab_snapshot_path() {
+                requested = Some(RendererBundleSwitch::SnapshotPath(target_path));
+            }
+        }
+    });
+    if let Some(sw) = requested {
+        baker.pending_renderer_switch = Some(sw);
+    }
+    if let Some(err) = baker.error.clone() {
+        ui.colored_label(egui::Color32::from_rgb(251, 191, 36), err);
+    }
+}
+
+/// Baker 顶部 4 个**互斥** 3D 左键工具按钮。
+///
+/// 只要用户点了任意一个工具按钮就返回 `true`（**包括重复点击当前工具**）——
+/// 调用方据此无条件调用 [`sync_workspace_mode_and_tool`]，从而把任何"面板偷偷改过
+/// `painter.enabled` / `elements.armed` / `editor.enabled`"留下的陈旧状态当场治愈。
+fn draw_baker_tool_bar(ui: &mut egui::Ui, hud: &mut HudState, is_zh: bool) -> bool {
+    let mut clicked = false;
+    let avail = ui.available_width().max(260.0);
+    let btn_w = ((avail - 18.0) / 4.0).clamp(58.0, 160.0);
+    ui.horizontal_wrapped(|ui| {
+        for tool in BakerTool::ALL {
+            let active = hud.baker_tool == tool;
+            let (fill, text_color) = if active {
+                (
+                    egui::Color32::from_rgb(214, 152, 22),
+                    egui::Color32::from_rgb(18, 14, 6),
+                )
+            } else {
+                (
+                    egui::Color32::from_rgb(46, 52, 62),
+                    egui::Color32::from_rgb(214, 222, 232),
+                )
+            };
+            let resp = ui.add_sized(
+                [btn_w, 34.0],
+                egui::Button::new(
+                    egui::RichText::new(tool.label(is_zh))
+                        .size(13.5)
+                        .strong()
+                        .color(text_color),
+                )
+                .fill(fill)
+                .corner_radius(7.0),
+            );
+            if resp.clicked() {
+                hud.baker_tool = tool;
+                clicked = true;
+            }
+        }
+    });
+    clicked
+}
+
+/// Baker 的 4 个干净子标签页（①导入 / ②材质 / ③构件与音箱 / ④烘焙）。
+fn draw_baker_tab_bar(ui: &mut egui::Ui, hud: &mut HudState, is_zh: bool) {
+    ui.horizontal_wrapped(|ui| {
+        for tab in BakerTab::ALL {
+            if ui
+                .selectable_label(hud.baker_tab == tab, tab.label(is_zh))
+                .clicked()
+            {
+                hud.baker_tab = tab;
+            }
+        }
+    });
+}
+
+/// 原生文件「打开」对话框（桌面端）；WASM 目标没有原生对话框，按钮退化为纯文本框输入。
+#[cfg(not(target_arch = "wasm32"))]
+fn browse_for_file(title: &str, extensions: &[&str], current: &str) -> Option<String> {
+    // 单个「Supported files」过滤器覆盖 `*.obj;*.glb;*.gltf`（或 `*.json`），
+    // 用户一次就能看到全部可用模型，不必逐个扩展名切换下拉项。
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Supported files", extensions);
+    let start = crate::import::sanitize_path_input(current);
+    if !start.is_empty() {
+        let p = std::path::Path::new(&start);
+        let dir = if p.is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            p.parent().map(|d| d.to_path_buf()).filter(|d| d.is_dir())
+        };
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 原生文件「保存」对话框（桌面端）。
+#[cfg(not(target_arch = "wasm32"))]
+fn browse_for_save(title: &str, file_name: &str, extensions: &[&str], current: &str) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter("Supported files", extensions);
+    let start = crate::import::sanitize_path_input(current);
+    if !start.is_empty() {
+        let p = std::path::Path::new(&start);
+        let dir = if p.is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            p.parent().map(|d| d.to_path_buf()).filter(|d| d.is_dir())
+        };
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog
+        .save_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browse_for_file(_title: &str, _extensions: &[&str], _current: &str) -> Option<String> {
+    None
+}
+
+/// 原生目录选择对话框（桌面端）。
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_directory(title: &str, current: &str) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    let start = crate::import::sanitize_path_input(current);
+    if !start.is_empty() {
+        let p = std::path::Path::new(&start);
+        let dir = if p.is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            p.parent().map(|d| d.to_path_buf()).filter(|d| d.is_dir())
+        };
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn pick_directory(_title: &str, _current: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browse_for_save(
+    _title: &str,
+    _file_name: &str,
+    _extensions: &[&str],
+    _current: &str,
+) -> Option<String> {
+    None
 }
 
 fn os_virtual_audio_hint(is_zh: bool) -> &'static str {
@@ -1602,7 +2680,9 @@ fn draw_assembly_editor_ui(
     painter: &mut FacePainterState,
     elements: &mut AcousticElementState,
     is_zh: bool,
-) {
+) -> Option<BakerTool> {
+    // [MEDIUM-4] 只表达"用户想要哪个 Baker 工具"，绝不再直接写 `editor.enabled`。
+    let mut requested: Option<BakerTool> = None;
     let hdr_title = if is_zh {
         "扬声器装配与支架编辑 (Assembly Mode)"
     } else {
@@ -1613,15 +2693,30 @@ fn draw_assembly_editor_ui(
         .default_open(editor.enabled)
         .show(ui, |ui| {
             // 1. 装配模式总开关
-            let was_enabled = editor.enabled;
             let toggle_txt = if is_zh {
-                "启用装配编辑模式 (LMB 拾取/拖拽 · RMB 环视)"
+                if editor.enabled {
+                    "退出装配编辑模式"
+                } else {
+                    "启用装配编辑模式 (LMB 拾取/拖拽 · RMB 环视)"
+                }
             } else {
-                "Assembly Mode (LMB: Pick/Gizmo · RMB: Look)"
+                if editor.enabled {
+                    "Exit Assembly Mode"
+                } else {
+                    "Assembly Mode (LMB: Pick/Gizmo · RMB: Look)"
+                }
             };
-            ui.checkbox(&mut editor.enabled, toggle_txt);
-            if editor.enabled && !was_enabled && editor.selected_rig_idx.is_none() && !audio.rigs.is_empty() {
-                editor.selected_rig_idx = Some(0);
+            if ui.button(toggle_txt).clicked() {
+                if editor.enabled {
+                    requested = Some(BakerTool::Navigate);
+                } else {
+                    requested = Some(BakerTool::RigSpeakers);
+                    // 真正 enable 由调用方的 `sync_workspace_mode_and_tool` 完成，
+                    // 这里先把默认选中 rig 准备好，下一帧即可直接拖拽。
+                    if editor.selected_rig_idx.is_none() && !audio.rigs.is_empty() {
+                        editor.selected_rig_idx = Some(0);
+                    }
+                }
             }
             if !editor.enabled {
                 editor.surface_snap_armed = false;
@@ -2153,6 +3248,23 @@ fn draw_assembly_editor_ui(
                 ui.add(
                     egui::TextEdit::singleline(&mut editor.project_path).desired_width(185.0),
                 );
+                if ui
+                    .button(if is_zh { "浏览…" } else { "Browse…" })
+                    .on_hover_text(if is_zh {
+                        "原生文件对话框（*.json 工程）"
+                    } else {
+                        "Native file dialog (*.json project)"
+                    })
+                    .clicked()
+                {
+                    if let Some(p) = browse_for_file(
+                        if is_zh { "打开工程文件" } else { "Open project file" },
+                        &["json"],
+                        &editor.project_path,
+                    ) {
+                        editor.project_path = p;
+                    }
+                }
                 if ui.button(if is_zh { "保存" } else { "Save" }).clicked() {
                     let path = Path::new(editor.project_path.trim());
                     // Phase 3C：逐面材质覆写 + 参数化声学构件一并写入 v1 工程文件
@@ -2177,6 +3289,24 @@ fn draw_assembly_editor_ui(
                             editor.project_status = None;
                             editor.project_warnings.clear();
                         }
+                    }
+                }
+                if ui
+                    .button(if is_zh { "另存为…" } else { "Save as…" })
+                    .on_hover_text(if is_zh {
+                        "原生保存对话框，另选工程文件路径"
+                    } else {
+                        "Native save dialog: choose a new project path"
+                    })
+                    .clicked()
+                {
+                    if let Some(p) = browse_for_save(
+                        if is_zh { "工程另存为" } else { "Save project as" },
+                        "rart_project.json",
+                        &["json"],
+                        &editor.project_path,
+                    ) {
+                        editor.project_path = p;
                     }
                 }
                 if ui.button(if is_zh { "加载" } else { "Load" }).clicked() {
@@ -2222,6 +3352,7 @@ fn draw_assembly_editor_ui(
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             }
         });
+    requested
 }
 
 /// Phase 3C ①：房间导入（OBJ/MTL · glTF/GLB）、单位/轴向重标定、贴图校验与预检叠加。
@@ -2238,40 +3369,50 @@ fn draw_room_import_ui(
         "① Room Import & Preflight (OBJ / glTF)"
     };
     egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-        .default_open(false)
+        .default_open(true)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut import.path_input)
-                        .desired_width(196.0)
+                        .desired_width(150.0)
                         .hint_text("rooms/my_room.obj | .glb | .gltf"),
                 );
-                if ui.button(if is_zh { "导入" } else { "Import" }).clicked() {
-                    let result = import.import(overlay);
-                    if result.is_ok() {
-                        if let Some(model) = import.imported.as_ref() {
-                            let stats = model.group_stats();
-                            let groups: Vec<FaceGroupStat> = model
-                                .groups
-                                .iter()
-                                .enumerate()
-                                .map(|(i, g)| FaceGroupStat {
-                                    name: g.name.clone(),
-                                    triangles: g.triangles.clone(),
-                                    area_m2: stats.get(i).map(|s| s.2).unwrap_or(0.0),
-                                })
-                                .collect();
-                            painter.load_mesh(
-                                model.positions.clone(),
-                                model.triangles_usize(),
-                                &model.tri_material_ids(),
-                                Some(model.preflight.clone()),
-                            );
-                            painter.set_groups(groups);
-                        }
+                // 原生文件浏览：用户不必再手动敲/粘贴绝对路径（粘贴的引号也会被剥掉）
+                if ui
+                    .button(if is_zh { "浏览…" } else { "Browse…" })
+                    .on_hover_text(if is_zh {
+                        "原生文件对话框（*.obj / *.glb / *.gltf）"
+                    } else {
+                        "Native file dialog (*.obj / *.glb / *.gltf)"
+                    })
+                    .clicked()
+                {
+                    if let Some(p) = browse_for_file(
+                        if is_zh { "选择房间模型" } else { "Pick a room model" },
+                        &["obj", "glb", "gltf"],
+                        &import.path_input,
+                    ) {
+                        import.path_input = p;
                     }
                 }
+                let importing = import.is_importing();
+                let import_btn = ui.add_enabled(
+                    !importing,
+                    egui::Button::new(if is_zh { "导入" } else { "Import" }),
+                );
+                if import_btn.clicked() {
+                    // 绝不阻塞 UI 线程：解析/预检/拓扑/渲染分片全在后台线程。
+                    let _ = import.start_import();
+                }
             });
+            // 后台导入进度条（含阶段文字）；完成后自动消失。
+            if let Some(p) = import.progress_snapshot() {
+                ui.add(
+                    egui::ProgressBar::new((p.pct / 100.0).clamp(0.0, 1.0))
+                        .text(p.label())
+                        .desired_width(ui.available_width().min(320.0)),
+                );
+            }
             // 单位一键重标定（mm / cm / m）
             ui.horizontal_wrapped(|ui| {
                 ui.label(if is_zh { "单位:" } else { "Units:" });
@@ -2282,7 +3423,16 @@ fn draw_room_import_ui(
                         .clicked()
                     {
                         import.unit_scale = u;
-                        import.retransform(overlay);
+                        // [HIGH-4] 无损重标定画师顶点/拓扑/面积，完整保留已刷材质与撤销/重做历史。
+                        if import.retransform(overlay) {
+                            if let Some(model) = import.imported.as_ref() {
+                                painter.update_transformed_geometry(
+                                    model.positions.clone(),
+                                    Some(model.preflight.clone()),
+                                );
+                            }
+                            import.pending_painter_data = None;
+                        }
                     }
                 }
             });
@@ -2295,35 +3445,19 @@ fn draw_room_import_ui(
                         .clicked()
                     {
                         import.source_up = a;
-                        import.retransform(overlay);
+                        // [HIGH-4] 无损重标定画师顶点/拓扑/面积，完整保留已刷材质与撤销/重做历史。
+                        if import.retransform(overlay) {
+                            if let Some(model) = import.imported.as_ref() {
+                                painter.update_transformed_geometry(
+                                    model.positions.clone(),
+                                    Some(model.preflight.clone()),
+                                );
+                            }
+                            import.pending_painter_data = None;
+                        }
                     }
                 }
             });
-            // 双网格配对（视觉 GLB + 声学 OBJ）
-            ui.checkbox(
-                &mut import.dual_mesh,
-                if is_zh {
-                    "双网格配对（视觉 glb + 声学 obj）"
-                } else {
-                    "Dual mesh (visual glb + acoustic obj)"
-                },
-            );
-            if import.dual_mesh {
-                ui.horizontal(|ui| {
-                    ui.label("GLB");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut import.visual_glb_input)
-                            .desired_width(180.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("OBJ");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut import.acoustic_obj_input)
-                            .desired_width(180.0),
-                    );
-                });
-            }
             if let Some(err) = import.error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             }
@@ -2468,23 +3602,35 @@ fn draw_room_import_ui(
 }
 
 /// Phase 3C ②：五层面选择漏斗 + 6 段材质预设库 + 声学伪彩 QC + 撤销/重做。
-fn draw_face_painter_ui(ui: &mut egui::Ui, painter: &mut FacePainterState, is_zh: bool) {
+fn draw_face_painter_ui(
+    ui: &mut egui::Ui,
+    painter: &mut FacePainterState,
+    is_zh: bool,
+) -> Option<BakerTool> {
+    // [MEDIUM-4] 面板只表达意图，真正写开关的是 `sync_workspace_mode_and_tool`。
+    let mut requested: Option<BakerTool> = None;
     let title = if is_zh {
         "② 面材质画师（5 层选择漏斗）"
     } else {
         "② Face Material Painter (5-layer funnel)"
     };
     egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-        .default_open(false)
+        .default_open(true)
         .show(ui, |ui| {
-            ui.checkbox(
-                &mut painter.enabled,
-                if is_zh {
-                    "启用选择（捕获鼠标，避免转向冲突）"
+            // 工具条上的 `Paint Faces` 与此按钮等价：点它 = 请求切到 `PaintFaces` 工具。
+            let toggle = match (painter.enabled, is_zh) {
+                (true, true) => "停用选择（回到漫游）",
+                (false, true) => "启用选择（捕获鼠标，避免转向冲突）",
+                (true, false) => "Disable selection (back to Navigate)",
+                (false, false) => "Enable selection (captures pointer)",
+            };
+            if ui.button(toggle).clicked() {
+                requested = Some(if painter.enabled {
+                    BakerTool::Navigate
                 } else {
-                    "Enable selection (captures pointer)"
-                },
-            );
+                    BakerTool::PaintFaces
+                });
+            }
             if painter.enabled {
                 ui.label(
                     egui::RichText::new(if is_zh {
@@ -2735,6 +3881,7 @@ fn draw_face_painter_ui(ui: &mut egui::Ui, painter: &mut FacePainterState, is_zh
                 .small(),
             );
         });
+    requested
 }
 
 /// Phase 3C ③：参数化声学构件（吸声体 / 挡板）放置、编辑与 JSON 导出。
@@ -2742,14 +3889,16 @@ fn draw_acoustic_elements_ui(
     ui: &mut egui::Ui,
     elements: &mut AcousticElementState,
     is_zh: bool,
-) {
+) -> Option<BakerTool> {
+    // [MEDIUM-4] 面板只表达意图，真正写 `elements.armed` 的是 `sync_workspace_mode_and_tool`。
+    let mut requested: Option<BakerTool> = None;
     let title = if is_zh {
         "③ 声学构件（吸声体 / 挡板）"
     } else {
         "③ Acoustic Elements (Absorber / Baffle)"
     };
     egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-        .default_open(false)
+        .default_open(true)
         .show(ui, |ui| {
             // 类型
             ui.horizontal_wrapped(|ui| {
@@ -2788,7 +3937,12 @@ fn draw_acoustic_elements_ui(
                 })
                 .clicked()
             {
-                elements.armed = !elements.armed;
+                // 点「放置」= 请求切到 `PlaceElements` 工具；再点 = 回到 `Navigate`。
+                requested = Some(if elements.armed {
+                    BakerTool::Navigate
+                } else {
+                    BakerTool::PlaceElements
+                });
                 elements.error = None;
             }
             ui.checkbox(
@@ -2939,23 +4093,28 @@ fn draw_acoustic_elements_ui(
                 .small(),
             );
         });
+    requested
 }
 
-/// Phase 3C ④：`rart-baker` 侧车烘焙、实时进度、取消、A/B 快照对比与热重载。
+/// Phase 3C ④：`rart-baker` 侧车离线烘焙、实时进度、取消、A/B 指标对比与显式交接进入 Renderer。
+///
+/// 在 Baker 中**绝不**自动启动音频；用户点击某个已完成快照的「🎧 进入 Renderer 试听 / Open in Renderer」
+/// 时返回该快照的稳定 `.sabundle` 路径，由调用方提交 `NextState<AppMode>::set(AppMode::Renderer)` 完成交接。
 fn draw_baker_ui(
     ui: &mut egui::Ui,
     baker: &mut BakerSidecar,
     painter: &FacePainterState,
     elements: &AcousticElementState,
     is_zh: bool,
-) {
+) -> Option<std::path::PathBuf> {
+    let mut open_in_renderer_path: Option<std::path::PathBuf> = None;
     let title = if is_zh {
         "④ 烘焙与 A/B 对比（rart-baker）"
     } else {
         "④ Bake & A/B Compare (rart-baker)"
     };
     egui::CollapsingHeader::new(egui::RichText::new(title).strong())
-        .default_open(false)
+        .default_open(true)
         .show(ui, |ui| {
             match baker.binary.clone() {
                 Some(p) => {
@@ -2980,10 +4139,43 @@ fn draw_baker_ui(
                 }
                 ui.checkbox(&mut baker.fem, "--fem");
             });
+            let mut baker_rescan = false;
             ui.horizontal(|ui| {
-                ui.label(if is_zh { "输出目录" } else { "Out dir" });
-                ui.add(egui::TextEdit::singleline(&mut baker.out_dir).desired_width(150.0));
+                ui.label(if is_zh { "产物目录" } else { "Out dir" });
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut baker.out_dir).desired_width(145.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    baker_rescan = true;
+                }
+                if ui
+                    .button(if is_zh { "浏览…" } else { "Browse…" })
+                    .on_hover_text(if is_zh {
+                        "选择烘焙产物目录（与 Renderer 共享同一目录）"
+                    } else {
+                        "Pick the Baker artifacts directory (shared with Renderer)"
+                    })
+                    .clicked()
+                {
+                    if let Some(dir) = pick_directory(
+                        if is_zh { "选择烘焙产物目录" } else { "Pick Baker Artifacts Directory" },
+                        &baker.out_dir,
+                    ) {
+                        baker.out_dir = dir;
+                        baker_rescan = true;
+                    }
+                }
+                if ui
+                    .small_button(if is_zh { "刷新" } else { "Scan" })
+                    .clicked()
+                {
+                    baker_rescan = true;
+                }
             });
+            if baker_rescan {
+                let dir = baker.out_dir.clone();
+                baker.set_baker_out_dir(dir);
+            }
             let mode_id = ui.make_persistent_id("bake_from_editor");
             let mut from_editor = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(mode_id, || true));
             if ui.checkbox(&mut from_editor, if is_zh {
@@ -2993,6 +4185,19 @@ fn draw_baker_ui(
             }).changed() {
                 ui.data_mut(|d| d.insert_temp(mode_id, from_editor));
             }
+            // 4 条手动文件路径 + 3 个手动导出按钮属于「高级」场景：默认折叠收起，
+            // 普通用户只需要上面的一键烘焙，不再被一整页路径输入框劝退。
+            egui::CollapsingHeader::new(
+                egui::RichText::new(if is_zh {
+                    "高级：手动文件路径"
+                } else {
+                    "Advanced: Manual Files"
+                })
+                .small(),
+            )
+            .id_salt("p3_baker_advanced_files")
+            .default_open(false)
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(if is_zh { "房间 OBJ" } else { "Room OBJ" });
                 ui.add(egui::TextEdit::singleline(&mut baker.mesh_obj_path).desired_width(150.0));
@@ -3084,12 +4289,30 @@ fn draw_baker_ui(
                     }
                 }
             });
+            }); // ── end Advanced: Manual Files ──
             ui.horizontal(|ui| {
                 if !baker.is_running() {
-                    if ui
-                        .button(if is_zh { "开始烘焙" } else { "Start bake" })
-                        .clicked()
-                    {
+                    let bake_label = if from_editor {
+                        if is_zh { "一键烘焙（当前场景）" } else { "1-Click Bake (current scene)" }
+                    } else if is_zh {
+                        "一键烘焙（用下方文件）"
+                    } else {
+                        "1-Click Bake (use files)"
+                    };
+                    let bake_btn = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(bake_label).strong().color(egui::Color32::from_rgb(8, 16, 10)),
+                            )
+                            .fill(egui::Color32::from_rgb(86, 205, 128))
+                            .corner_radius(7.0),
+                        )
+                        .on_hover_text(if is_zh {
+                            "Fast/Full 预设立即开始烘焙；进度与取消见下方进度条"
+                        } else {
+                            "Start baking with the Fast/Full preset; progress and cancel below"
+                        });
+                    if bake_btn.clicked() {
                         let mut req = baker.request_from_fields();
                         let result = (|| -> Result<(), String> {
                             let inputs = req.out_bundle.with_extension("inputs");
@@ -3141,32 +4364,26 @@ fn draw_baker_ui(
             if let Some(status) = baker.status.clone() {
                 ui.label(egui::RichText::new(status).small());
             }
-            // A/B 快照与 6 段对比表
+            // A/B 快照与 6 段对比表（Baker 离线模式：仅显式点击「进入 Renderer 试听」才交接给 Renderer）
             if !baker.snapshots.is_empty() {
                 let mut pending_select: Option<usize> = None;
-                let mut pending_audition: Option<usize> = None;
                 ui.label(
                     egui::RichText::new(if is_zh {
-                        "烘焙快照（A/B）"
+                        "已完成的烘焙快照（点击「进入 Renderer 试听」载入 3D 房间与实时音频）"
                     } else {
-                        "Bake snapshots (A/B)"
+                        "Completed Bake Snapshots (click Open in Renderer to audition)"
                     })
                     .strong()
                     .small(),
                 );
                 egui::ScrollArea::vertical()
                     .id_salt("p3c_snapshots")
-                    .max_height(110.0)
+                    .max_height(130.0)
                     .show(ui, |ui| {
-                        // 交互结果延迟到循环外执行（避免与 `baker.snapshots` 的借用冲突）
                         for (i, snap) in baker.snapshots.iter().enumerate() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let active = baker.active_audition == Some(i);
-                                let head = if active {
-                                    if is_zh { "▶ " } else { "▶ " }
-                                } else {
-                                    ""
-                                };
+                                let head = if active { "▶ " } else { "" };
                                 if ui
                                     .selectable_label(
                                         baker.compare_b == Some(i),
@@ -3187,32 +4404,65 @@ fn draw_baker_ui(
                                 }
                                 if let Some(g) = &snap.geometry_evidence {
                                     let label = if is_zh { "几何探针" } else { "Geometry probe" };
-                                    ui.label(format!("{label} · {} · {:.1}% · {}",
+                                    ui.label(format!(
+                                        "{label} · {} · {:.1}% · {}",
                                         g["verdict"].as_str().unwrap_or("?"),
                                         g["coverage_pct"].as_f64().unwrap_or_default(),
-                                        snap.escaped_rays))
-                                        .on_hover_text(g.to_string());
+                                        snap.escaped_rays
+                                    ))
+                                    .on_hover_text(g.to_string());
                                 }
                                 if snap.t60_gate_ok != Some(true) {
                                     let msg = match snap.t60_gate_ok {
-                                        Some(false) => if is_zh { "质量告警" } else { "Quality warning" },
-                                        _ => if is_zh { "质量未知" } else { "Quality unknown" },
+                                        Some(false) => {
+                                            if is_zh {
+                                                "质量告警"
+                                            } else {
+                                                "Quality warning"
+                                            }
+                                        }
+                                        _ => {
+                                            if is_zh {
+                                                "质量未知"
+                                            } else {
+                                                "Quality unknown"
+                                            }
+                                        }
                                     };
-                                    let deviation = snap.worst_t60_err_pct
-                                        .map(|v| format!(" {v:.2}%")).unwrap_or_default();
-                                    ui.colored_label(egui::Color32::YELLOW, format!("{msg}{deviation}"));
+                                    let deviation = snap
+                                        .worst_t60_err_pct
+                                        .map(|v| format!(" {v:.2}%"))
+                                        .unwrap_or_default();
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(251, 191, 36),
+                                        format!("⚠ {msg}{deviation}"),
+                                    );
                                 }
-                                // 真实切换房间声学（而非仅比较曲线）
+                                // 显式主操作：把该快照提升到 Renderer 并切入实时音频试听
+                                let cta = if is_zh {
+                                    "🎧 进入 Renderer 试听"
+                                } else {
+                                    "🎧 Open in Renderer"
+                                };
                                 if ui
-                                    .small_button(if is_zh { "试听" } else { "Audition" })
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(cta)
+                                                .small()
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(235, 248, 255)),
+                                        )
+                                        .fill(egui::Color32::from_rgb(20, 96, 128))
+                                        .corner_radius(6.0),
+                                    )
                                     .on_hover_text(if is_zh {
-                                        "把该快照的 .sabundle 热加载进实时音频（淡出、换包、淡入）"
+                                        "载入该 .sabundle 的 3D 房间与声学模型，并切换到 Renderer 开始试听"
                                     } else {
-                                        "Hot-load this snapshot's .sabundle into live audio"
+                                        "Promote this .sabundle (3D room + acoustics) and switch to Renderer"
                                     })
                                     .clicked()
                                 {
-                                    pending_audition = Some(i);
+                                    open_in_renderer_path = Some(snap.bundle_path.clone());
                                 }
                             });
                         }
@@ -3221,40 +4471,6 @@ fn draw_baker_ui(
                     baker.compare_a = baker.compare_b;
                     baker.compare_b = Some(i);
                 }
-                if let Some(i) = pending_audition {
-                    if let Err(e) = baker.request_audition(i) {
-                        baker.error = Some(e);
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(if is_zh {
-                            "切换 A/B 试听"
-                        } else {
-                            "Switch A/B Audio"
-                        })
-                        .clicked()
-                    {
-                        if let Err(e) = baker.switch_ab_audio() {
-                            baker.error = Some(e);
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new(match baker.active_audition {
-                            Some(i) => format!(
-                                "{}: #{}",
-                                if is_zh { "当前试听" } else { "Auditioning" },
-                                i
-                            ),
-                            None => if is_zh {
-                                "当前试听: 未加载快照".to_string()
-                            } else {
-                                "Auditioning: none".to_string()
-                            },
-                        })
-                        .small(),
-                    );
-                });
                 if let Some(cmp) = baker.comparison() {
                     egui::Grid::new("p3c_ab_grid")
                         .num_columns(4)
@@ -3299,6 +4515,40 @@ fn draw_baker_ui(
                             });
                             ui.end_row();
                         });
+                    // D50（明晰度/语言传输）6 段对比：升高 = 直达声更清晰
+                    egui::Grid::new("p3c_ab_grid_d50")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(if is_zh { "频段" } else { "Band" });
+                            ui.label("D50 A");
+                            ui.label("D50 B");
+                            ui.label("Δ (B−A)");
+                            ui.end_row();
+                            for d in &cmp.d50 {
+                                ui.label(format!("{} Hz", d.band_hz as u32));
+                                let fmt = |v: f64| {
+                                    if v.is_finite() {
+                                        format!("{v:.2}")
+                                    } else {
+                                        "—".to_string()
+                                    }
+                                };
+                                ui.label(fmt(d.a));
+                                ui.label(fmt(d.b));
+                                let color = if !d.is_finite() {
+                                    egui::Color32::GRAY
+                                } else if d.delta > 0.01 {
+                                    egui::Color32::from_rgb(134, 239, 172)
+                                } else if d.delta < -0.01 {
+                                    egui::Color32::from_rgb(248, 113, 113)
+                                } else {
+                                    egui::Color32::GRAY
+                                };
+                                ui.colored_label(color, d.delta_label());
+                                ui.end_row();
+                            }
+                        });
                 }
             }
             ui.label(
@@ -3307,6 +4557,7 @@ fn draw_baker_ui(
                     .color(egui::Color32::from_rgb(147, 197, 253)),
             );
         });
+    open_in_renderer_path
 }
 
 fn draw_seat_prompt_pill(ui: &mut egui::Ui, msg: &str) {
@@ -3394,6 +4645,191 @@ mod tests {
                 s.chars().all(|c| (c as u32) < 0x4E00),
                 "默认英文模式不应含中文字符: {s}"
             );
+        }
+    }
+
+    // ─────────────────── P3-UX：工作区模式 / Baker 工具互斥 ───────────────────
+
+    fn leaky_report() -> crate::import::MeshPreflightReport {
+        let mut rep = crate::import::MeshPreflightReport::default();
+        rep.is_watertight = false;
+        rep
+    }
+
+    /// 切到 Renderer：所有 3D 编辑/绘制/放置开关与预检叠加必须被强制关闭。
+    #[test]
+    fn renderer_mode_forces_every_3d_editing_switch_off() {
+        let mut hud = HudState {
+            visible: true,
+            show_wireframe: true,
+            lang: UiLang::En,
+            room_title_en: "Room".into(),
+            room_title_zh: "房间".into(),
+            room_volume_m3: 1.0,
+            room_triangles: 12,
+            t60_summary: [0.0; 6],
+            clipped_baseline: 0,
+            workspace_mode: AppWorkspaceMode::Renderer,
+            baker_tool: BakerTool::PaintFaces,
+            baker_tab: BakerTab::Materials,
+        };
+        let mut editor = AssemblyEditorState::default();
+        let mut painter = FacePainterState::default();
+        let mut elements = AcousticElementState::default();
+        let mut overlay = PreflightOverlay::default();
+
+        // 先把所有开关暴力打开，模拟用户在 Baker 里干了一阵子活
+        editor.enabled = true;
+        editor.surface_snap_armed = true;
+        painter.enabled = true;
+        painter.qc_view = true;
+        elements.armed = true;
+        overlay.visible = true;
+
+        sync_workspace_mode_and_tool(&hud, &mut editor, &mut painter, &mut elements, &mut overlay);
+
+        assert!(!editor.enabled, "Renderer 必须关闭装配编辑器");
+        assert!(!editor.surface_snap_armed, "Renderer 必须解除表面吸附");
+        assert!(!painter.enabled, "Renderer 必须关闭面选择");
+        assert!(!elements.armed, "Renderer 必须解除构件放置");
+        assert!(!painter.qc_view, "Renderer 必须关闭伪彩 QC");
+        assert!(!overlay.visible, "Renderer 必须关闭 3D 预检叠加");
+
+        // Baker 里有缝隙的房间必须重新打开预检叠加
+        hud.workspace_mode = AppWorkspaceMode::Baker;
+        hud.baker_tool = BakerTool::Navigate;
+        overlay.report = Some(leaky_report());
+        sync_workspace_mode_and_tool(&hud, &mut editor, &mut painter, &mut elements, &mut overlay);
+        assert!(overlay.visible, "Baker 下不闭合房间必须自动显示泄漏边");
+        assert!(!painter.enabled && !elements.armed && !editor.enabled);
+    }
+
+    /// 4 个 Baker 工具任意时刻只允许一个左键接管者。
+    #[test]
+    fn baker_tool_variants_enforce_a_single_active_left_click_tool() {
+        let mut hud = HudState {
+            visible: true,
+            show_wireframe: true,
+            lang: UiLang::Zh,
+            room_title_en: "Room".into(),
+            room_title_zh: "房间".into(),
+            room_volume_m3: 1.0,
+            room_triangles: 12,
+            t60_summary: [0.0; 6],
+            clipped_baseline: 0,
+            workspace_mode: AppWorkspaceMode::Baker,
+            baker_tool: BakerTool::Navigate,
+            baker_tab: BakerTab::Import,
+        };
+        let mut editor = AssemblyEditorState::default();
+        let mut painter = FacePainterState::default();
+        let mut elements = AcousticElementState::default();
+        let mut overlay = PreflightOverlay::default();
+
+        for tool in BakerTool::ALL {
+            hud.baker_tool = tool;
+            // 先把所有开关打开，模拟上一轮工具留下的残状态
+            editor.enabled = true;
+            editor.surface_snap_armed = true;
+            painter.enabled = true;
+            elements.armed = true;
+            sync_workspace_mode_and_tool(
+                &hud,
+                &mut editor,
+                &mut painter,
+                &mut elements,
+                &mut overlay,
+            );
+            let active = [editor.enabled, painter.enabled, elements.armed]
+                .iter()
+                .filter(|v| **v)
+                .count();
+            match tool {
+                BakerTool::Navigate => {
+                    assert_eq!(active, 0, "漫游工具不得接管左键");
+                    assert!(!editor.surface_snap_armed);
+                }
+                BakerTool::PaintFaces => {
+                    assert_eq!(active, 1, "刷材质只允许面选择接管左键");
+                    assert!(painter.enabled);
+                }
+                BakerTool::PlaceElements => {
+                    assert_eq!(active, 1, "放构件只允许构件放置接管左键");
+                    assert!(elements.armed);
+                }
+                BakerTool::RigSpeakers => {
+                    assert_eq!(active, 1, "摆音箱只允许装配编辑器接管左键");
+                    assert!(editor.enabled);
+                }
+            }
+        }
+    }
+
+    /// [MEDIUM-4] `hud.baker_tool` 是**唯一真相**：面板把开关改脏后，工具条一次点击
+    /// （即使是重复点击当前工具）必须把状态治愈。
+    #[test]
+    fn baker_tool_reclick_heals_stale_panel_flags() {
+        let mut hud = HudState {
+            visible: true,
+            show_wireframe: true,
+            lang: UiLang::En,
+            room_title_en: "Room".into(),
+            room_title_zh: "房间".into(),
+            room_volume_m3: 1.0,
+            room_triangles: 12,
+            t60_summary: [0.0; 6],
+            clipped_baseline: 0,
+            workspace_mode: AppWorkspaceMode::Baker,
+            baker_tool: BakerTool::PaintFaces,
+            baker_tab: BakerTab::Materials,
+        };
+        let mut editor = AssemblyEditorState::default();
+        let mut painter = FacePainterState::default();
+        let mut elements = AcousticElementState::default();
+        let mut overlay = PreflightOverlay::default();
+
+        // 1) 工具=刷材质 ⇒ 只有面选择接管左键
+        sync_workspace_mode_and_tool(&hud, &mut editor, &mut painter, &mut elements, &mut overlay);
+        assert!(painter.enabled && !elements.armed && !editor.enabled);
+
+        // 2) 面板"停用选择"把 painter.enabled 改成 false（工具条仍显示 Paint Faces）
+        painter.enabled = false;
+        elements.armed = true; // 更脏：构件放置也被偷偷打开
+        // 3) 重复点击 Paint Faces ⇒ 调用方无条件 sync ⇒ 状态被治愈
+        hud.baker_tool = BakerTool::PaintFaces;
+        sync_workspace_mode_and_tool(&hud, &mut editor, &mut painter, &mut elements, &mut overlay);
+        assert!(painter.enabled, "重复点击当前工具也必须重新收敛");
+        assert!(!elements.armed);
+        assert!(!editor.enabled);
+
+        // 4) 切到漫游后再把三个开关改脏，重复点击 Navigate 同样治愈
+        hud.baker_tool = BakerTool::Navigate;
+        painter.enabled = true;
+        elements.armed = true;
+        editor.enabled = true;
+        hud.baker_tool = BakerTool::Navigate;
+        sync_workspace_mode_and_tool(&hud, &mut editor, &mut painter, &mut elements, &mut overlay);
+        assert!(!painter.enabled && !elements.armed && !editor.enabled);
+    }
+
+    #[test]
+    fn workspace_mode_and_baker_tool_defaults_are_renderer_and_navigate() {
+        assert_eq!(AppWorkspaceMode::default(), AppWorkspaceMode::Renderer);
+        assert_eq!(BakerTool::default(), BakerTool::Navigate);
+        assert_eq!(BakerTab::default(), BakerTab::Import);
+        // 双语标签都存在且英文标签纯英文
+        for mode in [AppWorkspaceMode::Baker, AppWorkspaceMode::Renderer] {
+            assert!(!mode.label(false).is_empty());
+            assert!(mode.label(false).chars().all(|c| (c as u32) < 0x4E00));
+            assert!(!mode.label(true).is_empty());
+        }
+        for tool in BakerTool::ALL {
+            assert!(tool.label(false).chars().all(|c| (c as u32) < 0x4E00));
+            assert!(tool.mouse_hint(false).chars().all(|c| (c as u32) < 0x4E00));
+            assert!(tool.mouse_hint(false).contains("RMB") || tool == BakerTool::Navigate);
+        }
+        for tab in BakerTab::ALL {
+            assert!(tab.label(false).chars().all(|c| (c as u32) < 0x4E00));
         }
     }
 }

@@ -24,16 +24,22 @@ use std::path::PathBuf;
 use avian3d::prelude::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::CameraOutputMode;
+use bevy::ecs::system::SystemParam;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
-use crate::audio::{sync_audio_system, AudioBridge, StartupTrackerSpec};
+use crate::audio::{
+    poll_audio_background_system, sync_audio_system, AudioBridge, StartupTrackerSpec,
+};
 use crate::acoustic_elements::{
     acoustic_element_placement_system, sync_acoustic_elements_system, AcousticElementState,
+    AcousticElementVisual,
 };
-use crate::baker_sidecar::{baker_sidecar_system, BakePreset, BakerSidecar};
+use crate::baker_sidecar::{
+    baker_sidecar_system, BakePreset, BakerSidecar, RendererBundleSwitch,
+};
 use crate::constraints::GameLayer;
 use crate::coords::rart_to_bevy_vec3;
 use crate::editor::{
@@ -42,16 +48,22 @@ use crate::editor::{
 };
 use crate::face_select::{
     face_select_input_system, face_selection_overlay_system, sync_face_qc_view_system,
-    FacePainterState,
+    sync_face_selection_mesh_system, FacePainterState, FaceQcOverlay, FaceSelectionSurfaceOverlay,
 };
 use crate::import::{
-    draw_preflight_overlay_system, init_preflight_from_room, sync_imported_room_scene_system,
-    PreflightOverlay, RoomImportState, RoomShellPhysics, RoomShellVisual, SourceUpAxis, UnitScale,
+    draw_preflight_overlay_system, init_preflight_from_room, poll_room_import_system,
+    rebuild_imported_room_scene, safe_player_placement, spawn_imported_room_shell_and_grid,
+    sync_imported_room_scene_system, PreflightOverlay, RoomImportState, RoomShellPhysics,
+    RoomShellVisual, SourceUpAxis, UnitScale,
 };
-use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
+use crate::lighting::{
+    spawn_interior_lighting_for_bbox, spawn_room_lighting, sync_quality_lights_system,
+    RoomShellLight,
+};
 use crate::materials::{spawn_wall_signage_murals, ProceduralMaterialLibrary};
 use crate::player::{
-    player_look_system, player_move_and_seat_system, spawn_player, spawn_seat_markers, PlayerState,
+    player_look_system, player_move_and_seat_system, spawn_player, spawn_player_with_placement,
+    spawn_seat_markers_with_visibility, PlayerBody, PlayerCamera, PlayerState, SeatMarker,
 };
 use crate::project::RartProject;
 use crate::room_pack::{
@@ -59,9 +71,12 @@ use crate::room_pack::{
 };
 use crate::speakers::{sync_speaker_props_system, SpeakerLayoutMode, SpeakerPropsSyncState};
 use crate::stereo::{
-    sync_stereo_and_quality_system, QualityPreset, StereoConfig, StereoMode,
+    sync_stereo_and_quality_system, LeftEyeCamera, MonoCamera, QualityPreset, RightEyeCamera,
+    StereoConfig, StereoMode,
 };
-use crate::ui::{hud_ui_system, HudState, UiLang};
+use crate::ui::{
+    hud_ui_system, sync_workspace_mode_and_tool, AppMode, BakerTab, BakerTool, HudState, UiLang,
+};
 
 struct CliArgs {
     project: Option<PathBuf>,
@@ -69,7 +84,9 @@ struct CliArgs {
     bundle: Option<PathBuf>,
     scene: Option<PathBuf>,
     hrtf: Option<PathBuf>,
+    media_dir: Option<PathBuf>,
     audio: Option<PathBuf>,
+    bakes_dir: Option<PathBuf>,
     speaker: Option<PathBuf>,
     device: Option<String>,
     live_input: Option<String>,
@@ -105,7 +122,9 @@ impl Default for CliArgs {
             bundle: None,
             scene: None,
             hrtf: None,
+            media_dir: None,
             audio: None,
+            bakes_dir: None,
             speaker: None,
             device: None,
             live_input: None,
@@ -210,7 +229,8 @@ fn cli_help_text() -> &'static str {
      Usage:\n\
        rart-ar [--project <rart_project.json>]\n\
                [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
-               [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
+               [--hrtf <x.sahrf>] [--media-dir <DIR>] [--audio <dry.flac|wav>] [--bakes-dir <DIR>]\n\
+               [--speaker <dir|csv|omni>]\n\
                [--layout <stereo|mono|5.1|7.1.4|9.1.6>]\n\
                [--device <name>] [--live-input <device_substr>]\n\
                [--tracker <rp2040[:PORT]|opentrack[:ADDR]|jsonl>]\n\
@@ -256,8 +276,14 @@ where
                 args.scene = Some(PathBuf::from(it.next().ok_or("--scene 缺少路径参数")?))
             }
             "--hrtf" => args.hrtf = Some(PathBuf::from(it.next().ok_or("--hrtf 缺少路径参数")?)),
+            "--media-dir" => {
+                args.media_dir = Some(PathBuf::from(it.next().ok_or("--media-dir 缺少目录参数")?))
+            }
             "--audio" => {
                 args.audio = Some(PathBuf::from(it.next().ok_or("--audio 缺少路径参数")?))
+            }
+            "--bakes-dir" => {
+                args.bakes_dir = Some(PathBuf::from(it.next().ok_or("--bakes-dir 缺少目录参数")?))
             }
             "--speaker" => {
                 args.speaker = Some(PathBuf::from(it.next().ok_or("--speaker 缺少路径或 omni")?))
@@ -356,6 +382,44 @@ where
 #[derive(Resource)]
 pub(crate) struct StartupRoom(pub LoadedRoom);
 
+/// 标记 `setup_scene_system` 是否已执行完毕。
+///
+/// Bevy 0.20 在首帧会先跑 `StateTransition`（`OnEnter(initial_mode)`）再跑 `Startup`
+/// （`setup_scene_system`）；本守卫防止 `OnEnter` 在 `setup_scene_system` 之前提前生成
+/// 房间壳体，从而彻底消除 `--import` 启动时导入房与 CR4 重叠的 Blocker。
+#[derive(Resource, Default)]
+pub(crate) struct SceneInitialized(pub bool);
+
+/// 标识当前 3D 场景中的房间壳体/物理/灯光来源于已确认的 Renderer `.sabundle` 还是 Baker 导入网格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSceneSource {
+    RendererBundle(u64),
+    BakerImported(u64),
+}
+
+/// 严格追踪 Baker 3D 世界 vs Renderer 3D 世界的真源状态，彻底杜绝未烘焙模型与音频错配的幽灵场景。
+#[derive(Resource, Debug, Clone)]
+pub struct ActiveWorldKind {
+    pub source: ActiveSceneSource,
+    /// 进入 Baker 前保存的立体显示模式（Baker 期间临时强制全窗 Mono，返回 Renderer 时还原）。
+    pub saved_stereo_mode: Option<StereoMode>,
+    /// 从 Baker 带未烘焙修改返回 Renderer 时展示的简洁提示条 `(en, zh)`。
+    pub renderer_notice: Option<(String, String)>,
+    /// 当前确认用于 Renderer 的 `.sabundle` 是否为原始启动 `RoomPack`（控制 CR4 座位显隐与落座）。
+    pub is_startup_room_pack: bool,
+}
+
+impl Default for ActiveWorldKind {
+    fn default() -> Self {
+        Self {
+            source: ActiveSceneSource::RendererBundle(1),
+            saved_stereo_mode: None,
+            renderer_notice: None,
+            is_startup_room_pack: true,
+        }
+    }
+}
+
 /// 工程装载的**先校验、后应用**序列（面材质覆写 + 声学构件）。
 ///
 /// 先在当前编辑网格上做整体校验（[`RartProject::preflight_against_room`]），
@@ -440,14 +504,23 @@ fn main() {
         loaded_room.bundle_path.display()
     );
 
-    let mut audio_bridge = AudioBridge::start(
+    let initial_mode = if cli.import.is_some() {
+        AppMode::Baker
+    } else {
+        AppMode::Renderer
+    };
+    let start_in_baker = initial_mode == AppMode::Baker;
+
+    let mut audio_bridge = AudioBridge::start_for_mode_with_media(
         &loaded_room,
         cli.hrtf.as_deref(),
+        cli.media_dir.as_deref(),
         cli.audio.as_deref(),
         cli.speaker.as_deref(),
         cli.device.clone(),
         cli.gain_db,
         cli.no_audio,
+        start_in_baker,
     );
 
     let (t60_summary, _, _) =
@@ -462,6 +535,10 @@ fn main() {
         room_triangles: loaded_room.bundle.geometry.num_triangles(),
         t60_summary,
         clipped_baseline: 0,
+        // 与 Bevy `State<AppMode>` 严格锁步：带 `--import` 启动直接进 Baker，否则默认 Renderer。
+        workspace_mode: initial_mode,
+        baker_tool: BakerTool::Navigate,
+        baker_tab: BakerTab::Import,
     };
     let mut player_state =
         PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
@@ -504,22 +581,38 @@ fn main() {
                         model.groups.len(),
                         model.embedded_textures.len()
                     );
-                    face_painter.load_mesh(
-                        model.positions.clone(),
-                        model.triangles_usize(),
-                        &model.tri_material_ids(),
-                        Some(model.preflight.clone()),
+                }
+                // 接管导入流水线预先算好的选择拓扑 + L1 分组（与 GUI 异步导入完全同一条路径），
+                // 避免启动时在主线程上重复建一遍 10 万面量级的邻接表/并查集。
+                if let Some(data) = room_import_state.pending_painter_data.take() {
+                    face_painter.load_prebuilt_mesh(
+                        data.topology,
+                        data.vertices,
+                        data.triangles,
+                        data.groups,
+                        data.preflight,
                     );
-                    // 与 UI 导入处理器保持一致：把导入模型的分组写入 L1 列表，供画师批量赋值 /
-                    // 无头 `--closed-loop` 导出使用（此前 CLI 路径只 load_mesh 不 set_groups）。
-                    face_painter.set_groups(model.face_group_stats());
                 }
             }
             Err(e) => eprintln!("[rart-ar] 导入模型失败: {e}"),
         }
     }
     let mut element_state = AcousticElementState::default();
-    let baker_sidecar = BakerSidecar::default();
+    let mut baker_sidecar = BakerSidecar::default();
+    if let Some(ref dir) = cli.bakes_dir {
+        baker_sidecar.set_artifacts_dir(dir.to_string_lossy());
+    } else {
+        baker_sidecar.rescan_artifacts_dir();
+    }
+    // P3-UX：启动时把顶层模式与 Baker 工具收敛到互斥的合法状态
+    // （`--import` 启动 ⇒ Baker / Navigate；否则 Renderer 且所有 3D 编辑开关为 false）。
+    sync_workspace_mode_and_tool(
+        &hud_state,
+        &mut editor_state,
+        &mut face_painter,
+        &mut element_state,
+        &mut preflight_overlay,
+    );
     // Phase 3C：工程装载 —— **先整体校验、再应用**（审查 02/03 + codex 复核）。
     // 变更前校验面材质覆写与声学构件；失败时不改动任何状态，并且**阻止无头闭环启动**
     // （旧实现只打一行警告就继续闭环，闭环报告会在面材质被丢弃的情况下仍写 ok=true）。
@@ -610,6 +703,8 @@ fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.04, 0.04, 0.05)))
         .insert_resource(StartupRoom(loaded_room))
+        .insert_resource(SceneInitialized::default())
+        .insert_resource(ActiveWorldKind::default())
         .insert_resource(player_state)
         .insert_resource(stereo_cfg)
         .insert_non_send(audio_bridge)
@@ -632,56 +727,746 @@ fn main() {
         }))
         .add_plugins(PhysicsPlugins::default())
         .add_plugins(EguiPlugin::default())
+        .insert_state(initial_mode)
         .add_systems(Startup, setup_scene_system)
+        .add_systems(OnEnter(AppMode::Baker), on_enter_baker_system)
+        .add_systems(OnExit(AppMode::Baker), on_exit_baker_system)
+        .add_systems(OnEnter(AppMode::Renderer), on_enter_renderer_system)
+        // ── 共享漫游、舞台音箱视觉与后台异步轮询（绝不在 Baker 中触碰或唤醒音频会话）──
+        .add_systems(
+            Update,
+            (
+                player_look_system.after(assembly_picking_system),
+                player_move_and_seat_system.after(player_look_system),
+                sync_speaker_props_system.after(sync_audio_system),
+                baker_sidecar_system,
+                poll_audio_background_system,
+            ),
+        )
+        // ── Renderer 专属系统（仅 AppMode::Renderer 调度运行；Baker 期间零执行）──
+        .add_systems(
+            Update,
+            (
+                renderer_ab_audition_system,
+                sync_audio_system
+                    .after(player_move_and_seat_system)
+                    .after(renderer_ab_audition_system),
+                sync_stereo_and_quality_system,
+                sync_quality_lights_system.after(sync_stereo_and_quality_system),
+                draw_gizmos_system.after(sync_speaker_props_system),
+            )
+                .run_if(in_state(AppMode::Renderer)),
+        )
+        // ── Baker 专属系统（仅 AppMode::Baker 调度运行；Renderer 期间零执行）──
         .add_systems(
             Update,
             (
                 assembly_picking_system,
-                player_look_system.after(assembly_picking_system),
-                player_move_and_seat_system.after(player_look_system),
-                sync_audio_system.after(player_move_and_seat_system),
-                sync_speaker_props_system.after(sync_audio_system),
-                sync_stereo_and_quality_system,
-                sync_quality_lights_system.after(sync_stereo_and_quality_system),
-                draw_gizmos_system.after(sync_speaker_props_system),
-                draw_assembly_gizmos_system.after(draw_gizmos_system),
-                // Phase 3C：预检叠加 / 面选择输入与高亮 / 伪彩 QC / 声学构件 / 烘焙侧车
+                draw_assembly_gizmos_system.after(sync_speaker_props_system),
                 draw_preflight_overlay_system.after(draw_assembly_gizmos_system),
-                sync_imported_room_scene_system.after(draw_preflight_overlay_system),
+                poll_room_import_system.after(draw_preflight_overlay_system),
+                sync_imported_room_scene_system.after(poll_room_import_system),
                 face_select_input_system.after(player_move_and_seat_system),
                 acoustic_element_placement_system.after(face_select_input_system),
                 face_selection_overlay_system.after(acoustic_element_placement_system),
-                sync_face_qc_view_system.after(face_selection_overlay_system),
+                sync_face_selection_mesh_system.after(face_selection_overlay_system),
+                sync_face_qc_view_system.after(sync_face_selection_mesh_system),
                 sync_acoustic_elements_system.after(sync_face_qc_view_system),
-                baker_sidecar_system.after(sync_audio_system),
-            ),
+            )
+                .run_if(in_state(AppMode::Baker)),
         )
         .add_systems(
             EguiPrimaryContextPass,
             (
-                assembly_gizmo_ui_system,
+                assembly_gizmo_ui_system.run_if(in_state(AppMode::Baker)),
                 hud_ui_system.after(assembly_gizmo_ui_system),
             ),
         )
         .run();
 }
 
+#[derive(SystemParam)]
+struct SceneRebuildAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    images: ResMut<'w, Assets<Image>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    asset_server: Option<Res<'w, AssetServer>>,
+}
+
+#[derive(SystemParam)]
+struct RoomShellQueries<'w, 's> {
+    visuals: Query<'w, 's, Entity, With<RoomShellVisual>>,
+    physics: Query<'w, 's, Entity, With<RoomShellPhysics>>,
+    lights: Query<'w, 's, Entity, With<RoomShellLight>>,
+}
+
+#[derive(SystemParam)]
+struct PlayerBodyQueries<'w, 's> {
+    body: Query<
+        'w,
+        's,
+        (Entity, &'static mut Transform, &'static mut LinearVelocity),
+        With<PlayerBody>,
+    >,
+    cam: Query<'w, 's, &'static mut Transform, (With<PlayerCamera>, Without<PlayerBody>)>,
+}
+
+#[derive(SystemParam)]
+struct ModeOverlayVisQueries<'w, 's> {
+    seats: Query<
+        'w,
+        's,
+        &'static mut Visibility,
+        (With<SeatMarker>, Without<AcousticElementVisual>),
+    >,
+    elements: Query<
+        'w,
+        's,
+        &'static mut Visibility,
+        (With<AcousticElementVisual>, Without<SeatMarker>),
+    >,
+}
+
+#[derive(SystemParam)]
+struct BakerToolsRes<'w> {
+    editor: ResMut<'w, AssemblyEditorState>,
+    painter: ResMut<'w, FacePainterState>,
+    elements: ResMut<'w, AcousticElementState>,
+    preflight: ResMut<'w, PreflightOverlay>,
+}
+
+#[derive(SystemParam)]
+struct CameraModeQueries<'w, 's> {
+    mono: Query<
+        'w,
+        's,
+        &'static mut Camera,
+        (
+            With<MonoCamera>,
+            Without<LeftEyeCamera>,
+            Without<RightEyeCamera>,
+        ),
+    >,
+    left: Query<
+        'w,
+        's,
+        &'static mut Camera,
+        (
+            With<LeftEyeCamera>,
+            Without<MonoCamera>,
+            Without<RightEyeCamera>,
+        ),
+    >,
+    right: Query<
+        'w,
+        's,
+        &'static mut Camera,
+        (
+            With<RightEyeCamera>,
+            Without<MonoCamera>,
+            Without<LeftEyeCamera>,
+        ),
+    >,
+}
+
+/// 按确认的 `.sabundle` 重建整个 3D 房间壳体、物理碰撞体、照明、走道网格与（必要时）玩家安全位置。
+#[allow(clippy::too_many_arguments)]
+fn rebuild_room_scene_from_bundle(
+    commands: &mut Commands,
+    bundle: &rart_core::bundle::Bundle,
+    startup_room: &LoadedRoom,
+    is_startup_room_pack: bool,
+    stereo: &StereoConfig,
+    player: &mut PlayerState,
+    assets: &mut SceneRebuildAssets,
+    shell: &RoomShellQueries,
+    player_q: &mut PlayerBodyQueries,
+    relocate_player: bool,
+) {
+    // 1. 清空旧房间的可视、物理与灯光实体
+    for e in &shell.visuals {
+        commands.entity(e).despawn();
+    }
+    for e in &shell.physics {
+        commands.entity(e).despawn();
+    }
+    for e in &shell.lights {
+        commands.entity(e).despawn();
+    }
+
+    let (lo, hi) = bundle_bbox_rart(bundle);
+    let center_bevy = rart_to_bevy_vec3([
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (lo[2] + hi[2]),
+    ]);
+
+    // 2. 3D 房间可视壳体
+    if is_startup_room_pack {
+        if let (Some(glb_path), Some(asset_server)) =
+            (&startup_room.visual_glb_path, assets.asset_server.as_deref())
+        {
+            let scene_handle: Handle<WorldAsset> =
+                asset_server.load(format!("{}#Scene0", normalize_bevy_asset_path(glb_path)));
+            commands.spawn((
+                Name::new("RoomVisualGlb"),
+                RoomShellVisual,
+                WorldAssetRoot(scene_handle),
+                Transform::from_translation(rart_to_bevy_vec3(
+                    startup_room.pack.visual_to_acoustic_offset_m,
+                ))
+                .with_rotation(Quat::from_rotation_y(
+                    startup_room.pack.visual_yaw_offset_deg.to_radians() as f32,
+                )),
+            ));
+        } else {
+            let mut mat_lib = ProceduralMaterialLibrary::new();
+            for part in acoustic_meshes_by_material(bundle) {
+                let mut mesh = Mesh::new(
+                    PrimitiveTopology::TriangleList,
+                    RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+                );
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, part.positions);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, part.tangents);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, part.uvs);
+                mesh.insert_indices(Indices::U32(part.indices));
+
+                let mat = mat_lib.get_or_build(
+                    &part.material_name,
+                    &mut assets.images,
+                    &mut assets.materials,
+                );
+                commands.spawn((
+                    Name::new(format!("AcousticMat_{}", part.material_name)),
+                    RoomShellVisual,
+                    Mesh3d(assets.meshes.add(mesh)),
+                    MeshMaterial3d(mat),
+                ));
+            }
+            spawn_wall_signage_murals(
+                commands,
+                &startup_room.pack,
+                bundle,
+                &mut assets.meshes,
+                &mut assets.images,
+                &mut assets.materials,
+            );
+        }
+        spawn_room_lighting(commands, &startup_room.pack, lo, hi, stereo);
+    } else {
+        // 自定义烘焙产物：直接由该 `.sabundle` 几何重建（双面渲染防内翻法向黑洞）+ 自适应室内照明
+        let mut mat_lib = ProceduralMaterialLibrary::new();
+        for part in acoustic_meshes_by_material(bundle) {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, part.positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, part.normals);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, part.tangents);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, part.uvs);
+            mesh.insert_indices(Indices::U32(part.indices));
+
+            let mat = mat_lib.get_or_build(
+                &part.material_name,
+                &mut assets.images,
+                &mut assets.materials,
+            );
+            if let Some(mut m) = assets.materials.get_mut(&mat) {
+                m.double_sided = true;
+                m.cull_mode = None;
+            }
+            commands.spawn((
+                Name::new(format!("BakedBundleMat_{}", part.material_name)),
+                RoomShellVisual,
+                Mesh3d(assets.meshes.add(mesh)),
+                MeshMaterial3d(mat),
+            ));
+        }
+        spawn_interior_lighting_for_bbox(
+            commands,
+            lo,
+            hi,
+            player.pack.lighting.light_intensity_scale,
+        );
+    }
+
+    // 3. Avian3D 静态三角网格碰撞体 + 兜底地面
+    let (col_verts, col_indices) = collision_trimesh(bundle);
+    if !col_indices.is_empty() {
+        commands.spawn((
+            Name::new("RoomCollider"),
+            RoomShellPhysics,
+            RigidBody::Static,
+            Collider::trimesh(col_verts, col_indices),
+            CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
+            Transform::default(),
+        ));
+    }
+    let floor_y = lo[2] as f32 - 0.15;
+    commands.spawn((
+        Name::new("SafetyFloor"),
+        RoomShellPhysics,
+        RigidBody::Static,
+        Collider::cuboid(200.0, 0.2, 200.0),
+        CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
+        Transform::from_xyz(center_bevy.x, floor_y, center_bevy.z),
+    ));
+
+    // 4. 更新 FloorWalkGrid
+    player.set_floor_grid_from_bundle(bundle);
+
+    // 5. 安全落点（切换不同房间或玩家越界时，按层高夹紧眼高并切到自由漫游动态胶囊体）
+    let margin = 0.5;
+    let eye = player.eye_pos_rart;
+    let outside = eye[0] < lo[0] - margin
+        || eye[0] > hi[0] + margin
+        || eye[1] < lo[1] - margin
+        || eye[1] > hi[1] + margin
+        || eye[2] < lo[2] - 1.5
+        || eye[2] > hi[2] + 1.5;
+    if relocate_player || outside {
+        let place = if is_startup_room_pack {
+            let sp = startup_room.pack.default_spawn.pos_rart;
+            let in_bounds = sp[0] >= lo[0]
+                && sp[0] <= hi[0]
+                && sp[1] >= lo[1]
+                && sp[1] <= hi[1]
+                && sp[2] >= lo[2] - 0.5
+                && sp[2] <= hi[2];
+            if in_bounds {
+                let clamped = safe_player_placement(lo, hi, player.eye_standing_m);
+                crate::import::SafePlayerPlacement {
+                    floor_rart: sp,
+                    eye_height_m: clamped.eye_height_m,
+                }
+            } else {
+                safe_player_placement(lo, hi, player.eye_standing_m)
+            }
+        } else {
+            safe_player_placement(lo, hi, player.eye_standing_m)
+        };
+        player.seated_idx = None;
+        player.nearest_seat = None;
+        player.transition = None;
+        player.pending_seat_cmd = None;
+        player.look_drag_active = false;
+        player.seat_just_changed = true;
+        player.current_eye_height_m = place.eye_height_m;
+        player.eye_pos_rart = place.eye_rart();
+        let body_pos = PlayerState::body_pos_for_floor_rart(place.floor_rart);
+        let cam_local_y = PlayerState::local_eye_y_for(place.eye_height_m);
+        for (entity, mut tf, mut vel) in player_q.body.iter_mut() {
+            tf.translation = body_pos;
+            *vel = LinearVelocity::ZERO;
+            commands.entity(entity).insert(RigidBody::Dynamic);
+        }
+        for mut cam_tf in player_q.cam.iter_mut() {
+            cam_tf.translation.y = cam_local_y;
+        }
+    }
+}
+
+/// `OnEnter(AppMode::Baker)`：硬挂起实时音频、隐藏座位地标、强制全窗 Mono、释放坐姿进入自由漫游、
+/// 并确保 3D 世界展示 Baker 已导入的房间（若存在）。
+#[allow(clippy::too_many_arguments)]
+fn on_enter_baker_system(
+    mut commands: Commands,
+    scene_init: Res<SceneInitialized>,
+    mut hud: ResMut<HudState>,
+    mut stereo: ResMut<StereoConfig>,
+    mut active_world: ResMut<ActiveWorldKind>,
+    mut player: ResMut<PlayerState>,
+    mut tools: BakerToolsRes,
+    mut baker: ResMut<BakerSidecar>,
+    mut import: ResMut<RoomImportState>,
+    mut audio: NonSendMut<AudioBridge>,
+    mut assets: SceneRebuildAssets,
+    shell: RoomShellQueries,
+    mut vis: ModeOverlayVisQueries,
+    mut player_q: PlayerBodyQueries,
+    mut cams: CameraModeQueries,
+) {
+    // 1. 锁步 HUD 状态并重置到干净的 Baker / Navigate 工具
+    hud.workspace_mode = AppMode::Baker;
+    hud.baker_tool = BakerTool::Navigate;
+    sync_workspace_mode_and_tool(
+        &hud,
+        &mut tools.editor,
+        &mut tools.painter,
+        &mut tools.elements,
+        &mut tools.preflight,
+    );
+    active_world.renderer_notice = None;
+    // 取消任何在途的 Renderer 磁盘产物异步加载，防止在 Baker 离线态下回流污染状态
+    baker.cancel_pending_disk_load();
+
+    // 2. 硬挂起实时音频（物理释放 cpal 输出/输入流、重建线程与硬件头追线程）
+    audio.suspend_for_baker();
+
+    // 3. 保存当前 StereoMode 并临时强制全窗 Mono（确保 3D 拾取/刷面/Gizmo 精准）
+    if active_world.saved_stereo_mode.is_none() {
+        active_world.saved_stereo_mode = Some(stereo.mode);
+    }
+    stereo.mode = StereoMode::Mono;
+
+    // 首帧 Startup 尚未执行时提前返回，把房间壳体/座位/玩家的初始生成统一交给 `setup_scene_system`
+    // （避免导入房与 CR4 在启动首帧发生重叠）。
+    if !scene_init.0 {
+        return;
+    }
+
+    // 4. 隐藏 CR4 座位地标，显示 Baker 声学构件道具
+    for mut v in &mut vis.seats {
+        *v = Visibility::Hidden;
+    }
+    for mut v in &mut vis.elements {
+        *v = Visibility::Inherited;
+    }
+
+    for mut cam in &mut cams.mono {
+        cam.is_active = true;
+        cam.viewport = None;
+    }
+    for mut cam in &mut cams.left {
+        cam.is_active = false;
+    }
+    for mut cam in &mut cams.right {
+        cam.is_active = false;
+    }
+
+    // 5. 强制退出坐姿进入纯自由漫游（RigidBody::Dynamic）
+    player.seated_idx = None;
+    player.nearest_seat = None;
+    player.transition = None;
+    player.pending_seat_cmd = None;
+    player.look_drag_active = false;
+    player.was_hw_tracker_live = false;
+    for (entity, _, mut vel) in player_q.body.iter_mut() {
+        *vel = LinearVelocity::ZERO;
+        commands.entity(entity).insert(RigidBody::Dynamic);
+    }
+    let stand_eye_y = player.local_eye_y(player.eye_standing_m);
+    for mut cam_tf in player_q.cam.iter_mut() {
+        cam_tf.translation.y = stand_eye_y;
+    }
+    player.current_eye_height_m = player.eye_standing_m;
+
+    // 6. 若用户此前已导入 Baker 房间，确保 3D 场景展示该 Baker 房间
+    if import.imported.is_some()
+        && import.revision > 0
+        && active_world.source != ActiveSceneSource::BakerImported(import.revision)
+    {
+        rebuild_imported_room_scene(
+            &mut commands,
+            &mut import,
+            &mut player,
+            &mut assets.meshes,
+            &mut assets.materials,
+            &mut assets.images,
+            shell.visuals.iter(),
+            shell.physics.iter(),
+            shell.lights.iter(),
+            &mut player_q.body,
+            &mut player_q.cam,
+            true,
+        );
+        active_world.source = ActiveSceneSource::BakerImported(import.revision);
+    }
+}
+
+/// `OnExit(AppMode::Baker)`：销毁所有 Baker 临时 3D 叠加网格，强制关闭全部 Baker 编辑开关并隐藏构件道具。
+fn on_exit_baker_system(
+    mut commands: Commands,
+    mut tools: BakerToolsRes,
+    sel_overlays: Query<Entity, With<FaceSelectionSurfaceOverlay>>,
+    qc_overlays: Query<Entity, With<FaceQcOverlay>>,
+    mut element_visuals: Query<&mut Visibility, With<AcousticElementVisual>>,
+) {
+    for e in &sel_overlays {
+        commands.entity(e).despawn();
+    }
+    for e in &qc_overlays {
+        commands.entity(e).despawn();
+    }
+    tools.editor.enabled = false;
+    tools.editor.surface_snap_armed = false;
+    tools.editor.gizmo_dragging = false;
+    tools.editor.gizmo_pointer_captured = false;
+    tools.editor.rot_drag = None;
+    tools.painter.enabled = false;
+    tools.painter.qc_view = false;
+    tools.elements.armed = false;
+    tools.preflight.visible = false;
+    for mut v in &mut element_visuals {
+        *v = Visibility::Hidden;
+    }
+}
+
+/// `OnEnter(AppMode::Renderer)`：恢复立体显示模式、应用显式提升的烘焙快照（若有）、
+/// 强保证 3D 场景与 `AudioBridge.bundle()` 100% 一致、按需显隐座位地标，并恢复实时音频引擎。
+#[allow(clippy::too_many_arguments)]
+fn on_enter_renderer_system(
+    mut commands: Commands,
+    scene_init: Res<SceneInitialized>,
+    room: Res<StartupRoom>,
+    mut hud: ResMut<HudState>,
+    mut stereo: ResMut<StereoConfig>,
+    mut active_world: ResMut<ActiveWorldKind>,
+    mut player: ResMut<PlayerState>,
+    mut tools: BakerToolsRes,
+    mut baker: ResMut<BakerSidecar>,
+    import: Res<RoomImportState>,
+    mut audio: NonSendMut<AudioBridge>,
+    mut assets: SceneRebuildAssets,
+    shell: RoomShellQueries,
+    mut vis: ModeOverlayVisQueries,
+    mut player_q: PlayerBodyQueries,
+) {
+    // 1. 锁步 HUD 状态并强制关闭全部 Baker 编辑开关
+    hud.workspace_mode = AppMode::Renderer;
+    sync_workspace_mode_and_tool(
+        &hud,
+        &mut tools.editor,
+        &mut tools.painter,
+        &mut tools.elements,
+        &mut tools.preflight,
+    );
+
+    // 首帧 Startup 尚未执行时提前返回，初始场景由 `setup_scene_system` 统一构建。
+    if !scene_init.0 {
+        return;
+    }
+
+    // 2. 恢复进入 Baker 前保存的 StereoConfig.mode
+    if let Some(saved) = active_world.saved_stereo_mode.take() {
+        stereo.mode = saved;
+    }
+
+    // 3. Renderer 下始终隐藏 Baker 的独立声学构件道具（烘焙产物已物理合并构件几何，避免重影）
+    for mut v in &mut vis.elements {
+        *v = Visibility::Hidden;
+    }
+
+    // 4. 若用户从 Baker 点击了某快照的「进入 Renderer 试听」，按稳定路径将其提升为当前确认 Renderer `.sabundle`
+    let mut promoted_snapshot = false;
+    if let Some(snap_path) = baker.pending_open_in_renderer.take() {
+        let matched_idx = baker.find_snapshot_index_by_path(&snap_path);
+        match audio.load_confirmed_bundle_for_renderer(&snap_path) {
+            Ok((t60, tri_count)) => {
+                promoted_snapshot = true;
+                baker.active_audition = matched_idx;
+                baker.active_disk_bundle_path = Some(snap_path);
+                if let Some(idx) = matched_idx {
+                    baker.snapshots[idx].hot_reload_applied = true;
+                }
+                baker.hot_reload_count += 1;
+                baker.error = None;
+                hud.t60_summary = t60;
+                hud.room_triangles = tri_count;
+                hud.room_volume_m3 = audio.bundle().topology.volume_m3;
+                active_world.is_startup_room_pack = audio.is_startup_bundle;
+                active_world.renderer_notice = None;
+            }
+            Err(e) => {
+                baker.error = Some(format!("加载烘焙产物失败: {e}"));
+            }
+        }
+    }
+
+    // 5. 场景真源强保证：3D 房间视觉/物理/灯光/走道网格必须 100% 匹配 AudioBridge 当前确认的 `.sabundle`
+    let target_source = ActiveSceneSource::RendererBundle(audio.bundle_generation);
+    let returning_from_unbaked_import =
+        matches!(active_world.source, ActiveSceneSource::BakerImported(_)) && !promoted_snapshot;
+    if active_world.source != target_source {
+        let bundle = std::sync::Arc::clone(audio.bundle());
+        active_world.is_startup_room_pack = audio.is_startup_bundle;
+        rebuild_room_scene_from_bundle(
+            &mut commands,
+            &bundle,
+            &room.0,
+            active_world.is_startup_room_pack,
+            &stereo,
+            &mut player,
+            &mut assets,
+            &shell,
+            &mut player_q,
+            true,
+        );
+        hud.room_triangles = bundle.geometry.num_triangles();
+        hud.room_volume_m3 = bundle.topology.volume_m3;
+        active_world.source = target_source;
+    }
+
+    if returning_from_unbaked_import
+        || (!promoted_snapshot && import.imported.is_some() && baker.active_audition.is_none())
+    {
+        active_world.renderer_notice = Some((
+            "Renderer shows last baked scene (unbaked Baker edits remain saved in Baker)".into(),
+            "Renderer 显示上次已烘焙场景（Baker 中未烘焙的编辑已保留）".into(),
+        ));
+    }
+
+    // 6. 仅原始启动 RoomPack（bundle_generation == 1 且 is_startup_bundle）显示 CR4 座位地标
+    let show_seats = audio.is_startup_bundle;
+    active_world.is_startup_room_pack = show_seats;
+    for mut v in &mut vis.seats {
+        *v = if show_seats {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    // 7. 用当前玩家耳朵坐标同步场景听者后，重启实时 SpatialSession
+    audio.scene.listener = player.eye_pos_rart;
+    let _ = audio.resume_from_baker();
+}
+
+/// Renderer 内即时 A/B 切换与后台磁盘 `.sabundle` 异步装载系统（仅 `AppMode::Renderer` 运行）：
+/// 同时切换音频引擎与 3D 房间壳体/碰撞体/灯光/走道网格，保持视听 100% 一致。
+#[allow(clippy::too_many_arguments)]
+fn renderer_ab_audition_system(
+    mut commands: Commands,
+    room: Res<StartupRoom>,
+    mut baker: ResMut<BakerSidecar>,
+    mut hud: ResMut<HudState>,
+    stereo: Res<StereoConfig>,
+    mut active_world: ResMut<ActiveWorldKind>,
+    mut player: ResMut<PlayerState>,
+    mut audio: NonSendMut<AudioBridge>,
+    mut assets: SceneRebuildAssets,
+    shell: RoomShellQueries,
+    mut vis: ModeOverlayVisQueries,
+    mut player_q: PlayerBodyQueries,
+) {
+    // 1. 优先响应用户在 Renderer A/B 栏的新点击
+    let mut applied_outcome: Option<Result<(([f64; 6], usize), Option<usize>, Option<PathBuf>), String>> =
+        None;
+    if let Some(switch) = baker.pending_renderer_switch.take() {
+        match switch {
+            RendererBundleSwitch::StartupRoom => {
+                baker.cancel_pending_disk_load();
+                applied_outcome = Some(
+                    audio
+                        .restore_startup_bundle_for_renderer()
+                        .map(|r| (r, None, None)),
+                );
+            }
+            RendererBundleSwitch::SnapshotPath(path) => {
+                baker.cancel_pending_disk_load();
+                let matched_idx = baker.find_snapshot_index_by_path(&path);
+                applied_outcome = Some(
+                    audio
+                        .load_confirmed_bundle_for_renderer(&path)
+                        .map(|r| (r, matched_idx, Some(path))),
+                );
+            }
+            RendererBundleSwitch::DiskBundle(path, label) => {
+                // 非阻塞后台线程读取 + RoomAcousticsCache 校验
+                baker.request_load_disk_bundle(path, label);
+            }
+        }
+    }
+
+    // 2. 若后台线程刚加载完磁盘 `.sabundle`，直接零磁盘 I/O 应用到 Renderer（此时必处于 AppMode::Renderer）
+    if applied_outcome.is_none() {
+        if let Some(ready) = baker.take_ready_disk_bundle() {
+            let ready_canon = std::fs::canonicalize(&ready.bundle_path).ok();
+            let matched_snap = baker.snapshots.iter().position(|s| {
+                ready_canon
+                    .as_ref()
+                    .zip(std::fs::canonicalize(&s.bundle_path).ok().as_ref())
+                    .map(|(a, b)| a == b)
+                    .unwrap_or_else(|| s.bundle_path == ready.bundle_path)
+            });
+            let path = ready.bundle_path.clone();
+            let label = ready.label;
+            applied_outcome = Some(
+                audio
+                    .apply_prepared_bundle_for_renderer(ready.prepared, path.clone())
+                    .map(|r| {
+                        eprintln!(
+                            "[rart-ar renderer] Loaded disk bundle '{}' ({} tris) from {}",
+                            label,
+                            r.1,
+                            path.display()
+                        );
+                        (r, matched_snap, Some(path))
+                    }),
+            );
+        }
+    }
+
+    let Some(result) = applied_outcome else {
+        return;
+    };
+    match result {
+        Ok(((t60, tri_count), active_idx, active_path)) => {
+            baker.active_audition = active_idx;
+            baker.active_disk_bundle_path = active_path;
+            if let Some(i) = active_idx {
+                baker.snapshots[i].hot_reload_applied = true;
+            }
+            baker.hot_reload_count += 1;
+            baker.error = None;
+            hud.t60_summary = t60;
+            hud.room_triangles = tri_count;
+            hud.room_volume_m3 = audio.bundle().topology.volume_m3;
+            active_world.is_startup_room_pack = audio.is_startup_bundle;
+            active_world.renderer_notice = None;
+
+            let bundle = std::sync::Arc::clone(audio.bundle());
+            rebuild_room_scene_from_bundle(
+                &mut commands,
+                &bundle,
+                &room.0,
+                active_world.is_startup_room_pack,
+                &stereo,
+                &mut player,
+                &mut assets,
+                &shell,
+                &mut player_q,
+                true,
+            );
+            active_world.source = ActiveSceneSource::RendererBundle(audio.bundle_generation);
+
+            for mut v in &mut vis.seats {
+                *v = if active_world.is_startup_room_pack {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            audio.force_scene_refresh(player.eye_pos_rart, 0.100);
+        }
+        Err(e) => {
+            baker.error = Some(format!("A/B 切换失败: {e}"));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_scene_system(
     mut commands: Commands,
-    mut egui_settings: ResMut<EguiGlobalSettings>,
+    egui_settings: Option<ResMut<EguiGlobalSettings>>,
+    mode: Res<State<AppMode>>,
+    mut scene_init: ResMut<SceneInitialized>,
+    mut active_world: ResMut<ActiveWorldKind>,
     room: Res<StartupRoom>,
-    player: Res<PlayerState>,
-    stereo: Res<StereoConfig>,
-    asset_server: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut import: ResMut<RoomImportState>,
+    mut player: ResMut<PlayerState>,
+    mut stereo: ResMut<StereoConfig>,
+    audio: NonSend<AudioBridge>,
+    mut assets: SceneRebuildAssets,
 ) {
     // 禁用自动绑定到首个 3D 相机，改由独立顶层 2D Overlay 相机统一承接 HUD（确保 Mono 与 SBS 双视口无缝叠加）。
     // 关键：自身离屏缓冲清为透明 Color::NONE，向交换链输出时用 ALPHA_BLENDING 且不清屏（见 bevy_egui split_screen 示例），
     // 避免 macOS Metal 离屏纹理未初始化导致整屏洋红覆盖 3D 画面。
-    egui_settings.auto_create_primary_context = false;
+    if let Some(mut settings) = egui_settings {
+        settings.auto_create_primary_context = false;
+    }
     commands.spawn((
         Name::new("EguiOverlayCamera"),
         Camera2d,
@@ -699,6 +1484,49 @@ fn setup_scene_system(
     ));
 
     let loaded = &room.0;
+    let starting_in_baker = *mode.get() == AppMode::Baker;
+    if starting_in_baker {
+        if active_world.saved_stereo_mode.is_none() {
+            active_world.saved_stereo_mode = Some(stereo.mode);
+        }
+        stereo.mode = StereoMode::Mono;
+        player.seated_idx = None;
+        player.nearest_seat = None;
+        player.transition = None;
+        player.pending_seat_cmd = None;
+        player.look_drag_active = false;
+        player.was_hw_tracker_live = false;
+    }
+
+    if starting_in_baker && import.imported.is_some() {
+        // `--import` 启动直接进入 Baker：仅生成导入房间（绝不叠加 CR4 壳体/碰撞体/标识/灯光），
+        // 座位地标隐藏生成，玩家直接以 Dynamic 安全落点出生在导入房间包围盒内部。
+        if let Some((lo, hi)) = spawn_imported_room_shell_and_grid(
+            &mut commands,
+            &mut import,
+            &mut player,
+            &mut assets.meshes,
+            &mut assets.materials,
+            &mut assets.images,
+        ) {
+            let place = safe_player_placement(lo, hi, player.eye_standing_m);
+            player.current_eye_height_m = place.eye_height_m;
+            player.eye_pos_rart = place.eye_rart();
+            spawn_seat_markers_with_visibility(
+                &mut commands,
+                &mut assets.meshes,
+                &mut assets.materials,
+                &loaded.pack,
+                false,
+            );
+            spawn_player_with_placement(&mut commands, &player, &stereo, Some(place));
+            active_world.source = ActiveSceneSource::BakerImported(import.revision);
+            active_world.is_startup_room_pack = false;
+            scene_init.0 = true;
+            return;
+        }
+    }
+
     let (lo, hi) = bundle_bbox_rart(&loaded.bundle);
     let center_bevy = rart_to_bevy_vec3([
         0.5 * (lo[0] + hi[0]),
@@ -707,7 +1535,9 @@ fn setup_scene_system(
     ]);
 
     // 1. 若房间包带有 Blender visual.glb，则加载高精 PBR 模型；否则使用程序化建筑 PBR 材质三件套渲染
-    if let Some(glb_path) = &loaded.visual_glb_path {
+    if let (Some(glb_path), Some(asset_server)) =
+        (&loaded.visual_glb_path, assets.asset_server.as_deref())
+    {
         let scene_handle: Handle<WorldAsset> =
             asset_server.load(format!("{}#Scene0", normalize_bevy_asset_path(glb_path)));
         commands.spawn((
@@ -732,11 +1562,15 @@ fn setup_scene_system(
             mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, part.uvs);
             mesh.insert_indices(Indices::U32(part.indices));
 
-            let mat = mat_lib.get_or_build(&part.material_name, &mut images, &mut materials);
+            let mat = mat_lib.get_or_build(
+                &part.material_name,
+                &mut assets.images,
+                &mut assets.materials,
+            );
             commands.spawn((
                 Name::new(format!("AcousticMat_{}", part.material_name)),
                 RoomShellVisual,
-                Mesh3d(meshes.add(mesh)),
+                Mesh3d(assets.meshes.add(mesh)),
                 MeshMaterial3d(mat),
             ));
         }
@@ -745,9 +1579,9 @@ fn setup_scene_system(
             &mut commands,
             &loaded.pack,
             &loaded.bundle,
-            &mut meshes,
-            &mut images,
-            &mut materials,
+            &mut assets.meshes,
+            &mut assets.images,
+            &mut assets.materials,
         );
     }
 
@@ -776,14 +1610,24 @@ fn setup_scene_system(
     // 3. 分层音乐厅/建筑照明样板（舞台聚光灯 + 吊顶灯阵 + 侧墙洗墙灯 + 天窗方向光）
     spawn_room_lighting(&mut commands, &loaded.pack, lo, hi, &stereo);
 
-    // 4. 座位地标与 Mono / SBS 3D 玩家胶囊体双目相机树（舞台音箱 3D 建模由 sync_speaker_props_system 动态同步）
-    spawn_seat_markers(&mut commands, &mut meshes, &mut materials, &loaded.pack);
+    // 4. 座位地标与 Mono / SBS 3D 玩家胶囊体双目相机树
+    spawn_seat_markers_with_visibility(
+        &mut commands,
+        &mut assets.meshes,
+        &mut assets.materials,
+        &loaded.pack,
+        !starting_in_baker,
+    );
     spawn_player(&mut commands, &player, &stereo);
+    active_world.source = ActiveSceneSource::RendererBundle(audio.bundle_generation);
+    active_world.is_startup_room_pack = audio.is_startup_bundle;
+    scene_init.0 = true;
 }
 
 fn draw_gizmos_system(
     mut gizmos: Gizmos,
     hud: Res<HudState>,
+    active_world: Res<ActiveWorldKind>,
     player: Res<PlayerState>,
     audio: NonSend<AudioBridge>,
 ) {
@@ -807,20 +1651,22 @@ fn draw_gizmos_system(
             Color::srgba(0.28, 0.88, 1.0, 0.80),
         );
     }
-    for (idx, seat) in player.pack.seats.iter().enumerate() {
-        let p = rart_to_bevy_vec3(seat.pos_rart) + Vec3::Y * 0.06;
-        let col = if player.seated_idx == Some(idx) {
-            Color::srgb(0.29, 0.87, 0.50)
-        } else if player.nearest_seat.map(|(i, _)| i) == Some(idx) {
-            Color::srgb(0.98, 0.75, 0.14)
-        } else {
-            Color::srgb(0.13, 0.83, 0.93)
-        };
-        gizmos.circle(
-            Isometry3d::new(p, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-            0.42,
-            col,
-        );
+    if active_world.is_startup_room_pack {
+        for (idx, seat) in player.pack.seats.iter().enumerate() {
+            let p = rart_to_bevy_vec3(seat.pos_rart) + Vec3::Y * 0.06;
+            let col = if player.seated_idx == Some(idx) {
+                Color::srgb(0.29, 0.87, 0.50)
+            } else if player.nearest_seat.map(|(i, _)| i) == Some(idx) {
+                Color::srgb(0.98, 0.75, 0.14)
+            } else {
+                Color::srgb(0.13, 0.83, 0.93)
+            };
+            gizmos.circle(
+                Isometry3d::new(p, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                0.42,
+                col,
+            );
+        }
     }
 }
 
@@ -1104,5 +1950,560 @@ mod tests {
             .expect_err("网格变小后同一覆写必须被拒绝");
         assert!(err.contains("超出当前网格范围"), "{err}");
         assert!(room_only.slots.iter().all(|s| s.is_none()));
+    }
+
+    // ───────────── P0 事实隔离：Bevy States 状态机无头 App 回归 ─────────────
+
+    #[derive(Resource, Default)]
+    struct AudioSystemProbeCount(u32);
+
+    #[derive(Resource, Default)]
+    struct BakerSystemProbeCount(u32);
+
+    fn probe_renderer_audio_system(mut count: ResMut<AudioSystemProbeCount>) {
+        count.0 += 1;
+    }
+
+    fn probe_baker_system(mut count: ResMut<BakerSystemProbeCount>) {
+        count.0 += 1;
+    }
+
+    /// P0 事实隔离回归：真实 Bevy `App` 执行 `Renderer → Baker → Renderer → Baker` 状态迁移，验证：
+    /// 1. 在 `Baker` 中 Renderer 专属系统（`sync_audio_system` 探针）完全不调度执行；
+    /// 2. `AudioBridge` 物理挂起（`is_audio_suspended() == true`, `session.is_none()`）；
+    /// 3. `Baker` 工具重置为 `Navigate`，`SeatMarker` 隐藏，`StereoMode` 临时切为 `Mono`（MonoCamera 激活），
+    ///    `PlayerBody` 强制退出坐姿切回 `RigidBody::Dynamic`；
+    /// 4. 返回 `Renderer` 时：`FaceSelectionSurfaceOverlay` / `FaceQcOverlay` 被彻底销毁，
+    ///    全部 Baker 工具开关强制 `false`，`StereoMode` 完整还原为 `SbsFull`，
+    ///    且未烘焙的 Baker 导入模型绝不残留在 `Renderer` 3D 场景中（重建回确认 `.sabundle` 并给出提示条）。
+    #[test]
+    fn app_mode_transitions_isolate_baker_and_renderer_systems() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let loaded_room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 房间包");
+        let audio_bridge =
+            AudioBridge::start_for_mode(&loaded_room, None, None, None, None, -1.0, true, false);
+        let (t60_summary, _, _) =
+            rart_spatial::align_band_t60(&loaded_room.bundle, rart_core::Convention::default());
+        let hud_state = HudState {
+            visible: true,
+            show_wireframe: true,
+            lang: UiLang::En,
+            room_title_en: loaded_room.pack.name.en.clone(),
+            room_title_zh: loaded_room.pack.name.zh.clone(),
+            room_volume_m3: loaded_room.bundle.topology.volume_m3,
+            room_triangles: loaded_room.bundle.geometry.num_triangles(),
+            t60_summary,
+            clipped_baseline: 0,
+            workspace_mode: AppMode::Renderer,
+            baker_tool: BakerTool::Navigate,
+            baker_tab: BakerTab::Import,
+        };
+        let player_state = PlayerState::from_pack(loaded_room.pack.clone())
+            .with_bundle(loaded_room.bundle.clone());
+        let mut stereo_cfg = StereoConfig::default();
+        stereo_cfg.mode = StereoMode::SbsFull;
+
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_resource(StartupRoom(loaded_room))
+            .insert_resource(SceneInitialized(true))
+            .insert_resource(ActiveWorldKind::default())
+            .insert_resource(player_state)
+            .insert_resource(stereo_cfg)
+            .insert_non_send(audio_bridge)
+            .insert_resource(hud_state)
+            .insert_resource(AssemblyEditorState::default())
+            .insert_resource(PreflightOverlay::default())
+            .insert_resource(FacePainterState::default())
+            .insert_resource(RoomImportState::default())
+            .insert_resource(AcousticElementState::default())
+            .insert_resource(BakerSidecar::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(AudioSystemProbeCount::default())
+            .insert_resource(BakerSystemProbeCount::default())
+            .insert_state(AppMode::Renderer)
+            .add_systems(OnEnter(AppMode::Baker), on_enter_baker_system)
+            .add_systems(OnExit(AppMode::Baker), on_exit_baker_system)
+            .add_systems(OnEnter(AppMode::Renderer), on_enter_renderer_system)
+            .add_systems(
+                Update,
+                probe_renderer_audio_system.run_if(in_state(AppMode::Renderer)),
+            )
+            .add_systems(
+                Update,
+                (probe_baker_system, sync_imported_room_scene_system)
+                    .run_if(in_state(AppMode::Baker)),
+            );
+
+        // 生成核心实体：座位地标、玩家胶囊体（初始坐姿 Kinematic）、三台相机、构件视觉占位、初始房间壳体
+        let seat_e = app
+            .world_mut()
+            .spawn((SeatMarker, Visibility::Inherited))
+            .id();
+        let elem_e = app
+            .world_mut()
+            .spawn((AcousticElementVisual, Visibility::Hidden))
+            .id();
+        let body_e = app
+            .world_mut()
+            .spawn((
+                PlayerBody,
+                Transform::default(),
+                LinearVelocity::ZERO,
+                RigidBody::Kinematic,
+            ))
+            .id();
+        app.world_mut().spawn((PlayerCamera, Transform::default()));
+        let mono_cam = app
+            .world_mut()
+            .spawn((
+                MonoCamera,
+                Camera {
+                    is_active: false,
+                    ..default()
+                },
+            ))
+            .id();
+        let left_cam = app
+            .world_mut()
+            .spawn((
+                LeftEyeCamera,
+                Camera {
+                    is_active: true,
+                    ..default()
+                },
+            ))
+            .id();
+        let right_cam = app
+            .world_mut()
+            .spawn((
+                RightEyeCamera,
+                Camera {
+                    is_active: true,
+                    ..default()
+                },
+            ))
+            .id();
+        app.world_mut()
+            .spawn((Name::new("InitialRoomShell"), RoomShellVisual));
+
+        // ── 阶段 1：Renderer 初始态 ──
+        app.update();
+        assert_eq!(*app.world().resource::<State<AppMode>>().get(), AppMode::Renderer);
+        assert_eq!(app.world().resource::<AudioSystemProbeCount>().0, 1);
+        assert_eq!(app.world().resource::<BakerSystemProbeCount>().0, 0);
+        assert!(!app.world().non_send::<AudioBridge>().is_audio_suspended());
+        assert_eq!(app.world().resource::<StereoConfig>().mode, StereoMode::SbsFull);
+        assert_eq!(
+            *app.world().entity(seat_e).get::<Visibility>().unwrap(),
+            Visibility::Inherited
+        );
+
+        // ── 阶段 2：Renderer → Baker ──
+        app.world_mut()
+            .resource_mut::<NextState<AppMode>>()
+            .set(AppMode::Baker);
+        app.update();
+        app.update();
+
+        assert_eq!(*app.world().resource::<State<AppMode>>().get(), AppMode::Baker);
+        assert_eq!(app.world().resource::<HudState>().workspace_mode, AppMode::Baker);
+        assert_eq!(app.world().resource::<HudState>().baker_tool, BakerTool::Navigate);
+        // Renderer 的 sync_audio_system 探针在 Baker 期间绝对不得再运行
+        let audio_ticks_after_baker = app.world().resource::<AudioSystemProbeCount>().0;
+        assert_eq!(
+            audio_ticks_after_baker, 1,
+            "进入 Baker 后 Renderer 专属音频系统不得再调度"
+        );
+        assert!(
+            app.world().resource::<BakerSystemProbeCount>().0 >= 2,
+            "进入 Baker 后 Baker 专属系统应正常调度"
+        );
+        // AudioBridge 已硬挂起
+        {
+            let audio = app.world().non_send::<AudioBridge>();
+            assert!(audio.is_audio_suspended(), "Baker 期间音频必须硬挂起");
+            assert!(audio.session.is_none());
+        }
+        // 座位隐藏、构件可见、Stereo 临时切为 Mono、相机切到全窗 Mono、玩家解除坐姿为 Dynamic
+        assert_eq!(
+            *app.world().entity(seat_e).get::<Visibility>().unwrap(),
+            Visibility::Hidden,
+            "Baker 下必须隐藏 SeatMarker"
+        );
+        assert_eq!(
+            *app.world().entity(elem_e).get::<Visibility>().unwrap(),
+            Visibility::Inherited,
+            "Baker 下声学构件视觉应可见"
+        );
+        assert_eq!(app.world().resource::<StereoConfig>().mode, StereoMode::Mono);
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().saved_stereo_mode,
+            Some(StereoMode::SbsFull)
+        );
+        assert!(app.world().entity(mono_cam).get::<Camera>().unwrap().is_active);
+        assert!(!app.world().entity(left_cam).get::<Camera>().unwrap().is_active);
+        assert!(!app.world().entity(right_cam).get::<Camera>().unwrap().is_active);
+        assert_eq!(app.world().resource::<PlayerState>().seated_idx, None);
+        assert_eq!(
+            *app.world().entity(body_e).get::<RigidBody>().unwrap(),
+            RigidBody::Dynamic
+        );
+        // Baker 工具初始干净
+        assert!(!app.world().resource::<AssemblyEditorState>().enabled);
+        assert!(!app.world().resource::<FacePainterState>().enabled);
+        assert!(!app.world().resource::<AcousticElementState>().armed);
+
+        // 模拟用户在 Baker 中：开启所有工具、生成选区与伪彩覆盖实体，并导入一个未烘焙的 2×2×2 OBJ 房间
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rart_ar_mode_iso_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let obj_path = tmp_dir.join("unbaked_box.obj");
+        std::fs::write(
+            &obj_path,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+        {
+            let mut overlay = PreflightOverlay::default();
+            let mut import = app.world_mut().resource_mut::<RoomImportState>();
+            import.path_input = obj_path.to_string_lossy().into_owned();
+            import.import(&mut overlay).expect("导入未烘焙 OBJ 应成功");
+            *app.world_mut().resource_mut::<PreflightOverlay>() = overlay;
+        }
+        app.world_mut().spawn(FaceSelectionSurfaceOverlay);
+        app.world_mut().spawn(FaceQcOverlay);
+        app.world_mut().resource_mut::<AssemblyEditorState>().enabled = true;
+        app.world_mut()
+            .resource_mut::<AssemblyEditorState>()
+            .surface_snap_armed = true;
+        app.world_mut().resource_mut::<FacePainterState>().enabled = true;
+        app.world_mut().resource_mut::<FacePainterState>().qc_view = true;
+        app.world_mut().resource_mut::<AcousticElementState>().armed = true;
+        app.world_mut().resource_mut::<PreflightOverlay>().visible = true;
+
+        // Baker 内跑一帧：sync_imported_room_scene_system 将 3D 世界切换到 BakerImported(1)
+        app.update();
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().source,
+            ActiveSceneSource::BakerImported(1),
+            "Baker 导入后 3D 世界应切换为 BakerImported(1)"
+        );
+        let has_imported_visual = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellVisual>>()
+            .iter(app.world())
+            .any(|n| n.as_str().starts_with("ImportedRoom_"));
+        assert!(has_imported_visual, "Baker 场景中应出现 ImportedRoom_* 网格");
+        // Renderer 探针仍然零增长
+        assert_eq!(app.world().resource::<AudioSystemProbeCount>().0, 1);
+
+        // ── 阶段 3：Baker → Renderer（未烘焙直接切回 Renderer）──
+        app.world_mut()
+            .resource_mut::<NextState<AppMode>>()
+            .set(AppMode::Renderer);
+        app.update();
+
+        assert_eq!(*app.world().resource::<State<AppMode>>().get(), AppMode::Renderer);
+        assert_eq!(app.world().resource::<HudState>().workspace_mode, AppMode::Renderer);
+        // Renderer 音频系统恢复运行，Baker 系统停止运行
+        assert_eq!(
+            app.world().resource::<AudioSystemProbeCount>().0,
+            2,
+            "返回 Renderer 后 Renderer 专属系统应恢复运行"
+        );
+        let baker_ticks_after_renderer = app.world().resource::<BakerSystemProbeCount>().0;
+        app.update();
+        assert_eq!(
+            app.world().resource::<BakerSystemProbeCount>().0,
+            baker_ticks_after_renderer,
+            "在 Renderer 中 Baker 专属系统绝不能运行"
+        );
+        assert_eq!(app.world().resource::<AudioSystemProbeCount>().0, 3);
+
+        // Baker 覆盖网格必须被彻底销毁
+        let sel_overlay_cnt = app
+            .world_mut()
+            .query_filtered::<Entity, With<FaceSelectionSurfaceOverlay>>()
+            .iter(app.world())
+            .count();
+        let qc_overlay_cnt = app
+            .world_mut()
+            .query_filtered::<Entity, With<FaceQcOverlay>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(sel_overlay_cnt, 0, "退出 Baker 后 FaceSelectionSurfaceOverlay 必须销毁");
+        assert_eq!(qc_overlay_cnt, 0, "退出 Baker 后 FaceQcOverlay 必须销毁");
+
+        // 全部 Baker 编辑开关强制 false
+        assert!(!app.world().resource::<AssemblyEditorState>().enabled);
+        assert!(!app.world().resource::<AssemblyEditorState>().surface_snap_armed);
+        assert!(!app.world().resource::<FacePainterState>().enabled);
+        assert!(!app.world().resource::<FacePainterState>().qc_view);
+        assert!(!app.world().resource::<AcousticElementState>().armed);
+        assert!(!app.world().resource::<PreflightOverlay>().visible);
+
+        // StereoMode 必须还原为进入 Baker 前的 SbsFull
+        assert_eq!(
+            app.world().resource::<StereoConfig>().mode,
+            StereoMode::SbsFull,
+            "返回 Renderer 必须恢复原 StereoMode"
+        );
+        // 音频挂起解除
+        assert!(!app.world().non_send::<AudioBridge>().is_audio_suspended());
+        // 座位地标重新显示，Baker 声学构件道具隐藏
+        assert_eq!(
+            *app.world().entity(seat_e).get::<Visibility>().unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().entity(elem_e).get::<Visibility>().unwrap(),
+            Visibility::Hidden
+        );
+
+        // 3D 世界真源保证：未烘焙的 ImportedRoom_* 绝不能残留在 Renderer 中，必须重建回确认 .sabundle！
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().source,
+            ActiveSceneSource::RendererBundle(1),
+            "返回 Renderer 必须把 3D 场景重建回当前确认的 .sabundle"
+        );
+        assert!(
+            app.world().resource::<ActiveWorldKind>().renderer_notice.is_some(),
+            "带未烘焙导入切回 Renderer 必须显示提示横幅"
+        );
+        let imported_leaked = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellVisual>>()
+            .iter(app.world())
+            .any(|n| n.as_str().starts_with("ImportedRoom_"));
+        assert!(!imported_leaked, "未烘焙的 Baker 导入几何绝不能残留在 Renderer 中");
+        let confirmed_present = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellVisual>>()
+            .iter(app.world())
+            .any(|n| n.as_str().starts_with("AcousticMat_") || n.as_str() == "RoomVisualGlb");
+        assert!(confirmed_present, "Renderer 必须重建出确认 .sabundle 的 3D 几何");
+
+        // ── 阶段 4：再次切回 Baker，未烘焙的 Baker 导入房间必须无损恢复 ──
+        app.world_mut()
+            .resource_mut::<NextState<AppMode>>()
+            .set(AppMode::Baker);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().source,
+            ActiveSceneSource::BakerImported(1),
+            "再次进入 Baker 必须自动恢复未烘焙的导入房间"
+        );
+        let imported_restored = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellVisual>>()
+            .iter(app.world())
+            .any(|n| n.as_str().starts_with("ImportedRoom_"));
+        assert!(imported_restored, "再次进入 Baker 应重新渲染 ImportedRoom_*");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// [BLOCKER #1] `--import` 直接以 `AppMode::Baker` 启动并走真实 `Startup` + `Update` 调度：
+    /// 必须**零 CR4 重叠**（仅存在 `ImportedRoom_*` 可视网格与 `ImportedRoomCollider`/`ImportedSafetyFloor`），
+    /// 全部 `SeatMarker` 为 `Visibility::Hidden`，`MonoCamera` 激活，且玩家出生在导入房间包围盒内部。
+    #[test]
+    fn baker_import_startup_spawns_only_imported_world_without_cr4_overlap() {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        let loaded_room = LoadedRoom::load_pack(&pack_path).expect("加载 CR4 房间包");
+        let audio_bridge =
+            AudioBridge::start_for_mode(&loaded_room, None, None, None, None, -1.0, false, true);
+        let (t60_summary, _, _) =
+            rart_spatial::align_band_t60(&loaded_room.bundle, rart_core::Convention::default());
+        let hud_state = HudState {
+            visible: true,
+            show_wireframe: true,
+            lang: UiLang::En,
+            room_title_en: loaded_room.pack.name.en.clone(),
+            room_title_zh: loaded_room.pack.name.zh.clone(),
+            room_volume_m3: loaded_room.bundle.topology.volume_m3,
+            room_triangles: loaded_room.bundle.geometry.num_triangles(),
+            t60_summary,
+            clipped_baseline: 0,
+            workspace_mode: AppMode::Baker,
+            baker_tool: BakerTool::Navigate,
+            baker_tab: BakerTab::Import,
+        };
+        let player_state = PlayerState::from_pack(loaded_room.pack.clone())
+            .with_bundle(loaded_room.bundle.clone());
+        let mut stereo_cfg = StereoConfig::default();
+        stereo_cfg.mode = StereoMode::SbsFull;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rart_ar_baker_boot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let obj_path = tmp_dir.join("hole_boot.obj");
+        std::fs::write(
+            &obj_path,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv -1 -1 2\nv 1 -1 2\nv 1 1 2\nv -1 1 2\n\
+             f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\n\
+             f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n",
+        )
+        .unwrap();
+
+        let mut import_state = RoomImportState::default();
+        let mut preflight_overlay = PreflightOverlay::default();
+        import_state.path_input = obj_path.to_string_lossy().into_owned();
+        import_state
+            .import(&mut preflight_overlay)
+            .expect("导入启动模型应成功");
+
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_resource(StartupRoom(loaded_room))
+            .insert_resource(SceneInitialized::default())
+            .insert_resource(ActiveWorldKind::default())
+            .insert_resource(player_state)
+            .insert_resource(stereo_cfg)
+            .insert_non_send(audio_bridge)
+            .insert_resource(hud_state)
+            .insert_resource(AssemblyEditorState::default())
+            .insert_resource(preflight_overlay)
+            .insert_resource(FacePainterState::default())
+            .insert_resource(import_state)
+            .insert_resource(AcousticElementState::default())
+            .insert_resource(BakerSidecar::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_state(AppMode::Baker)
+            .add_systems(Startup, setup_scene_system)
+            .add_systems(OnEnter(AppMode::Baker), on_enter_baker_system)
+            .add_systems(OnExit(AppMode::Baker), on_exit_baker_system)
+            .add_systems(OnEnter(AppMode::Renderer), on_enter_renderer_system)
+            .add_systems(
+                Update,
+                sync_imported_room_scene_system.run_if(in_state(AppMode::Baker)),
+            );
+
+        // 跑两帧：首帧执行 StateTransition + Startup + Update，次帧验证稳态无重复生成
+        app.update();
+        app.update();
+
+        assert!(app.world().resource::<SceneInitialized>().0);
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().source,
+            ActiveSceneSource::BakerImported(1)
+        );
+        assert!(app.world().non_send::<AudioBridge>().session.is_none());
+        assert!(app.world().non_send::<AudioBridge>().is_audio_suspended());
+
+        // 1. 零 CR4 视觉/物理重叠：所有 RoomShellVisual 必须来自 ImportedRoom_*
+        let visual_names: Vec<String> = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellVisual>>()
+            .iter(app.world())
+            .map(|n| n.as_str().to_string())
+            .collect();
+        assert!(!visual_names.is_empty(), "应生成导入房间的可视网格");
+        assert!(
+            visual_names.iter().all(|n| n.starts_with("ImportedRoom_")),
+            "不得残留任何 CR4 视觉网格，实得: {visual_names:?}"
+        );
+
+        let physics_names: Vec<String> = app
+            .world_mut()
+            .query_filtered::<&Name, With<RoomShellPhysics>>()
+            .iter(app.world())
+            .map(|n| n.as_str().to_string())
+            .collect();
+        assert_eq!(
+            physics_names.len(),
+            2,
+            "物理壳体应仅有 1 个导入碰撞体 + 1 个安全地面，实得: {physics_names:?}"
+        );
+        assert!(
+            physics_names
+                .iter()
+                .all(|n| n == "ImportedRoomCollider" || n == "ImportedSafetyFloor"),
+            "不得残留 CR4 物理碰撞体，实得: {physics_names:?}"
+        );
+
+        // 2. 所有 SeatMarker 必须为 Visibility::Hidden
+        let seat_vis: Vec<Visibility> = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<SeatMarker>>()
+            .iter(app.world())
+            .copied()
+            .collect();
+        assert!(!seat_vis.is_empty(), "应生成隐藏的 SeatMarker 以便后续返回 CR4 时恢复");
+        assert!(
+            seat_vis.iter().all(|v| *v == Visibility::Hidden),
+            "Baker 启动时所有 SeatMarker 必须为 Hidden，实得: {seat_vis:?}"
+        );
+
+        // 3. StereoMode 已强制 Mono 且保存了原 SbsFull，MonoCamera 激活
+        assert_eq!(app.world().resource::<StereoConfig>().mode, StereoMode::Mono);
+        assert_eq!(
+            app.world().resource::<ActiveWorldKind>().saved_stereo_mode,
+            Some(StereoMode::SbsFull)
+        );
+        let mono_active = app
+            .world_mut()
+            .query_filtered::<&Camera, With<MonoCamera>>()
+            .iter(app.world())
+            .all(|c| c.is_active);
+        assert!(mono_active, "Baker 启动时 MonoCamera 必须激活");
+
+        // 4. 玩家必须以 Dynamic 出生在导入房间 2×2×2 m 包围盒内且眼高低于天花板
+        let player = app.world().resource::<PlayerState>();
+        assert_eq!(player.seated_idx, None);
+        assert!(
+            player.eye_pos_rart[0] >= -1.0 && player.eye_pos_rart[0] <= 1.0
+                && player.eye_pos_rart[1] >= -1.0 && player.eye_pos_rart[1] <= 1.0
+                && player.eye_pos_rart[2] > 0.0 && player.eye_pos_rart[2] < 2.0,
+            "玩家眼睛 {:?} 必须严格位于导入房间 [-1,1]×[-1,1]×(0,2) 内",
+            player.eye_pos_rart
+        );
+        let body_rbs: Vec<RigidBody> = app
+            .world_mut()
+            .query_filtered::<&RigidBody, With<PlayerBody>>()
+            .iter(app.world())
+            .copied()
+            .collect();
+        assert_eq!(body_rbs, vec![RigidBody::Dynamic]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_parses_bakes_dir_and_media_dir_flags() {
+        let parsed = parse_cli_args_from([
+            "--bakes-dir",
+            "E:\\bakes\\session_1",
+            "--media-dir",
+            "E:\\music\\dry_flac",
+        ])
+        .expect("应成功解析 --bakes-dir 与 --media-dir");
+        assert_eq!(
+            parsed.bakes_dir.as_deref(),
+            Some(std::path::Path::new("E:\\bakes\\session_1"))
+        );
+        assert_eq!(
+            parsed.media_dir.as_deref(),
+            Some(std::path::Path::new("E:\\music\\dry_flac"))
+        );
+        assert!(parse_cli_args_from(["--bakes-dir"]).is_err());
+        assert!(parse_cli_args_from(["--media-dir"]).is_err());
+        let help = cli_help_text();
+        assert!(help.contains("--bakes-dir"), "--help 应列出 --bakes-dir");
+        assert!(help.contains("--media-dir"), "--help 应列出 --media-dir");
     }
 }

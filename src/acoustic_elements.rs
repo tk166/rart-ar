@@ -1097,6 +1097,9 @@ pub fn acoustic_element_placement_system(
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     spatial_query: SpatialQuery,
     mut state: ResMut<AcousticElementState>,
+    // [MEDIUM-4] 放置完成必须把工具条同步回 `Navigate`，否则工具条还写着「放声学件」，
+    // 而实际已经不再监听左键 —— 用户会以为下一个左键还能继续放。
+    mut hud: ResMut<crate::ui::HudState>,
 ) {
     if !state.armed || !mouse.just_pressed(MouseButton::Left) {
         return;
@@ -1116,6 +1119,11 @@ pub fn acoustic_element_placement_system(
         return;
     };
     for (camera, transform) in cameras.iter() {
+        // [MEDIUM-4] 与面选择/装配拾取保持一致：SBS 未激活的另一只眼相机绝不参与射线
+        // （否则放置点会整体偏移半屏，甚至落到房间外面）。
+        if !camera.is_active {
+            continue;
+        }
         let Some(rect) = camera.logical_viewport_rect() else {
             continue;
         };
@@ -1141,6 +1149,7 @@ pub fn acoustic_element_placement_system(
             let dist = hit.distance;
             state.add_element(hit);
             state.armed = false;
+            hud.baker_tool = crate::ui::BakerTool::Navigate;
             if let Some(s) = state.status.take() {
                 state.status = Some(format!("{s} · 命中 {dist:.2} m"));
             }
