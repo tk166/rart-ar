@@ -40,6 +40,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 claxon = "0.4"
 
+# Phase 3C: 外部 3D 模型导入（glTF / GLB）与 PBR 贴图校验（版本已在 Cargo.lock 中锁定）
+gltf = "1.4"
+image = { version = "0.25", default-features = false, features = [
+  "bmp",
+  "gif",
+  "jpeg",
+  "png",
+  "tiff",
+  "webp",
+] }
+
 # Native desktop targets (macOS / Linux / Windows): enable multi-threading + cpal real-time audio
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rart-spatial = { git = "https://github.com/tk166/rart-spatial-renderer.git", branch = "main", features = ["realtime"] }

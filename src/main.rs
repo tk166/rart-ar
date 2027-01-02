@@ -1,9 +1,14 @@
 //! `rart-ar` — 基于 Bevy 0.20 + Avian3D + `rart-spatial` 的跨平台 3D 空间音频漫游与 AR 客户端。
 
+mod acoustic_elements;
 mod audio;
+mod baker_sidecar;
+mod closed_loop;
 mod constraints;
 mod coords;
 mod editor;
+mod face_select;
+mod import;
 mod lighting;
 mod materials;
 mod player;
@@ -25,11 +30,23 @@ use bevy::render::render_resource::BlendState;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
 use crate::audio::{sync_audio_system, AudioBridge, StartupTrackerSpec};
+use crate::acoustic_elements::{
+    acoustic_element_placement_system, sync_acoustic_elements_system, AcousticElementState,
+};
+use crate::baker_sidecar::{baker_sidecar_system, BakePreset, BakerSidecar};
 use crate::constraints::GameLayer;
 use crate::coords::rart_to_bevy_vec3;
 use crate::editor::{
     assembly_gizmo_ui_system, assembly_picking_system, draw_assembly_gizmos_system,
     AssemblyEditorState,
+};
+use crate::face_select::{
+    face_select_input_system, face_selection_overlay_system, sync_face_qc_view_system,
+    FacePainterState,
+};
+use crate::import::{
+    draw_preflight_overlay_system, init_preflight_from_room, sync_imported_room_scene_system,
+    PreflightOverlay, RoomImportState, RoomShellPhysics, RoomShellVisual, SourceUpAxis, UnitScale,
 };
 use crate::lighting::{spawn_room_lighting, sync_quality_lights_system};
 use crate::materials::{spawn_wall_signage_murals, ProceduralMaterialLibrary};
@@ -66,6 +83,18 @@ struct CliArgs {
     ipd_mm: f32,
     focus_dist_m: f32,
     quality: QualityPreset,
+    /// Phase 3C：启动时导入的外部房间模型（OBJ/glTF/GLB）。
+    import: Option<PathBuf>,
+    units: Option<UnitScale>,
+    up_axis: Option<SourceUpAxis>,
+    /// Phase 3 无头闭环：导入 → 画师 → 导出 → 烘焙 → 热重载预处理 → 写报告后退出（不创建窗口）。
+    closed_loop: Option<PathBuf>,
+    /// 仅导出与写报告，不烘焙（需配合 `--closed-loop`）。
+    export_only: bool,
+    /// L1 分组名 → 声学预设 id 的 JSON（内联对象或 JSON 文件路径；`"*"` = 默认预设）。
+    paint_map: Option<String>,
+    /// 闭环烘焙预设（`fast` | `full`，默认 `fast`）。
+    bake_preset: BakePreset,
 }
 
 impl Default for CliArgs {
@@ -90,6 +119,13 @@ impl Default for CliArgs {
             ipd_mm: 63.0,
             focus_dist_m: 3.5,
             quality: QualityPreset::Balanced,
+            import: None,
+            units: None,
+            up_axis: None,
+            closed_loop: None,
+            export_only: false,
+            paint_map: None,
+            bake_preset: BakePreset::Fast,
         }
     }
 }
@@ -168,6 +204,34 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     parse_cli_args_from(std::env::args().skip(1))
 }
 
+/// `--help` 文本（独立函数便于单测检查新旗标已列入帮助）。
+fn cli_help_text() -> &'static str {
+    "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
+     Usage:\n\
+       rart-ar [--project <rart_project.json>]\n\
+               [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
+               [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
+               [--layout <stereo|mono|5.1|7.1.4|9.1.6>]\n\
+               [--device <name>] [--live-input <device_substr>]\n\
+               [--tracker <rp2040[:PORT]|opentrack[:ADDR]|jsonl>]\n\
+               [--gain-db -1.0] [--no-audio]\n\
+               [--sbs | --sbs-half] [--fullscreen] [--monitor <idx>] [--ipd 63.0] [--focus 3.5]\n\
+               [--quality low|balanced|high]\n\
+               [--import <model.obj|glb|gltf>] [--units mm|cm|m] [--up y-up|z-up]\n\
+               [--closed-loop <DIR> [--export-only] [--paint-map <JSON|file>] [--bake-preset fast|full]]\n\n\
+     Headless closed loop (no window, no GUI/CUA; requires --import):\n\
+       --closed-loop <DIR>   import -> L1 paint -> export room.obj + face_materials.json\n\
+                             (+ acoustic_elements.json when elements exist) -> rart-baker\n\
+                             sidecar bake -> prepare hot reload -> write <DIR>/closed_loop_report.json,\n\
+                             print a human summary, then exit (0 ok, 1 bake/export error, 2 precondition).\n\
+       --export-only         with --closed-loop: only export files + report, exit 0 (no bake).\n\
+       --paint-map <JSON>    inline JSON object or JSON file: exact L1 group name -> AcousticPreset id\n\
+                             (\"Drywall\", \"Glass\", \"Wood Slats\", \"Concrete\", \"Carpet\", \"Velvet Seats\",\n\
+                             \"Mineral Wool Absorber\", \"Broadband Bass Trap\", \"Diffuser\"); optional \"*\"\n\
+                             = default preset for unmapped groups. Applied after --project overrides.\n\
+       --bake-preset <fast|full>  sidecar bake preset (default fast).\n"
+}
+
 fn parse_cli_args_from<I, S>(iter: I) -> Result<CliArgs, String>
 where
     I: IntoIterator<Item = S>,
@@ -178,19 +242,7 @@ where
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!(
-                    "rart-ar —— RART 3D Spatial Audio & AR SBS Listening Room (Bevy 0.20)\n\n\
-                     Usage:\n\
-                       rart-ar [--project <rart_project.json>]\n\
-                               [--room <room_pack.json> | --bundle <x.sabundle> [--scene <scene.json>]]\n\
-                               [--hrtf <x.sahrf>] [--audio <dry.flac|wav>] [--speaker <dir|csv|omni>]\n\
-                               [--layout <stereo|mono|5.1|7.1.4|9.1.6>]\n\
-                               [--device <name>] [--live-input <device_substr>]\n\
-                               [--tracker <rp2040[:PORT]|opentrack[:ADDR]|jsonl>]\n\
-                               [--gain-db -1.0] [--no-audio]\n\
-                               [--sbs | --sbs-half] [--fullscreen] [--monitor <idx>] [--ipd 63.0] [--focus 3.5]\n\
-                               [--quality low|balanced|high]\n"
-                );
+                println!("{}", cli_help_text());
                 std::process::exit(0);
             }
             "--project" => {
@@ -258,14 +310,75 @@ where
                     _ => return Err(format!("无效 --quality: {v}（可选 low|balanced|high）")),
                 };
             }
+            "--import" => {
+                args.import = Some(PathBuf::from(it.next().ok_or("--import 缺少模型路径")?))
+            }
+            "--units" => {
+                let v = it.next().ok_or("--units 缺少单位参数")?;
+                let tokens: Vec<&str> = UnitScale::ALL.iter().map(|u| u.token()).collect();
+                args.units = Some(UnitScale::from_token(&v).ok_or_else(|| {
+                    format!("无效 --units: {v}（可选 {}）", tokens.join("|"))
+                })?);
+            }
+            "--up" => {
+                let v = it.next().ok_or("--up 缺少轴向参数")?;
+                let tokens: Vec<&str> = SourceUpAxis::ALL.iter().map(|a| a.token()).collect();
+                args.up_axis = Some(SourceUpAxis::from_token(&v).ok_or_else(|| {
+                    format!("无效 --up: {v}（可选 {}）", tokens.join("|"))
+                })?);
+            }
+            "--closed-loop" => {
+                args.closed_loop =
+                    Some(PathBuf::from(it.next().ok_or("--closed-loop 缺少目录参数")?));
+            }
+            "--export-only" => args.export_only = true,
+            "--paint-map" => {
+                args.paint_map =
+                    Some(it.next().ok_or("--paint-map 缺少 JSON 对象或 JSON 文件路径")?);
+            }
+            "--bake-preset" => {
+                let v = it.next().ok_or("--bake-preset 缺少预设参数")?;
+                args.bake_preset = match v.trim().to_ascii_lowercase().as_str() {
+                    "fast" => BakePreset::Fast,
+                    "full" => BakePreset::Full,
+                    _ => return Err(format!("无效 --bake-preset: {v}（可选 fast|full）")),
+                };
+            }
             other => return Err(format!("未知参数: {other}（使用 --help 查看用法）")),
         }
+    }
+    if args.export_only && args.closed_loop.is_none() {
+        return Err("--export-only 必须与 --closed-loop <DIR> 一起使用".into());
     }
     Ok(args)
 }
 
 #[derive(Resource)]
 pub(crate) struct StartupRoom(pub LoadedRoom);
+
+/// 工程装载的**先校验、后应用**序列（面材质覆写 + 声学构件）。
+///
+/// 先在当前编辑网格上做整体校验（[`RartProject::preflight_against_room`]），
+/// 全部通过后才写画师与构件状态；任何一步失败都不改动这两处，返回错误由调用方决定
+/// 是否继续启动（无头闭环必须据此中止）。
+///
+/// 启动/无头顺序：房间 bundle → `--import` 模型（成功则画师网格换成导入模型）
+/// → 本序列（工程覆写与构件）→ 音频 / 闭环。因此覆写里的三角形索引指向
+/// **导入模型**（有 `--import` 且成功）或房间 bundle（否则），与保存工程时的网格一致。
+fn apply_project_materials_and_elements(
+    proj: &RartProject,
+    face_painter: &mut FacePainterState,
+    element_state: &mut AcousticElementState,
+) -> Result<crate::project::ProjectPreflightSummary, String> {
+    let summary = proj.preflight_against_room(face_painter.tri_count())?;
+    // 预检已保证不会失败；仍按 Result 处理：`apply_overrides` 本身也是「先校验后写入」。
+    face_painter
+        .apply_overrides(&proj.face_material_overrides)
+        .map_err(|e| format!("面材质覆写应用失败（未改动任何数据）: {e}"))?;
+    // 预检已拒绝所有会被 `clamp_params` 改写的构件，这里写入的就是工程里的原值。
+    crate::acoustic_elements::apply_elements(element_state, &proj.acoustic_elements);
+    Ok(summary)
+}
 
 fn main() {
     let cli = match parse_cli_args() {
@@ -278,7 +391,13 @@ fn main() {
 
     let startup_project = match &cli.project {
         Some(p) => match RartProject::load_from_file(p) {
-            Ok(proj) => Some((p.clone(), proj)),
+            Ok(proj) => {
+                // M2-project：容错加载跳过的畸形条目必须显式告警，不得静默丢弃
+                for w in &proj.load_warnings {
+                    eprintln!("[rart-ar project] ⚠ {w}");
+                }
+                Some((p.clone(), proj))
+            }
             Err(e) => {
                 eprintln!("加载工程文件失败: {e}");
                 std::process::exit(1);
@@ -347,10 +466,129 @@ fn main() {
     let mut player_state =
         PlayerState::from_pack(loaded_room.pack.clone()).with_bundle(loaded_room.bundle.clone());
     let mut editor_state = AssemblyEditorState::default();
+    // Phase 3C：预检叠加、面材质画师拓扑、声学构件与烘焙侧车资源（全部在房间载入后一次性构建）
+    let mut preflight_overlay = PreflightOverlay::default();
+    init_preflight_from_room(&mut preflight_overlay, &loaded_room.bundle);
+    let mut face_painter = FacePainterState::default();
+    face_painter.load_bundle(&loaded_room.bundle);
+    let mut room_import_state = RoomImportState::default();
+    if let Some(units) = cli.units {
+        room_import_state.unit_scale = units;
+    }
+    if let Some(up) = cli.up_axis {
+        room_import_state.source_up = up;
+    }
+    // CLI 一键导入：`--import <model>` + 可选 `--units` / `--up`
+    if let Some(path) = cli.import.clone() {
+        room_import_state.path_input = path.to_string_lossy().into_owned();
+        match room_import_state.import(&mut preflight_overlay) {
+            Ok(()) => {
+                if let Some(model) = room_import_state.imported.as_ref() {
+                    eprintln!("[rart-ar] {}", model.summary(false));
+                    // Phase 3 闭环验证：启动日志同时输出世界空间包围盒 / 尺寸 / 有符号体积 / 分组数，
+                    // 供独立实现的期望值（tris + world extents）逐项比对。
+                    let rep = &model.preflight;
+                    eprintln!(
+                        "[rart-ar] preflight: bbox [{:.3}, {:.3}, {:.3}] -> [{:.3}, {:.3}, {:.3}] m · extents [{:.3}, {:.3}, {:.3}] m · area {:.2} m² · signed volume {:+.3} m³ · {} groups · {} embedded textures",
+                        rep.bbox_min[0],
+                        rep.bbox_min[1],
+                        rep.bbox_min[2],
+                        rep.bbox_max[0],
+                        rep.bbox_max[1],
+                        rep.bbox_max[2],
+                        rep.extents_m[0],
+                        rep.extents_m[1],
+                        rep.extents_m[2],
+                        rep.surface_area_m2,
+                        rep.signed_volume_m3,
+                        model.groups.len(),
+                        model.embedded_textures.len()
+                    );
+                    face_painter.load_mesh(
+                        model.positions.clone(),
+                        model.triangles_usize(),
+                        &model.tri_material_ids(),
+                        Some(model.preflight.clone()),
+                    );
+                    // 与 UI 导入处理器保持一致：把导入模型的分组写入 L1 列表，供画师批量赋值 /
+                    // 无头 `--closed-loop` 导出使用（此前 CLI 路径只 load_mesh 不 set_groups）。
+                    face_painter.set_groups(model.face_group_stats());
+                }
+            }
+            Err(e) => eprintln!("[rart-ar] 导入模型失败: {e}"),
+        }
+    }
+    let mut element_state = AcousticElementState::default();
+    let baker_sidecar = BakerSidecar::default();
+    // Phase 3C：工程装载 —— **先整体校验、再应用**（审查 02/03 + codex 复核）。
+    // 变更前校验面材质覆写与声学构件；失败时不改动任何状态，并且**阻止无头闭环启动**
+    // （旧实现只打一行警告就继续闭环，闭环报告会在面材质被丢弃的情况下仍写 ok=true）。
+    let mut startup_project_error: Option<String> = None;
     if let Some((proj_path, proj)) = startup_project {
-        audio_bridge.apply_project(&proj, &mut player_state.pack.seats);
-        editor_state.project_path = proj_path.to_string_lossy().into_owned();
-        editor_state.project_status = Some(format!("Loaded {}", proj_path.display()));
+        // `--import` 失败 ⇒ 导入模型没载入，画师网格仍是房间 bundle；
+        // 此时工程覆写的面索引可能"碰巧"落在范围内而贴错面，必须判为装载失败。
+        let imported_missing = cli.import.is_some() && room_import_state.imported.is_none();
+        let application = if imported_missing {
+            Err("--import 模型未成功导入，工程的面材质覆写/声学构件无法绑定到目标网格".to_string())
+        } else {
+            apply_project_materials_and_elements(&proj, &mut face_painter, &mut element_state)
+        };
+        match application {
+            Ok(summary) => {
+                // 校验通过后才改动音频（座位 / 装配 / 路由），保证「面材质 + 构件 + 音频」一起生效
+                audio_bridge.apply_project(&proj, &mut player_state.pack.seats);
+                editor_state.project_path = proj_path.to_string_lossy().into_owned();
+                editor_state.project_status = Some(format!(
+                    "Loaded {} · {} 组面材质覆写 ({} 面) · {} 个声学构件",
+                    proj_path.display(),
+                    summary.face_override_groups,
+                    summary.face_overrides_painted,
+                    summary.acoustic_elements
+                ));
+                editor_state.project_error = None;
+                eprintln!(
+                    "[rart-ar] 工程已装载: {} · 面材质覆写 {} 组 / {} 面 / {} 种材质 · 声学构件 {}/{} 启用",
+                    proj_path.display(),
+                    summary.face_override_groups,
+                    summary.face_overrides_painted,
+                    summary.distinct_face_materials,
+                    summary.acoustic_elements,
+                    summary.enabled_acoustic_elements
+                );
+            }
+            Err(e) => {
+                eprintln!("[rart-ar] 工程装载失败（未应用任何面材质/构件/音频）: {e}");
+                editor_state.project_path = proj_path.to_string_lossy().into_owned();
+                editor_state.project_status = None;
+                editor_state.project_error = Some(format!("工程装载失败: {e}"));
+                startup_project_error = Some(e);
+            }
+        }
+    }
+    if startup_project_error.is_some() && cli.closed_loop.is_some() {
+        // 无头闭环：前置条件失败，不进入 run_closed_loop（退出码 2 = 前置条件，见 closed_loop 模块文档）。
+        // 注意：这条路径不写 closed_loop_report.json（报告写入在 closed_loop 内部完成），
+        // 调用方应以退出码与 stderr 判定失败。
+        eprintln!("[rart-ar] 工程校验失败，无头闭环未启动（exit 2）");
+        std::process::exit(2);
+    }
+    // Phase 3 无头闭环（`--closed-loop <DIR>`）：此时 `--import` 模型与 `--project` 覆写/构件均已就绪，
+    // 不创建窗口 / 不进入 Bevy 事件循环：画师批量赋值 → 导出 → rart-baker 侧车烘焙 → 热重载预处理
+    // → 写 `<DIR>/closed_loop_report.json` → 按结果退出（0 成功 / 1 烘焙或导出失败 / 2 前置条件）。
+    if let Some(loop_dir) = cli.closed_loop.clone() {
+        let argv: Vec<String> = std::env::args().collect();
+        let command_line = crate::closed_loop::format_command_line(&argv);
+        let loop_req = crate::closed_loop::ClosedLoopRequest {
+            dir: &loop_dir,
+            command_line: &command_line,
+            export_only: cli.export_only,
+            bake_preset: cli.bake_preset,
+            paint_map: cli.paint_map.as_deref(),
+            import_requested: cli.import.is_some(),
+            imported: room_import_state.imported.as_ref(),
+        };
+        let code = crate::closed_loop::run_closed_loop(&loop_req, &mut face_painter, &element_state);
+        std::process::exit(code);
     }
     if let Some(layout) = cli.layout {
         audio_bridge.set_layout_mode(layout);
@@ -378,6 +616,12 @@ fn main() {
         .insert_resource(hud_state)
         .insert_resource(editor_state)
         .insert_resource(SpeakerPropsSyncState::default())
+        // Phase 3C 资源
+        .insert_resource(preflight_overlay)
+        .insert_resource(face_painter)
+        .insert_resource(room_import_state)
+        .insert_resource(element_state)
+        .insert_resource(baker_sidecar)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "RART AR — 3D Spatial Audio & SBS Stereo Listening Room".into(),
@@ -401,6 +645,15 @@ fn main() {
                 sync_quality_lights_system.after(sync_stereo_and_quality_system),
                 draw_gizmos_system.after(sync_speaker_props_system),
                 draw_assembly_gizmos_system.after(draw_gizmos_system),
+                // Phase 3C：预检叠加 / 面选择输入与高亮 / 伪彩 QC / 声学构件 / 烘焙侧车
+                draw_preflight_overlay_system.after(draw_assembly_gizmos_system),
+                sync_imported_room_scene_system.after(draw_preflight_overlay_system),
+                face_select_input_system.after(player_move_and_seat_system),
+                acoustic_element_placement_system.after(face_select_input_system),
+                face_selection_overlay_system.after(acoustic_element_placement_system),
+                sync_face_qc_view_system.after(face_selection_overlay_system),
+                sync_acoustic_elements_system.after(sync_face_qc_view_system),
+                baker_sidecar_system.after(sync_audio_system),
             ),
         )
         .add_systems(
@@ -459,6 +712,7 @@ fn setup_scene_system(
             asset_server.load(format!("{}#Scene0", normalize_bevy_asset_path(glb_path)));
         commands.spawn((
             Name::new("RoomVisualGlb"),
+            RoomShellVisual,
             WorldAssetRoot(scene_handle),
             Transform::from_translation(rart_to_bevy_vec3(loaded.pack.visual_to_acoustic_offset_m))
                 .with_rotation(Quat::from_rotation_y(
@@ -481,6 +735,7 @@ fn setup_scene_system(
             let mat = mat_lib.get_or_build(&part.material_name, &mut images, &mut materials);
             commands.spawn((
                 Name::new(format!("AcousticMat_{}", part.material_name)),
+                RoomShellVisual,
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(mat),
             ));
@@ -501,6 +756,7 @@ fn setup_scene_system(
     if !col_indices.is_empty() {
         commands.spawn((
             Name::new("RoomCollider"),
+            RoomShellPhysics,
             RigidBody::Static,
             Collider::trimesh(col_verts, col_indices),
             CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
@@ -510,6 +766,7 @@ fn setup_scene_system(
     let floor_y = lo[2] as f32 - 0.15;
     commands.spawn((
         Name::new("SafetyFloor"),
+        RoomShellPhysics,
         RigidBody::Static,
         Collider::cuboid(200.0, 0.2, 200.0),
         CollisionLayers::new(GameLayer::RoomShell, LayerMask::ALL),
@@ -651,5 +908,201 @@ mod tests {
 
         assert!(parse_cli_args_from(["--tracker", "unknown_driver"]).is_err());
         assert!(parse_cli_args_from(["--layout", "9.9.9"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_closed_loop_flags_and_validates_them() {
+        // 默认值：不启用闭环，烘焙预设 fast。
+        let def = parse_cli_args_from(Vec::<String>::new()).expect("空参数应成功");
+        assert!(def.closed_loop.is_none());
+        assert!(!def.export_only);
+        assert!(def.paint_map.is_none());
+        assert_eq!(def.bake_preset, BakePreset::Fast);
+
+        // 全套闭环旗标。
+        let p = parse_cli_args_from([
+            "--import",
+            "rooms/classroom2.glb",
+            "--units",
+            "m",
+            "--up",
+            "y-up",
+            "--closed-loop",
+            "out/loop-run",
+            "--export-only",
+            "--paint-map",
+            r#"{"00_Floor":"Concrete","*":"Drywall"}"#,
+            "--bake-preset",
+            "full",
+            "--no-audio",
+        ])
+        .expect("应成功解析闭环旗标");
+        assert_eq!(p.import.as_deref(), Some(std::path::Path::new("rooms/classroom2.glb")));
+        assert_eq!(p.units, Some(UnitScale::Metre));
+        assert_eq!(p.up_axis, Some(SourceUpAxis::YUp));
+        assert_eq!(p.closed_loop.as_deref(), Some(std::path::Path::new("out/loop-run")));
+        assert!(p.export_only);
+        assert_eq!(p.paint_map.as_deref(), Some(r#"{"00_Floor":"Concrete","*":"Drywall"}"#));
+        assert_eq!(p.bake_preset, BakePreset::Full);
+        assert!(p.no_audio);
+
+        // 仅 --closed-loop：默认 fast，不带 export-only。
+        let p2 = parse_cli_args_from(["--closed-loop", "out/a", "--import", "x.obj"]).unwrap();
+        assert_eq!(p2.closed_loop.as_deref(), Some(std::path::Path::new("out/a")));
+        assert!(!p2.export_only);
+        assert!(p2.paint_map.is_none());
+        assert_eq!(p2.bake_preset, BakePreset::Fast);
+        // 显式 fast（大小写不敏感）+ --paint-map 文件路径形式原样保留（JSON 解析在闭环入口做）。
+        let p3 = parse_cli_args_from([
+            "--closed-loop",
+            "d",
+            "--bake-preset",
+            "FAST",
+            "--paint-map",
+            "maps/hall.json",
+        ])
+        .unwrap();
+        assert_eq!(p3.bake_preset, BakePreset::Fast);
+        assert_eq!(p3.paint_map.as_deref(), Some("maps/hall.json"));
+
+        // 校验失败路径。
+        assert!(
+            parse_cli_args_from(["--export-only"]).is_err(),
+            "--export-only 必须配合 --closed-loop"
+        );
+        assert!(parse_cli_args_from(["--closed-loop"]).is_err(), "缺少目录参数");
+        assert!(parse_cli_args_from(["--closed-loop", "d", "--bake-preset", "ultra"]).is_err());
+        assert!(parse_cli_args_from(["--closed-loop", "d", "--bake-preset"]).is_err());
+        assert!(parse_cli_args_from(["--closed-loop", "d", "--paint-map"]).is_err());
+
+        // --help 文本列出全部新旗标。
+        let help = cli_help_text();
+        for flag in [
+            "--closed-loop",
+            "--export-only",
+            "--paint-map",
+            "--bake-preset",
+            "--import",
+            "--project",
+        ] {
+            assert!(help.contains(flag), "--help 应包含 {flag}:\n{help}");
+        }
+    }
+
+    // ───────────── 工程装载事务：先整体校验、再应用（审查 02/03 · codex 复核） ─────────────
+
+    use crate::acoustic_elements::{AcousticElement, MountMode};
+    use crate::face_select::{AcousticPreset, FaceMaterial, FaceMaterialOverride};
+
+    /// 生成 `n` 个四边形的平面网格（`2n` 个三角形，面积均 > 0）。
+    fn plane_mesh(n: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+        let mut verts = Vec::with_capacity(n * 4);
+        let mut tris = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let b = verts.len();
+            let x = i as f64;
+            verts.push([x, 0.0, 0.0]);
+            verts.push([x + 1.0, 0.0, 0.0]);
+            verts.push([x + 1.0, 1.0, 0.0]);
+            verts.push([x, 1.0, 0.0]);
+            tris.push([b, b + 1, b + 2]);
+            tris.push([b, b + 2, b + 3]);
+        }
+        (verts, tris)
+    }
+
+    fn painter_with_mesh(quads: usize) -> FacePainterState {
+        let mut painter = FacePainterState::default();
+        let (verts, tris) = plane_mesh(quads);
+        painter.load_mesh(verts, tris, &[], None);
+        painter
+    }
+
+    fn carpet_override(triangles: Vec<u32>) -> FaceMaterialOverride {
+        FaceMaterialOverride {
+            triangles,
+            material: FaceMaterial::from_preset(AcousticPreset::Carpet),
+        }
+    }
+
+    fn wall_absorber() -> AcousticElement {
+        let mut el =
+            AcousticElement::absorber(MountMode::WallFlush, [1.0, 2.0, 1.2], [0.0, -1.0, 0.0]);
+        el.id = "el_001".into();
+        el.clamp_params();
+        el
+    }
+
+    /// 回归：工程装载必须在改动**任何**状态之前完成面材质 + 构件的整体校验。
+    ///
+    /// 旧实现（main.rs 覆写失败只打警告；ui.rs 先改音频/构件再报告结果）会留下
+    /// 「构件已恢复、面材质被丢弃 / 闭环仍跑完并写 ok」的半应用状态。
+    #[test]
+    fn startup_project_applies_only_after_full_validation() {
+        // 1) 合法工程：面材质与构件一起生效，摘要计数正确
+        let good = crate::project::test_project(vec![carpet_override(vec![0, 3])], vec![wall_absorber()]);
+        let mut painter = painter_with_mesh(4); // 8 面
+        let mut elements = AcousticElementState::default();
+        let summary = apply_project_materials_and_elements(&good, &mut painter, &mut elements)
+            .expect("合法工程必须通过校验并应用");
+        assert_eq!(summary.face_override_groups, 1);
+        assert_eq!(summary.face_overrides_painted, 2);
+        assert_eq!(summary.acoustic_elements, 1);
+        assert_eq!(summary.enabled_acoustic_elements, 1);
+        assert_eq!(
+            painter.material_of_tri(0),
+            Some(&FaceMaterial::from_preset(AcousticPreset::Carpet))
+        );
+        assert_eq!(painter.material_of_tri(1), None, "未覆写的面应保持未分配");
+        assert_eq!(elements.elements.len(), 1);
+        assert_eq!(elements.elements[0].id, "el_001");
+
+        // 2) 覆写合法但构件非法 ⇒ 整体拒绝：面材质一个都不许应用
+        let mut bad_element = wall_absorber();
+        bad_element.mount = MountMode::FloorStanding; // 吸声体不支持落地支架
+        let mixed =
+            crate::project::test_project(vec![carpet_override(vec![0, 1, 2, 4])], vec![bad_element]);
+        let mut painter_b = painter_with_mesh(4);
+        let mut elements_b = AcousticElementState::default();
+        let err = apply_project_materials_and_elements(&mixed, &mut painter_b, &mut elements_b)
+            .expect_err("非法构件必须阻止整体装载");
+        assert!(err.contains("安装方式"), "{err}");
+        assert!(painter_b.palette.is_empty(), "校验失败不得登记任何材质");
+        assert!(
+            painter_b.slots.iter().all(|s| s.is_none()),
+            "构件校验失败时不得应用面材质"
+        );
+        assert!(elements_b.elements.is_empty(), "不得留下半应用的构件");
+
+        // 3) 构件合法但覆写越界 ⇒ 同样整体拒绝：构件一个都不许应用
+        let stale = crate::project::test_project(vec![carpet_override(vec![0, 99])], vec![wall_absorber()]);
+        let mut painter_c = painter_with_mesh(4);
+        let mut elements_c = AcousticElementState::default();
+        let err = apply_project_materials_and_elements(&stale, &mut painter_c, &mut elements_c)
+            .expect_err("越界覆写必须阻止整体装载");
+        assert!(err.contains("超出当前网格范围"), "{err}");
+        assert!(elements_c.elements.is_empty(), "覆写失败时构件也不得应用");
+        assert!(painter_c.slots.iter().all(|s| s.is_none()));
+    }
+
+    /// 回归：校验必须针对**当前编辑网格**（无头导入顺序：房间 → 导入模型 → 工程覆写）。
+    #[test]
+    fn startup_project_validation_targets_current_imported_mesh() {
+        let proj = crate::project::test_project(vec![carpet_override(vec![6, 7])], Vec::new());
+
+        // 导入模型有 8 个面：索引 6/7 合法 → 正常应用
+        let mut imported = painter_with_mesh(4);
+        let mut elements = AcousticElementState::default();
+        apply_project_materials_and_elements(&proj, &mut imported, &mut elements)
+            .expect("导入网格上索引 6/7 应合法");
+        assert!(imported.material_of_tri(7).is_some());
+
+        // 退回房间 bundle 网格（只有 2 个面）：同一工程必须报错，绝不把覆写贴到别的面上
+        let mut room_only = painter_with_mesh(1);
+        let mut elements2 = AcousticElementState::default();
+        let err = apply_project_materials_and_elements(&proj, &mut room_only, &mut elements2)
+            .expect_err("网格变小后同一覆写必须被拒绝");
+        assert!(err.contains("超出当前网格范围"), "{err}");
+        assert!(room_only.slots.iter().all(|s| s.is_none()));
     }
 }

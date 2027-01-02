@@ -497,6 +497,8 @@ pub fn spawn_wall_signage_murals(
             });
             commands.spawn((
                 Name::new(entity_name),
+                // 属于房间壳体的装饰：导入新房间时随旧房间一起重建
+                crate::import::RoomShellVisual,
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(mat),
             ));
@@ -540,6 +542,7 @@ pub fn spawn_wall_signage_murals(
         });
         commands.spawn((
             Name::new("WallSignage_StageCenter_Native"),
+            crate::import::RoomShellVisual,
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mat),
         ));

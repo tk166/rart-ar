@@ -6,6 +6,7 @@
 //! - 音频回调运行在独立 CoreAudio / WASAPI / ALSA 实时线程（严格零分配、零锁）；
 //! - 每帧将 Bevy 相机四元数与听者位置零锁写入音频线程，漫游位移与音箱/DSP 切换均做无咔哒平滑热切换。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -188,6 +189,8 @@ pub enum StartupTrackerSpec {
 pub struct AudioBridge {
     pub session: Option<SpatialSession>,
     pub init_error: Option<String>,
+    /// 启动参数 `--no-audio`（true 时永不尝试打开设备，`retry_audio_session` 直接拒绝）。
+    pub no_audio: bool,
     pub scene: Scene,
     pub master_gain_db: f32,
     pub playing: bool,
@@ -212,6 +215,16 @@ pub struct AudioBridge {
     /// 是否已由装配编辑器自定义修改过扬声器装配（true 时以 `rigs` 为绝对真源）。
     pub custom_rigs_active: bool,
     pub visual_revision: u64,
+    /// Phase 3C：启动时的 HRTF 路径 / 输出设备（`.sabundle` 热重载重建会话时原样复用）。
+    hrtf_path: Option<PathBuf>,
+    device_name: Option<String>,
+    /// 房间声学产物代数：每完成一次 `.sabundle` 热重载 +1。
+    pub bundle_generation: u64,
+    /// 进行中的 `.sabundle` 热重载计划（增益斜坡淡出 → 换包 → 淡入）。
+    pub hot_reload: Option<HotReloadPlan>,
+    /// 换包回执队列：每次 `Swap` 恰好入队一条（`Ok(true)` 会话已切换 / `Ok(false)` 无设备仅更新模型 /
+    /// `Err` 换包失败），由 `take_reload_result` 按产生顺序取走。
+    reload_results: VecDeque<Result<bool, String>>,
     // ── 多源头追管理状态 ──
     pub tracker_mode: HeadTrackerMode,
     pub tracker_ui_mode: HeadTrackerMode,
@@ -258,6 +271,69 @@ pub struct AudioBridge {
 pub const MASTER_GAIN_MIN_DB: f32 = -36.0;
 pub const MASTER_GAIN_MAX_DB: f32 = 20.0;
 
+/// `.sabundle` 热重载时每帧主增益斜坡步长（dB / 帧；60 fps 下约 6 帧 ≈ 100 ms 淡出+淡入）。
+pub const HOT_RELOAD_FADE_STEP_DB: f32 = 3.0;
+
+/// 未被取走的换包回执上限（每次换包恰好一条；正常情况下一帧内即被取走，
+/// 超限时只丢弃最旧的、已过时的回执，避免无界增长）。
+pub const MAX_PENDING_RELOAD_RESULTS: usize = 16;
+
+/// 已校验、可直接热替换的房间声学产物（在**工作线程**内构建，主线程只做指针交换）。
+pub struct HotReloadPrepared {
+    pub bundle: Arc<Bundle>,
+    pub tri_count: usize,
+    /// 6 段 T20（由产物反演，用于 HUD 立即显示）。
+    pub t60_s: [f64; 6],
+    /// `RoomAcousticsCache` 是否构建成功（失败则拒绝热替换）。
+    pub room_cache_ok: bool,
+}
+
+impl std::fmt::Debug for HotReloadPrepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotReloadPrepared")
+            .field("tri_count", &self.tri_count)
+            .field("t60_s", &self.t60_s)
+            .field("room_cache_ok", &self.room_cache_ok)
+            .finish()
+    }
+}
+
+/// 热重载相位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotReloadPhase {
+    /// 主增益逐帧下探到静音下限。
+    FadeOut,
+    /// 交换 `Arc<Bundle>` 并重建音频会话。
+    Swap,
+    /// 主增益回升到原值。
+    FadeIn,
+}
+
+/// `.sabundle` 热重载计划（等功率增益斜坡，零爆音）。
+#[derive(Debug)]
+pub struct HotReloadPlan {
+    pub prepared: HotReloadPrepared,
+    pub phase: HotReloadPhase,
+    pub restore_db: f32,
+    pub fade_db: f32,
+}
+
+/// 在工作线程内校验并预处理烘焙产物：读取已完成、构建 `RoomAcousticsCache` 成功后才允许热替换。
+pub fn prepare_hot_reload(bundle: Arc<Bundle>) -> Result<HotReloadPrepared, String> {
+    let tri_count = bundle.geometry.num_triangles();
+    if tri_count == 0 {
+        return Err("烘焙产物几何为空（0 三角形）".into());
+    }
+    let room_cache_ok = rart_spatial::RoomAcousticsCache::new(&bundle).is_ok();
+    let (t60_s, _, _) = rart_spatial::align_band_t60(&bundle, rart_core::Convention::default());
+    Ok(HotReloadPrepared {
+        bundle,
+        tri_count,
+        t60_s,
+        room_cache_ok,
+    })
+}
+
 #[inline]
 pub fn clamp_master_gain_db(gain_db: f32) -> f32 {
     if gain_db.is_finite() {
@@ -265,6 +341,42 @@ pub fn clamp_master_gain_db(gain_db: f32) -> f32 {
     } else {
         -1.0
     }
+}
+
+/// 换包前的事务快照：换包失败时回滚到上一代产物，避免出现"新模型 + 旧/死会话"的混合状态。
+struct SwapSnapshot {
+    bundle: Arc<Bundle>,
+    generation: u64,
+    visual_revision: u64,
+    fallback_floor_z: f64,
+}
+
+/// 换包失败后的回执与降级判定（纯函数，无音频设备亦可回归）。
+///
+/// 返回 `(receipt, degraded)`：恢复旧会话成功 → `Err(已回滚)` 且不降级；恢复失败 →
+/// `Err(已显式静音降级)` 且 `degraded = true`。两条路径**都不会**返回成功。
+fn failed_swap_receipt(cause: &str, recovered: Result<(), String>) -> (Result<bool, String>, bool) {
+    match recovered {
+        Ok(()) => (
+            Err(format!(
+                "{cause}；已回滚到上一代产物并恢复原音频会话（本次换包未应用，继续试听上一代）"
+            )),
+            false,
+        ),
+        Err(e) => (
+            Err(format!(
+                "{cause}；恢复原音频会话亦失败（{e}），已显式静音降级（本次换包未应用）"
+            )),
+            true,
+        ),
+    }
+}
+
+/// 换包前的产物几何体检：空几何或含非有限顶点一律拒绝（坏产物不得进入渲染/试听路径）。
+fn bundle_geometry_is_valid(bundle: &Bundle) -> bool {
+    !bundle.geometry.vertices.is_empty()
+        && bundle.geometry.num_triangles() > 0
+        && bundle.geometry.vertices.iter().all(|v| v.is_finite())
 }
 
 impl AudioBridge {
@@ -375,6 +487,7 @@ impl AudioBridge {
         let mut bridge = Self {
             session: None,
             init_error: None,
+            no_audio,
             scene,
             master_gain_db: gain_db,
             playing: false,
@@ -397,6 +510,11 @@ impl AudioBridge {
             rigs: initial_rigs,
             custom_rigs_active: false,
             visual_revision: 1,
+            hrtf_path: hrtf_path.map(Path::to_path_buf),
+            device_name: device_name.clone(),
+            bundle_generation: 1,
+            hot_reload: None,
+            reload_results: VecDeque::new(),
             tracker_mode: HeadTrackerMode::ExternalMouse,
             tracker_ui_mode: HeadTrackerMode::ExternalMouse,
             available_serial_ports,
@@ -475,8 +593,424 @@ impl AudioBridge {
     pub fn set_master_gain_db(&mut self, gain_db: f32) {
         let clamped = clamp_master_gain_db(gain_db);
         self.master_gain_db = clamped;
+        // 09：换包淡变期间会话增益由状态机独占——只更新淡变目标，避免中途直写造成增益跳变。
+        if let Some(plan) = self.hot_reload.as_mut() {
+            plan.restore_db = clamped;
+            return;
+        }
         if let Some(s) = &self.session {
             s.set_master_gain_db(clamped);
+        }
+    }
+
+    // ───────────── Phase 3C：`.sabundle` 热重载（零爆音等功率增益斜坡） ─────────────
+
+    /// 当前房间声学产物（只读）。
+    pub fn bundle(&self) -> &Arc<Bundle> {
+        &self.bundle
+    }
+
+    /// 是否正处于热重载过程中。
+    pub fn hot_reload_active(&self) -> bool {
+        self.hot_reload.is_some()
+    }
+
+    /// 提交一份已校验的烘焙产物：立即开始增益淡出，随后在 `tick_hot_reload` 中换包并淡入。
+    ///
+    /// 06：本方法只把产物置为 **staged** 并立即返回，**不代表已应用**；真正的应用/失败结果由
+    /// `take_reload_result` 在换包（Swap）后给出，调用方不得在拿到回执前把试听标为成功。
+    ///
+    /// 09：已存在进行中的热重载计划时**明确拒绝重入**（不覆盖、不排队），调用方应等
+    /// `hot_reload_active()` 归零后再提交。
+    pub fn stage_hot_reload(&mut self, prepared: HotReloadPrepared) -> Result<(), String> {
+        if let Some(plan) = self.hot_reload.as_ref() {
+            return Err(format!(
+                "已有进行中的 `.sabundle` 热重载计划（相位 {:?}），已拒绝重入；请等待当前换包完成后再提交",
+                plan.phase
+            ));
+        }
+        if !prepared.room_cache_ok {
+            return Err("RoomAcousticsCache 构建失败，已拒绝热替换（保持当前声学产物）".into());
+        }
+        let restore_db = self.master_gain_db;
+        self.hot_reload = Some(HotReloadPlan {
+            prepared,
+            phase: HotReloadPhase::FadeOut,
+            restore_db,
+            fade_db: restore_db,
+        });
+        Ok(())
+    }
+
+    /// 每帧推进热重载状态机（由 `sync_audio_system` 调用）。
+    ///
+    /// 返回 `true` **仅**表示本帧换包成功、产物已进入渲染路径（有会话则为音频会话切换，
+    /// 无设备则为仅更新模型）；换包失败时返回 `false`，不得据此显示"已应用"。
+    pub fn tick_hot_reload(&mut self) -> bool {
+        let Some(plan) = self.hot_reload.as_mut() else {
+            return false;
+        };
+        match plan.phase {
+            HotReloadPhase::FadeOut => {
+                plan.fade_db = (plan.fade_db - HOT_RELOAD_FADE_STEP_DB).max(MASTER_GAIN_MIN_DB);
+                let g = plan.fade_db;
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(g);
+                }
+                if plan.fade_db <= MASTER_GAIN_MIN_DB + 1e-3 {
+                    plan.phase = HotReloadPhase::Swap;
+                }
+                false
+            }
+            HotReloadPhase::Swap => {
+                // 交换产物 + 重建会话（此时主增益已在静音下限，切换不产生爆音）
+                let Some(plan) = self.hot_reload.take() else {
+                    return false;
+                };
+                let HotReloadPlan {
+                    prepared,
+                    restore_db,
+                    ..
+                } = plan;
+                let outcome = self.apply_hot_bundle(&prepared);
+                // 06：每次 Swap 恰好一条回执——失败也必须留痕，绝不静默成功
+                self.push_reload_result(outcome.clone());
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(MASTER_GAIN_MIN_DB);
+                }
+                // 无论成败都用淡入把增益平滑拉回目标值（失败时模型已回滚/已降级，避免增益跳变）
+                self.hot_reload = Some(HotReloadPlan {
+                    prepared,
+                    phase: HotReloadPhase::FadeIn,
+                    restore_db,
+                    fade_db: MASTER_GAIN_MIN_DB,
+                });
+                outcome.is_ok()
+            }
+            HotReloadPhase::FadeIn => {
+                plan.fade_db = (plan.fade_db + HOT_RELOAD_FADE_STEP_DB).min(plan.restore_db);
+                let g = plan.fade_db;
+                if let Some(s) = &self.session {
+                    s.set_master_gain_db(g);
+                }
+                if plan.fade_db >= plan.restore_db - 1e-3 {
+                    self.master_gain_db = plan.restore_db;
+                    self.hot_reload = None;
+                }
+                false
+            }
+        }
+    }
+
+    /// 取走一条换包回执，按产生顺序返回：
+    ///
+    /// - `Ok(true)`：换包成功且**音频会话已切换到新产物**；
+    ///   （提交的产物与当前 `Arc` 相同时无需重开设备，会话本就在渲染该产物，同样算切换成功）
+    /// - `Ok(false)`：**无音频设备**（`--no-audio` 或初始化失败），仅更新了模型，不得视作音频已应用；
+    /// - `Err(msg)`：换包失败，已回滚到上一代产物并恢复原会话，或已**显式静音降级**；必然不是成功。
+    ///
+    /// 每次 `Swap` 恰好产生一条；`stage_hot_reload` 的同步拒绝（重入 / 缓存失败）不产生回执，
+    /// 直接以 `Err` 返回给提交方。无人取走时只保留最近 `MAX_PENDING_RELOAD_RESULTS` 条。
+    pub fn take_reload_result(&mut self) -> Option<Result<bool, String>> {
+        self.reload_results.pop_front()
+    }
+
+    /// 换包回执入队（内部：每次 Swap 一条）。
+    fn push_reload_result(&mut self, result: Result<bool, String>) {
+        if self.reload_results.len() >= MAX_PENDING_RELOAD_RESULTS {
+            // 无人取走时只保留最近若干条（旧回执已过时），避免无界增长
+            self.reload_results.pop_front();
+        }
+        self.reload_results.push_back(result);
+    }
+
+    /// 换包前事务快照（失败时按此回滚）。
+    fn swap_snapshot(&self) -> SwapSnapshot {
+        SwapSnapshot {
+            bundle: Arc::clone(&self.bundle),
+            generation: self.bundle_generation,
+            visual_revision: self.visual_revision,
+            fallback_floor_z: self.fallback_floor_z,
+        }
+    }
+
+    fn restore_swap_snapshot(&mut self, snapshot: SwapSnapshot) {
+        self.bundle = snapshot.bundle;
+        self.bundle_generation = snapshot.generation;
+        self.visual_revision = snapshot.visual_revision;
+        self.fallback_floor_z = snapshot.fallback_floor_z;
+    }
+
+    /// 当前布局下应由会话渲染的音轨（换包重建与失败回滚共用）。
+    fn active_tracks_for_session(&self) -> Vec<TrackAudio> {
+        let is_line_array = self
+            .active_speaker()
+            .map(|s| s.is_line_array_rig())
+            .unwrap_or(false);
+        build_tracks_for_stage(
+            self.layout_mode,
+            is_line_array,
+            &self.base_tracks_channels,
+            &self.base_tracks_stereo,
+            &self.base_track_mono,
+        )
+    }
+
+    /// 当前会话上真实挂载的硬件头追模式（`None` = 鼠标 / 无会话）。
+    ///
+    /// **必须在丢失 `session` 之前调用**：`is_hardware_tracker_active()` 依赖会话内的
+    /// tracker 句柄，一旦 `self.session = None` 就再也无法反查（H1 根因）。
+    fn live_tracker_mode(&self) -> Option<HeadTrackerMode> {
+        if self.is_hardware_tracker_active() {
+            Some(self.tracker_mode)
+        } else {
+            None
+        }
+    }
+
+    /// 显式静音降级：丢弃会话、记录原因，并**清空一切"已连接"头追状态**。
+    ///
+    /// HUD 只能看到 `tracker_status` / `tracker_connected_at`，降级后若不清空就会渲染
+    /// 一个早已失效的绿色"已连接"徽标。用户的头追意图保留在 `tracker_ui_mode` 里，
+    /// 供 [`Self::retry_audio_session`] 重连时复用。
+    fn enter_degraded_audio(&mut self, cause: String) {
+        self.session = None;
+        self.init_error = Some(cause.clone());
+        self.tracker_mode = HeadTrackerMode::ExternalMouse;
+        self.tracker_status = None;
+        self.tracker_connected_at = None;
+        self.tracker_error = Some(format!(
+            "音频会话不可用 / Audio session unavailable: {cause}"
+        ));
+        eprintln!("[rart-ar audio] {cause} → 已显式静音降级（本次换包不计为已应用）");
+    }
+
+    /// 换包失败收尾：回滚模型 → 尝试恢复旧音频会话；恢复不成则**显式静音降级**。
+    /// 任何情况下都返回 `Err`（失败的换包绝不报告为成功）。
+    ///
+    /// `desired_tracker` 是换包前捕获的硬件头追模式：回滚路径同样要 reconnect
+    /// RP2040 / OpenTrack / JSONL，否则一次次失败的换包就会静默把头追降级成鼠标。
+    fn finalize_failed_swap(
+        &mut self,
+        snapshot: SwapSnapshot,
+        cause: String,
+        desired_tracker: Option<HeadTrackerMode>,
+    ) -> Result<bool, String> {
+        self.restore_swap_snapshot(snapshot);
+        let tracks = self.active_tracks_for_session();
+        let recovered = self.restart_session(tracks, desired_tracker);
+        let (receipt, degraded) = failed_swap_receipt(&cause, recovered);
+        if degraded {
+            self.enter_degraded_audio(cause);
+        } else {
+            self.init_error = None;
+            eprintln!("[rart-ar audio] {cause}；已回滚到上一代产物并恢复原音频会话");
+        }
+        receipt
+    }
+
+    /// 实际换包：替换 `Arc<Bundle>`、推进代数并按当前状态重建音频会话（保持音轨/DSP/路由）。
+    ///
+    /// 返回 `Ok(true)` 音频会话已重建并渲染新产物；`Ok(false)` 无音频设备、仅更新模型；
+    /// `Err` 换包失败（已回滚模型并尝试恢复旧会话，恢复不成则显式静音降级），不得当作已应用。
+    fn apply_hot_bundle(&mut self, prepared: &HotReloadPrepared) -> Result<bool, String> {
+        if !bundle_geometry_is_valid(&prepared.bundle) {
+            return Err(format!(
+                "新烘焙产物几何非法（空几何或含非有限顶点，{} 三角形），已拒绝换包（保持当前声学产物）",
+                prepared.bundle.geometry.num_triangles()
+            ));
+        }
+        let new_bundle = Arc::clone(&prepared.bundle);
+        if Arc::ptr_eq(&new_bundle, &self.bundle) {
+            // 同一产物：会话（若有）已在渲染该产物，无需重开设备
+            self.bundle_generation += 1;
+            return Ok(self.session.is_some());
+        }
+        // H1：换包 / 回滚都会丢弃旧会话，头追模式必须在此之前捕获，
+        // 否则 `is_hardware_tracker_active()` 在回滚时已经看不到任何句柄。
+        let prev_tracker = self.live_tracker_mode();
+        let snapshot = self.swap_snapshot();
+        self.bundle = new_bundle;
+        self.bundle_generation += 1;
+        self.visual_revision += 1;
+        // 新产物可能改变房间尺度 → 更新兜底地面高度
+        let (lo, _hi) = bundle_bbox_rart(&self.bundle);
+        self.fallback_floor_z = lo[2];
+        if self.session.is_none() {
+            if self.no_audio {
+                // `--no-audio`：仅更新模型，回执 Ok(false)，不得宣称音频已切换
+                return Ok(false);
+            }
+            if self.init_error.is_some() {
+                // M4：上一次换包/启动已降级（设备暂时不可用）。此处**先尝试重新拉起会话**
+                // 而不是永久返回 `Ok(false)`，让热重载顺带把音频救回来。
+                let active_tracks = self.active_tracks_for_session();
+                return match self.restart_session(active_tracks, prev_tracker) {
+                    Ok(()) => {
+                        self.init_error = None;
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        // 仍然失败：回滚模型并进入显式静音降级（不留过期"已连接"状态）
+                        self.restore_swap_snapshot(snapshot);
+                        let cause =
+                            format!("`.sabundle` 换包后在降级态重建音频会话仍然失败: {e}");
+                        self.enter_degraded_audio(cause.clone());
+                        Err(cause)
+                    }
+                };
+            }
+            return Ok(false);
+        }
+        let active_tracks = self.active_tracks_for_session();
+        match self.restart_session(active_tracks, prev_tracker) {
+            Ok(()) => {
+                self.init_error = None;
+                Ok(true)
+            }
+            Err(e) => self.finalize_failed_swap(
+                snapshot,
+                format!("`.sabundle` 换包失败（重建音频会话）: {e}"),
+                prev_tracker,
+            ),
+        }
+    }
+
+    /// 用当前 `bundle` / 场景 / DSP / 音轨重建音频会话（热重载专用）。
+    ///
+    /// # 顺序与状态恢复（Phase 3C H4 / M1 / M2 / M5）
+    /// 1. **先** `self.session = None` 丢弃旧流（独占模式 / ASIO 设备不允许同一时刻两次打开，
+    ///    后开必失败），再 `SpatialSession::start(...)` 打开新流；
+    /// 2. 恢复 `playing` 播放态与硬件头追连接（RP2040 / OpenTrack / JSONL）；
+    /// 3. 头追重连失败时清空 `tracker_status` / `tracker_connected_at` 并回退 `ExternalMouse`，
+    ///    避免 HUD 显示过期的"已连接"绿灯。
+    ///
+    /// `desired_tracker`：调用方在**丢弃旧会话前**捕获的硬件头追模式（H1）。回滚路径上
+    /// `self.session` 已经是 `None`，无法再从会话反查，必须由调用方显式传入，否则
+    /// RP2040 / OpenTrack / JSONL 永远不会被重连；`None` 时回退为读取当前会话。
+    fn restart_session(
+        &mut self,
+        tracks: Vec<TrackAudio>,
+        desired_tracker: Option<HeadTrackerMode>,
+    ) -> Result<(), String> {
+        // `--no-audio` 是硬约束：任何重建路径（热重载 / 回滚 / 手动重连）都不得偷偷开设备。
+        if self.no_audio {
+            return Err("音频已被 --no-audio 禁用 / Audio disabled via --no-audio".into());
+        }
+        let hrtf_file = resolve_hrtf_path(self.hrtf_path.as_deref())?;
+        let hrtf_bytes = std::fs::read(&hrtf_file)
+            .map_err(|e| format!("读取 HRTF 文件 {} 失败: {e}", hrtf_file.display()))?;
+        let hrtf = Arc::new(
+            Map::parse(&hrtf_bytes)
+                .map_err(|e| format!("解析 HRTF 文件 {} 失败: {e}", hrtf_file.display()))?,
+        );
+        // —— 重建前快照：播放态 + 硬件头追模式（必须在丢弃旧 session 之前读取）——
+        let was_playing = self.playing;
+        let was_live_input = self.live_input_active;
+        // 显式传入的模式优先（回滚路径），否则在丢弃会话前反查当前硬件头追。
+        let tracker_mode = desired_tracker.or_else(|| self.live_tracker_mode());
+        let init_q = rart_core::pose::math::Quat::from_ypr_deg(self.last_tracker_ref_yaw_deg, 0.0, 0.0);
+        let gain_lin = 10.0f32.powf(MASTER_GAIN_MIN_DB / 20.0);
+        // ⚠️ 先释放旧流：独占模式（WASAPI/ASIO/CoreAudio）下同时打开会直接失败
+        let old_session = self.session.take();
+        drop(old_session);
+        let session = SpatialSession::start(SpatialSessionConfig {
+            device_name: self.device_name.clone(),
+            bundle: Arc::clone(&self.bundle),
+            hrtf,
+            initial_scene: self.scene.clone(),
+            source_directivities: self.source_directivities.clone(),
+            source_dsp: self.source_dsp.clone(),
+            tracks,
+            block: 128,
+            realtime: RealtimeConfig {
+                pose_buffer_us: 3000,
+                max_turn_dps: 800.0,
+                initial_pose: init_q,
+                gain: gain_lin,
+                looping: true,
+                tail_drain_s: 2.0,
+            },
+            driver: PoseDriver::External,
+        })?;
+        session.set_external_pose(init_q);
+        session.set_listener_position(self.scene.listener);
+        // 恢复播放态（否则热重载后音乐会静默停止）
+        session.set_playing(was_playing);
+        self.playing = was_playing;
+        // 恢复通道路由与实时输入（若此前已挂载）
+        for (i, r) in self.channel_routes.iter().enumerate() {
+            session.set_channel_route(i, *r);
+        }
+        self.session = Some(session);
+        // 恢复硬件头追（重连失败 → 干净回退，不留过期状态）
+        self.tracker_status = None;
+        self.tracker_connected_at = None;
+        if let Some(mode) = tracker_mode {
+            let ref_yaw = self.last_tracker_ref_yaw_deg;
+            self.connect_tracker(mode, ref_yaw);
+            if self.tracker_error.is_some() {
+                eprintln!(
+                    "[rart-ar audio] 热重载后头追重连失败（已回退鼠标模式）: {}",
+                    self.tracker_error.clone().unwrap_or_default()
+                );
+                self.tracker_status = None;
+                self.tracker_connected_at = None;
+            }
+        }
+        if was_live_input {
+            let dev = self.selected_input_device.clone();
+            let req_ch = self.requested_input_channels;
+            let routes = self.channel_routes;
+            if let Some(s) = self.session.as_mut() {
+                match s.start_live_input(dev.as_deref(), req_ch) {
+                    Ok(info) => {
+                        for (si, &r) in routes.iter().enumerate() {
+                            s.set_channel_route(si, r);
+                        }
+                        self.live_input_active = true;
+                        self.live_input_device_label = Some(format!(
+                            "{} ({:.0} Hz, max {} ch)",
+                            info.name, info.default_fs, info.max_channels
+                        ));
+                    }
+                    Err(e) => {
+                        self.live_input_active = false;
+                        self.live_input_error = Some(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 手动重连音频会话（M4：初始化失败 / 换包降级后由 HUD 的「重连音频 / Retry Audio」调用）。
+    ///
+    /// 用**当前** `bundle` 重新打开设备，并按 `tracker_ui_mode` 恢复硬件头追。
+    /// 失败时进入显式静音降级（`session = None` + 清空过期"已连接"状态），并把原因回给调用方。
+    pub fn retry_audio_session(&mut self) -> Result<(), String> {
+        if self.no_audio {
+            return Err("音频已被 --no-audio 禁用 / Audio disabled via --no-audio".into());
+        }
+        let tracks = self.active_tracks_for_session();
+        // 用户意图存在 `tracker_ui_mode` 中（降级时只清 `tracker_mode`），重连时据此恢复。
+        let desired = if self.tracker_ui_mode != HeadTrackerMode::ExternalMouse {
+            Some(self.tracker_ui_mode)
+        } else {
+            None
+        };
+        match self.restart_session(tracks, desired) {
+            Ok(()) => {
+                self.init_error = None;
+                self.tracker_error = None;
+                eprintln!("[rart-ar audio] 音频会话已重新连接");
+                Ok(())
+            }
+            Err(e) => {
+                let cause = format!("重连音频会话失败 / Retry audio failed: {e}");
+                self.enter_degraded_audio(cause.clone());
+                Err(cause)
+            }
         }
     }
 
@@ -1152,8 +1686,20 @@ impl AudioBridge {
         self.sync_rigs_to_audio(0.080);
     }
 
-    /// 导出完整的 `rart_project.json` v1 工程快照。
+    /// 导出完整的 `rart_project.json` v1 工程快照（无 Phase 3C 声学改造数据）。
+    #[allow(dead_code)] // Phase 2 兼容入口：外部工具与单测使用；UI 走 export_project_with_phase3
     pub fn export_project(&self, room: &LoadedRoom, seats: &[SeatSpec]) -> RartProject {
+        self.export_project_with_phase3(room, seats, &[], &[])
+    }
+
+    /// 导出完整的 `rart_project.json` v1 工程快照（含 Phase 3C 逐面材质覆写与声学构件）。
+    pub fn export_project_with_phase3(
+        &self,
+        room: &LoadedRoom,
+        seats: &[SeatSpec],
+        face_material_overrides: &[crate::face_select::FaceMaterialOverride],
+        acoustic_elements: &[crate::acoustic_elements::AcousticElement],
+    ) -> RartProject {
         let active_key = self
             .active_speaker()
             .map(speaker_entry_key)
@@ -1198,8 +1744,10 @@ impl AudioBridge {
                 serial_port: self.selected_serial_port.clone(),
                 opentrack_bind_addr: self.opentrack_bind_addr.clone(),
             },
-            face_material_overrides: Vec::new(),
-            acoustic_elements: Vec::new(),
+            face_material_overrides: face_material_overrides.to_vec(),
+            acoustic_elements: acoustic_elements.to_vec(),
+            // 新导出的工程没有"被跳过的条目"，告警只由 `load_from_file` 填充。
+            load_warnings: Vec::new(),
         }
     }
 
@@ -2473,6 +3021,15 @@ pub fn sync_audio_system(
     player: Res<PlayerState>,
     mut audio: NonSendMut<AudioBridge>,
 ) {
+    // Phase 3C：`.sabundle` 热重载状态机（增益斜坡淡出 → 换包 → 淡入），零爆音
+    // 返回 true 仅代表换包成功（回执由 `take_reload_result` 交给调用方判定应用/降级）
+    if audio.hot_reload_active() && audio.tick_hot_reload() {
+        eprintln!(
+            "[rart-ar audio] `.sabundle` 换包完成：代数 {} · {} 三角形",
+            audio.bundle_generation,
+            audio.bundle().geometry.num_triangles()
+        );
+    }
     let egui_wants_kb = contexts
         .ctx_mut()
         .map(|c| c.egui_wants_keyboard_input())
@@ -3299,5 +3856,467 @@ mod tests {
         let mut nan_proj = proj.clone();
         nan_proj.speaker_rigs[0].gain_db = f64::NAN;
         assert!(nan_proj.validate().is_err());
+    }
+
+    // ───────────── Phase 3C Gate 3：工程文件向后兼容 / 往返 / 热重载 ─────────────
+
+    fn cr4_room() -> LoadedRoom {
+        let pack_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rooms/cr4_auditorium/room_pack.json");
+        LoadedRoom::load_pack(&pack_path).expect("加载 CR4 room_pack.json 失败")
+    }
+
+    fn sample_phase3_elements() -> Vec<crate::acoustic_elements::AcousticElement> {
+        use crate::acoustic_elements::{AcousticElement, AbGroup, MountMode};
+        let mut a =
+            AcousticElement::absorber(MountMode::WallFlush, [2.0, -3.0, 1.6], [0.0, 1.0, 0.0]);
+        a.id = "el_001".into();
+        a.ab_group = AbGroup::B;
+        a.width_m = 1.5;
+        a.height_m = 0.65;
+        a.thickness_m = 0.09;
+        a.air_gap_m = 0.06;
+        let mut b =
+            AcousticElement::baffle(MountMode::CeilingSuspended, [0.0, 0.0, 3.2], [0.0, 0.0, -1.0]);
+        b.id = "el_002".into();
+        b.ab_group = AbGroup::Both;
+        b.clamp_params();
+        vec![a, b]
+    }
+
+    fn sample_phase3_overrides() -> Vec<crate::face_select::FaceMaterialOverride> {
+        use crate::face_select::{AcousticPreset, FaceMaterial, FaceMaterialOverride};
+        vec![
+            FaceMaterialOverride {
+                triangles: vec![0, 1, 2, 3],
+                material: FaceMaterial::from_preset(AcousticPreset::Carpet),
+            },
+            FaceMaterialOverride {
+                triangles: vec![10, 11, 12],
+                material: FaceMaterial::from_preset(AcousticPreset::MineralWool),
+            },
+        ]
+    }
+
+    #[test]
+    fn gate3_phase2_project_json_loads_and_phase3_fields_roundtrip() {
+        let room = cr4_room();
+        let bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let base = bridge.export_project(&room, &room.pack.seats);
+
+        // ── 1) Phase 2 工程文件（两个扩展字段为 `[]`）必须能直接加载 ──
+        let mut phase2 = serde_json::to_value(&base).expect("序列化 Phase 2 工程");
+        phase2["face_material_overrides"] = serde_json::json!([]);
+        phase2["acoustic_elements"] = serde_json::json!([]);
+        let dir = std::env::temp_dir().join("rart_ar_p3c_project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p2_path = dir.join("phase2_rart_project.json");
+        std::fs::write(&p2_path, serde_json::to_string_pretty(&phase2).unwrap()).unwrap();
+        let loaded2 = RartProject::load_from_file(&p2_path).expect("Phase 2 工程必须可加载");
+        assert!(loaded2.face_material_overrides.is_empty());
+        assert!(loaded2.acoustic_elements.is_empty());
+        assert_eq!(loaded2.schema_version, PROJECT_SCHEMA_VERSION);
+
+        // ── 2) 历史上未知的占位项必须被**跳过**而不是让整个工程加载失败 ──
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        legacy["face_material_overrides"] =
+            serde_json::json!([{"legacy_placeholder": true}, 17, "bogus"]);
+        legacy["acoustic_elements"] = serde_json::json!([{"type": "future_widget"}]);
+        let legacy_path = dir.join("legacy_placeholder_project.json");
+        std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let loaded_legacy =
+            RartProject::load_from_file(&legacy_path).expect("未知占位项必须被容错跳过");
+        assert!(loaded_legacy.face_material_overrides.is_empty());
+        assert!(loaded_legacy.acoustic_elements.is_empty());
+
+        // ── 3) Phase 3 强类型字段完整往返 ──
+        let proj3 = bridge.export_project_with_phase3(
+            &room,
+            &room.pack.seats,
+            &sample_phase3_overrides(),
+            &sample_phase3_elements(),
+        );
+        let p3_path = dir.join("phase3_rart_project.json");
+        proj3.save_to_file(&p3_path).expect("保存 Phase 3 工程");
+        let loaded3 = RartProject::load_from_file(&p3_path).expect("加载 Phase 3 工程");
+        assert_eq!(loaded3, proj3, "Phase 3 工程 JSON 往返必须完全一致");
+        assert_eq!(loaded3.face_material_overrides.len(), 2);
+        assert_eq!(loaded3.acoustic_elements.len(), 2);
+        assert_eq!(loaded3.face_material_overrides[0].triangles.len(), 4);
+        assert_eq!(loaded3.acoustic_elements[0].id, "el_001");
+        assert_eq!(
+            loaded3.acoustic_elements[1].mount,
+            crate::acoustic_elements::MountMode::CeilingSuspended
+        );
+        // 每个构件的导出行必须水密（Phase 3 Gate 3）
+        for el in &loaded3.acoustic_elements {
+            let rep = el.preflight();
+            assert!(rep.is_watertight, "构件 {} 不水密: {rep:?}", el.id);
+            assert!(rep.open_boundary_edges.is_empty());
+            assert!(rep.non_manifold_edges.is_empty());
+            assert!(rep.degenerate_triangles.is_empty());
+            assert!(
+                (el.wall_clearance_m() - (el.air_gap_m + 0.002)).abs() < 1e-12,
+                "2 mm 背衬间隙必须保持"
+            );
+        }
+
+        // ── 4) 校验器拒绝非法构件（NaN 空气层 / 零法向 / 超范围空气层） ──
+        let mut bad_gap = proj3.clone();
+        bad_gap.acoustic_elements[0].air_gap_m = 0.95;
+        assert!(bad_gap.validate().is_err(), "空气层超出 0..=0.30 应被拒绝");
+        let mut nan_gap = proj3.clone();
+        nan_gap.acoustic_elements[0].air_gap_m = f64::NAN;
+        assert!(nan_gap.validate().is_err());
+        let mut zero_normal = proj3.clone();
+        zero_normal.acoustic_elements[0].normal = [0.0, 0.0, 0.0];
+        assert!(zero_normal.validate().is_err());
+        let mut bad_alpha = proj3.clone();
+        bad_alpha.acoustic_elements[1].front.alpha[2] = f32::NAN;
+        assert!(bad_alpha.validate().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate3_sabundle_hot_reload_swaps_bundle_and_scene_without_panics() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        // `--no-audio` 下没有会话，但热重载状态机与产物交换必须照常工作（不 panic）
+        assert!(bridge.session.is_none());
+        let gen0 = bridge.bundle_generation;
+        let tri_want = room.bundle.geometry.num_triangles();
+        let sources_before = bridge.scene.sources.len();
+
+        let prepared = prepare_hot_reload(Arc::clone(&room.bundle)).expect("烘焙产物预处理");
+        assert_eq!(prepared.tri_count, tri_want);
+        assert!(prepared.room_cache_ok, "RoomAcousticsCache 必须构建成功");
+        assert!(prepared.t60_s.iter().all(|v| v.is_finite()));
+
+        bridge.stage_hot_reload(prepared).expect("提交热重载");
+        assert!(bridge.hot_reload_active());
+
+        // 逐帧推进：FadeOut（≥1 帧）→ Swap → FadeIn
+        let mut swapped = false;
+        let mut frames = 0;
+        while bridge.hot_reload_active() && frames < 64 {
+            if bridge.tick_hot_reload() {
+                swapped = true;
+            }
+            frames += 1;
+        }
+        assert!(swapped, "热重载必须经过换包相位");
+        assert!(!bridge.hot_reload_active(), "热重载必须在有限帧内结束");
+        assert!(frames <= 64, "热重载帧数异常: {frames}");
+        assert_eq!(bridge.bundle_generation, gen0 + 1);
+        assert_eq!(bridge.bundle().geometry.num_triangles(), tri_want);
+        assert_eq!(
+            bridge.scene.sources.len(),
+            sources_before,
+            "声源摆位必须原样保留"
+        );
+        assert!((bridge.master_gain_db - (-1.0)).abs() < 1e-6, "淡入后增益必须恢复");
+
+        // 同一 Arc 的第二次热重载（快路径）也不应 panic
+        let prepared2 = prepare_hot_reload(Arc::clone(&room.bundle)).unwrap();
+        bridge.stage_hot_reload(prepared2).unwrap();
+        for _ in 0..64 {
+            if !bridge.hot_reload_active() {
+                break;
+            }
+            bridge.tick_hot_reload();
+        }
+        assert!(!bridge.hot_reload_active());
+        assert_eq!(bridge.bundle_generation, gen0 + 2);
+
+        // 拒绝 `room_cache_ok == false` 的产物
+        let bad = HotReloadPrepared {
+            bundle: Arc::clone(&room.bundle),
+            tri_count: 1,
+            t60_s: [0.0; 6],
+            room_cache_ok: false,
+        };
+        assert!(bridge.stage_hot_reload(bad).is_err());
+        assert!(!bridge.hot_reload_active());
+
+        // 空几何必须被 prepare_hot_reload 拒绝
+        let mut empty = (*room.bundle).clone();
+        empty.geometry.triangles.clear();
+        empty.geometry.normals.clear();
+        empty.geometry.material_ids.clear();
+        assert!(prepare_hot_reload(Arc::new(empty)).is_err());
+    }
+
+    // ───────────── 06 / 09：换包状态机回执与重入回归（无音频设备可跑） ─────────────
+
+    /// 推进状态机直到本次热重载结束，返回 (换包成功帧数, 总帧数)。
+    fn tick_until_idle(bridge: &mut AudioBridge) -> (usize, usize) {
+        let mut ok_frames = 0usize;
+        let mut frames = 0usize;
+        while bridge.hot_reload_active() && frames < 256 {
+            if bridge.tick_hot_reload() {
+                ok_frames += 1;
+            }
+            frames += 1;
+        }
+        (ok_frames, frames)
+    }
+
+    #[test]
+    fn hot_reload_rejects_reentrant_stage_until_previous_finishes() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let gen0 = bridge.bundle_generation;
+
+        let p1 = prepare_hot_reload(Arc::clone(&room.bundle)).expect("预处理");
+        bridge.stage_hot_reload(p1).expect("首次提交应成功");
+        assert!(bridge.hot_reload_active());
+        // 换包前不得出现任何“已应用”回执
+        assert!(
+            bridge.take_reload_result().is_none(),
+            "提交（staged）本身不得产生回执"
+        );
+
+        // 09：已有计划时再次提交必须被明确拒绝，且不得覆盖原计划 / 产生额外回执
+        let p2 = prepare_hot_reload(Arc::clone(&room.bundle)).expect("预处理");
+        let err = bridge.stage_hot_reload(p2).expect_err("重入必须被拒绝");
+        assert!(err.contains("拒绝重入"), "拒绝信息必须指明重入: {err}");
+        assert!(bridge.hot_reload_active(), "拒绝后原计划必须保留");
+        assert!(
+            bridge.take_reload_result().is_none(),
+            "同步拒绝不得产生换包回执"
+        );
+
+        let (ok_frames, frames) = tick_until_idle(&mut bridge);
+        assert_eq!(ok_frames, 1, "一次计划只允许一次换包（帧数 {frames}）");
+        assert_eq!(bridge.bundle_generation, gen0 + 1, "被拒绝的提交不得额外推进代数");
+        match bridge.take_reload_result() {
+            // --no-audio：无设备，仅更新模型
+            Some(Ok(false)) => {}
+            other => panic!("无音频设备时必须回执 Ok(false)，实际 {other:?}"),
+        }
+        assert!(bridge.take_reload_result().is_none(), "回执条数必须恰好一条");
+    }
+
+    #[test]
+    fn hot_reload_emits_exactly_one_receipt_per_swap() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -2.0, true);
+        let gen0 = bridge.bundle_generation;
+        for cycle in 1..=3u64 {
+            let prepared = prepare_hot_reload(Arc::clone(&room.bundle)).expect("预处理");
+            bridge.stage_hot_reload(prepared).expect("提交");
+            assert!(bridge.take_reload_result().is_none(), "第 {cycle} 次：换包前不得有回执");
+            let (ok_frames, _) = tick_until_idle(&mut bridge);
+            assert_eq!(ok_frames, 1, "第 {cycle} 次换包成功帧数异常");
+            match bridge.take_reload_result() {
+                Some(Ok(false)) => {}
+                other => panic!(
+                    "第 {cycle} 次无设备时只能回执 Ok(false)（仅更新模型），实际 {other:?}"
+                ),
+            }
+            assert!(
+                bridge.take_reload_result().is_none(),
+                "第 {cycle} 次回执条数必须恰好一条"
+            );
+            assert_eq!(bridge.bundle_generation, gen0 + cycle, "连续换包代数必须逐次 +1");
+            assert!(
+                (bridge.master_gain_db - (-2.0)).abs() < 1e-6,
+                "第 {cycle} 次淡入后主增益必须恢复"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_reload_invalid_bundle_reports_err_and_keeps_previous_artifact() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.5, true);
+        let gen0 = bridge.bundle_generation;
+
+        // 坏产物：顶点含 NaN（prepare 阶段的空几何校验拦不到，必须由换包相位兜住）
+        let mut broken = (*room.bundle).clone();
+        broken.geometry.vertices[0] = f32::NAN;
+        let bad = HotReloadPrepared {
+            bundle: Arc::new(broken),
+            tri_count: room.bundle.geometry.num_triangles(),
+            t60_s: [0.0; 6],
+            room_cache_ok: true,
+        };
+        bridge.stage_hot_reload(bad).expect("提交（几何体检在换包相位）");
+
+        let (ok_frames, frames) = tick_until_idle(&mut bridge);
+        assert_eq!(
+            ok_frames, 0,
+            "换包失败不得返回成功（帧数 {frames}）"
+        );
+        assert!(!bridge.hot_reload_active(), "失败后本次计划必须结束");
+        assert!(
+            Arc::ptr_eq(bridge.bundle(), &room.bundle),
+            "失败必须保留上一代产物"
+        );
+        assert_eq!(bridge.bundle_generation, gen0, "失败不得推进产物代数");
+        assert!(
+            (bridge.master_gain_db - (-1.5)).abs() < 1e-6,
+            "失败后主增益必须回到提交前的目标值"
+        );
+        match bridge.take_reload_result() {
+            Some(Err(msg)) => assert!(msg.contains("几何非法"), "失败回执必须说明原因: {msg}"),
+            other => panic!("坏产物必须回执 Err，实际 {other:?}"),
+        }
+        assert!(bridge.take_reload_result().is_none(), "失败也只允许一条回执");
+    }
+
+    #[test]
+    fn hot_reload_master_gain_change_during_fade_retargets_restore() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let prepared = prepare_hot_reload(Arc::clone(&room.bundle)).unwrap();
+        bridge.stage_hot_reload(prepared).unwrap();
+        // 淡出途中
+        assert!(!bridge.tick_hot_reload());
+        // 09：淡变期间调整主推子只改淡变目标，不得直写会话造成增益跳变
+        bridge.set_master_gain_db(-12.0);
+        assert!((bridge.master_gain_db - (-12.0)).abs() < 1e-6);
+        {
+            let plan = bridge.hot_reload.as_ref().expect("计划仍在进行");
+            assert!(
+                (plan.restore_db - (-12.0)).abs() < 1e-6,
+                "淡变目标必须跟随推子: {}",
+                plan.restore_db
+            );
+            assert!(
+                plan.fade_db <= -1.0 + 1e-6,
+                "调整推子不得打断当前淡出进度: {}",
+                plan.fade_db
+            );
+        }
+        let (ok_frames, _) = tick_until_idle(&mut bridge);
+        assert_eq!(ok_frames, 1);
+        assert!(!bridge.hot_reload_active());
+        assert!(
+            (bridge.master_gain_db - (-12.0)).abs() < 1e-6,
+            "淡入必须落在新的推子值而不是旧值"
+        );
+        match bridge.take_reload_result() {
+            Some(Ok(false)) => {}
+            other => panic!("无设备应回执 Ok(false)，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hot_reload_failed_swap_rolls_back_model_and_never_reports_success() {
+        let room = cr4_room();
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        let gen0 = bridge.bundle_generation;
+        let rev0 = bridge.visual_revision;
+        let floor0 = bridge.fallback_floor_z;
+
+        // 模拟“模型已提交、随后会话重建失败”需要回滚的状态
+        let snapshot = bridge.swap_snapshot();
+        let mut other = (*room.bundle).clone();
+        other.geometry.vertices[0] += 0.25;
+        bridge.bundle = Arc::new(other);
+        bridge.bundle_generation = gen0 + 1;
+        bridge.visual_revision = rev0 + 1;
+        bridge.fallback_floor_z = floor0 + 1.0;
+
+        bridge.restore_swap_snapshot(snapshot);
+        assert!(Arc::ptr_eq(bridge.bundle(), &room.bundle), "回滚必须恢复上一代产物");
+        assert_eq!(bridge.bundle_generation, gen0, "回滚必须恢复产物代数");
+        assert_eq!(bridge.visual_revision, rev0, "回滚必须恢复视觉版本");
+        assert!(
+            (bridge.fallback_floor_z - floor0).abs() < 1e-12,
+            "回滚必须恢复兜底地面高度"
+        );
+
+        // 恢复旧会话成功 → 仍然是 Err（不得显示为已应用），且不降级
+        let (restored, degraded) = failed_swap_receipt("换包失败", Ok(()));
+        match restored {
+            Err(msg) => assert!(msg.contains("已回滚"), "回执必须说明已回滚: {msg}"),
+            Ok(_) => panic!("换包失败绝不能回执成功"),
+        }
+        assert!(!degraded, "恢复旧会话成功不得标记静音降级");
+
+        // 恢复旧会话也失败 → Err + 显式静音降级
+        let (degraded_receipt, degraded) =
+            failed_swap_receipt("换包失败", Err("设备不可用".into()));
+        match degraded_receipt {
+            Err(msg) => {
+                assert!(msg.contains("静音降级"), "降级回执必须显式说明: {msg}");
+                assert!(msg.contains("设备不可用"), "降级回执必须带上恢复失败原因: {msg}");
+            }
+            Ok(_) => panic!("会话恢复失败绝不能回执成功"),
+        }
+        assert!(degraded, "会话恢复失败必须标记显式静音降级");
+    }
+
+    /// H1 + M4：换包 / 回滚必须保留硬件头追模式；回滚也失败（降级）时必须清空过期的
+    /// `tracker_status` / `tracker_connected_at`，避免 HUD 渲染一个早已失效的绿色"已连接"徽标。
+    #[test]
+    fn failed_swap_rollback_preserves_tracker_mode_and_clears_stale_badge() {
+        let room = cr4_room();
+        // `no_audio = true`：无法开设备 → restart_session 必然失败 → 稳定走降级分支
+        let mut bridge = AudioBridge::start(&room, None, None, None, None, -1.0, true);
+        assert!(bridge.no_audio);
+        assert!(bridge.session.is_none());
+
+        // 模拟"换包前硬件头追（RP2040）确实挂在会话上"的 HUD 状态
+        bridge.tracker_mode = HeadTrackerMode::Rp2040Serial;
+        bridge.tracker_ui_mode = HeadTrackerMode::Rp2040Serial;
+        bridge.tracker_status = Some("RP2040 (COM3)".into());
+        bridge.tracker_connected_at = Some(Instant::now());
+        bridge.tracker_error = None;
+
+        // H1：回滚计划必须携带换包前捕获的硬件头追模式
+        let rollback_plan = Some(HeadTrackerMode::Rp2040Serial);
+        assert_eq!(
+            rollback_plan.or_else(|| bridge.live_tracker_mode()),
+            Some(HeadTrackerMode::Rp2040Serial),
+            "回滚必须沿用换包前捕获的硬件头追模式，而不是因为 session 已丢而退化成鼠标"
+        );
+        // 会话里没有 tracker 句柄时 live_tracker_mode() 为 None —— 这正是必须显式传参的原因
+        assert!(bridge.live_tracker_mode().is_none());
+
+        // 回滚也失败 → 显式静音降级
+        let snapshot = bridge.swap_snapshot();
+        let receipt = bridge.finalize_failed_swap(snapshot, "换包失败（测试）".into(), rollback_plan);
+        match receipt {
+            Err(msg) => {
+                assert!(msg.contains("静音降级"), "降级回执必须显式说明: {msg}");
+                assert!(msg.contains("换包失败（测试）"), "降级回执必须带原因: {msg}");
+            }
+            Ok(_) => panic!("回滚失败绝不能回执成功"),
+        }
+        assert!(bridge.session.is_none(), "降级后必须没有会话");
+        assert!(bridge.init_error.is_some(), "降级后必须记录初始化错误");
+        // M4/H1：HUD 不得看到过期的"已连接"状态
+        assert!(
+            bridge.tracker_status.is_none(),
+            "降级后必须清空 tracker_status（否则 HUD 显示过期绿灯）"
+        );
+        assert!(
+            bridge.tracker_connected_at.is_none(),
+            "降级后必须清空 tracker_connected_at"
+        );
+        assert!(
+            bridge.tracker_error.is_some(),
+            "降级后必须给出 tracker_error 说明"
+        );
+        assert_eq!(
+            bridge.tracker_mode,
+            HeadTrackerMode::ExternalMouse,
+            "降级后会话内模式必须回退鼠标"
+        );
+        assert_eq!(
+            bridge.tracker_ui_mode,
+            HeadTrackerMode::Rp2040Serial,
+            "用户头追意图必须保留在 tracker_ui_mode，供 retry_audio_session 复用"
+        );
+        assert!(
+            !bridge.is_hardware_tracker_active(),
+            "降级后不得再报告硬件头追在线"
+        );
+
+        // M4：`--no-audio` 下重连必须明确拒绝，不得伪装成功
+        assert!(bridge.retry_audio_session().is_err());
     }
 }

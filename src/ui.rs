@@ -10,9 +10,18 @@ use bevy_egui::{egui, EguiContexts};
 use rart_spatial::{CalibrationStatus, PitchAxisCalibrationStatus, MAX_LIVE_SOURCES};
 
 use crate::audio::{AudioBridge, AudioInputSource, HeadTrackerMode};
+use crate::acoustic_elements::{
+    AbGroup, AcousticElementState, ElementKind,
+};
+use crate::baker_sidecar::{BakePreset, BakerSidecar};
 use crate::constraints::{constrain_rig_to_room, GameLayer};
 use crate::coords::bevy_to_rart_vec3;
 use crate::editor::{mirror_selected_partner, AssemblyEditorState, EditorGizmoMode};
+use crate::face_select::{
+    AcousticPreset, FaceGroupStat, FaceMaterial, FacePainterState, FaceSelectTool,
+    SurfaceNormalClass, BAND_HZ,
+};
+use crate::import::{write_obj_file, PreflightOverlay, RoomImportState, UnitScale, SourceUpAxis};
 use crate::player::PlayerState;
 use crate::project::RartProject;
 use crate::rigs::{
@@ -134,6 +143,11 @@ pub fn hud_ui_system(
     mut editor: ResMut<AssemblyEditorState>,
     spatial_query: SpatialQuery,
     mut audio: NonSendMut<AudioBridge>,
+    mut import_state: ResMut<RoomImportState>,
+    mut preflight: ResMut<PreflightOverlay>,
+    mut painter: ResMut<FacePainterState>,
+    mut elements: ResMut<AcousticElementState>,
+    mut baker: ResMut<BakerSidecar>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -352,6 +366,27 @@ pub fn hud_ui_system(
             );
             if let Some(err) = audio.init_error.clone() {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+                // M4：初始化失败 / 换包降级后允许手动重连（`--no-audio` 除外）
+                if audio.session.is_none() && !audio.no_audio {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if is_zh { "重连音频" } else { "Retry Audio" })
+                            .clicked()
+                        {
+                            // 失败原因会写进 `init_error` 并在下一帧显示
+                            let _ = audio.retry_audio_session();
+                        }
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "（设备恢复后可不重启重连）"
+                            } else {
+                                "(reconnect without restarting)"
+                            })
+                            .small()
+                            .weak(),
+                        );
+                    });
+                }
             } else if audio.session.is_some() {
                 let (
                     dev_name,
@@ -811,11 +846,29 @@ pub fn hud_ui_system(
                 &mut player,
                 &room.0,
                 &spatial_query,
+                &mut painter,
+                &mut elements,
                 is_zh,
             );
 
             ui.separator();
             draw_head_tracking_ui(ui, &mut audio, &player, is_zh);
+
+            // ── Phase 3C：房间导入与预检 / 面材质画师 / 声学构件 / 烘焙与 A/B 对比 ──
+            ui.separator();
+            draw_room_import_ui(
+                ui,
+                &mut import_state,
+                &mut preflight,
+                &mut painter,
+                is_zh,
+            );
+            ui.separator();
+            draw_face_painter_ui(ui, &mut painter, is_zh);
+            ui.separator();
+            draw_acoustic_elements_ui(ui, &mut elements, is_zh);
+            ui.separator();
+            draw_baker_ui(ui, &mut baker, &painter, &elements, is_zh);
 
             ui.separator();
             ui.label(
@@ -1546,6 +1599,8 @@ fn draw_assembly_editor_ui(
     player: &mut PlayerState,
     room: &crate::room_pack::LoadedRoom,
     spatial_query: &SpatialQuery,
+    painter: &mut FacePainterState,
+    elements: &mut AcousticElementState,
     is_zh: bool,
 ) {
     let hdr_title = if is_zh {
@@ -2100,7 +2155,13 @@ fn draw_assembly_editor_ui(
                 );
                 if ui.button(if is_zh { "保存" } else { "Save" }).clicked() {
                     let path = Path::new(editor.project_path.trim());
-                    let proj = audio.export_project(room, &player.pack.seats);
+                    // Phase 3C：逐面材质覆写 + 参数化声学构件一并写入 v1 工程文件
+                    let proj = audio.export_project_with_phase3(
+                        room,
+                        &player.pack.seats,
+                        &painter.overrides(),
+                        &elements.elements,
+                    );
                     match proj.save_to_file(path) {
                         Ok(()) => {
                             editor.project_status = Some(format!(
@@ -2109,16 +2170,21 @@ fn draw_assembly_editor_ui(
                                 path.display()
                             ));
                             editor.project_error = None;
+                            editor.project_warnings.clear();
                         }
                         Err(e) => {
                             editor.project_error = Some(e);
                             editor.project_status = None;
+                            editor.project_warnings.clear();
                         }
                     }
                 }
                 if ui.button(if is_zh { "加载" } else { "Load" }).clicked() {
                     let path = Path::new(editor.project_path.trim());
-                    match RartProject::load_from_file(path) {
+                    match RartProject::load_from_file(path).and_then(|proj| {
+                        crate::apply_project_materials_and_elements(&proj, painter, elements)?;
+                        Ok(proj)
+                    }) {
                         Ok(proj) => {
                             audio.apply_project(&proj, &mut player.pack.seats);
                             editor.selected_rig_idx = if audio.rigs.is_empty() {
@@ -2132,10 +2198,13 @@ fn draw_assembly_editor_ui(
                                 audio.rigs.len()
                             ));
                             editor.project_error = None;
+                            // M2-project：容错加载跳过的畸形条目必须显式告知用户
+                            editor.project_warnings = proj.load_warnings.clone();
                         }
                         Err(e) => {
                             editor.project_error = Some(e);
                             editor.project_status = None;
+                            editor.project_warnings.clear();
                         }
                     }
                 }
@@ -2143,9 +2212,1100 @@ fn draw_assembly_editor_ui(
             if let Some(ref st) = editor.project_status {
                 ui.colored_label(egui::Color32::from_rgb(134, 239, 172), st);
             }
+            for warning in &editor.project_warnings {
+                ui.colored_label(
+                    egui::Color32::from_rgb(251, 191, 36),
+                    format!("⚠ {warning}"),
+                );
+            }
             if let Some(ref err) = editor.project_error {
                 ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
             }
+        });
+}
+
+/// Phase 3C ①：房间导入（OBJ/MTL · glTF/GLB）、单位/轴向重标定、贴图校验与预检叠加。
+fn draw_room_import_ui(
+    ui: &mut egui::Ui,
+    import: &mut RoomImportState,
+    overlay: &mut PreflightOverlay,
+    painter: &mut FacePainterState,
+    is_zh: bool,
+) {
+    let title = if is_zh {
+        "① 房间导入与预检 (OBJ / glTF)"
+    } else {
+        "① Room Import & Preflight (OBJ / glTF)"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut import.path_input)
+                        .desired_width(196.0)
+                        .hint_text("rooms/my_room.obj | .glb | .gltf"),
+                );
+                if ui.button(if is_zh { "导入" } else { "Import" }).clicked() {
+                    let result = import.import(overlay);
+                    if result.is_ok() {
+                        if let Some(model) = import.imported.as_ref() {
+                            let stats = model.group_stats();
+                            let groups: Vec<FaceGroupStat> = model
+                                .groups
+                                .iter()
+                                .enumerate()
+                                .map(|(i, g)| FaceGroupStat {
+                                    name: g.name.clone(),
+                                    triangles: g.triangles.clone(),
+                                    area_m2: stats.get(i).map(|s| s.2).unwrap_or(0.0),
+                                })
+                                .collect();
+                            painter.load_mesh(
+                                model.positions.clone(),
+                                model.triangles_usize(),
+                                &model.tri_material_ids(),
+                                Some(model.preflight.clone()),
+                            );
+                            painter.set_groups(groups);
+                        }
+                    }
+                }
+            });
+            // 单位一键重标定（mm / cm / m）
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if is_zh { "单位:" } else { "Units:" });
+                for u in UnitScale::ALL {
+                    if ui
+                        .selectable_label(import.unit_scale == u, u.token())
+                        .on_hover_text(u.label(is_zh))
+                        .clicked()
+                    {
+                        import.unit_scale = u;
+                        import.retransform(overlay);
+                    }
+                }
+            });
+            // Y-up ↔ Z-up 实时切换
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if is_zh { "轴向:" } else { "Up axis:" });
+                for a in SourceUpAxis::ALL {
+                    if ui
+                        .selectable_label(import.source_up == a, a.label(is_zh))
+                        .clicked()
+                    {
+                        import.source_up = a;
+                        import.retransform(overlay);
+                    }
+                }
+            });
+            // 双网格配对（视觉 GLB + 声学 OBJ）
+            ui.checkbox(
+                &mut import.dual_mesh,
+                if is_zh {
+                    "双网格配对（视觉 glb + 声学 obj）"
+                } else {
+                    "Dual mesh (visual glb + acoustic obj)"
+                },
+            );
+            if import.dual_mesh {
+                ui.horizontal(|ui| {
+                    ui.label("GLB");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut import.visual_glb_input)
+                            .desired_width(180.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("OBJ");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut import.acoustic_obj_input)
+                            .desired_width(180.0),
+                    );
+                });
+            }
+            if let Some(err) = import.error.clone() {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
+            if let Some(status) = import.status.clone() {
+                ui.label(egui::RichText::new(status).small());
+            }
+            if let Some(model) = import.imported.as_ref() {
+                let rep = &model.preflight;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {} tris · {} mats",
+                        model
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model"),
+                        model.triangle_count(),
+                        model.materials.len()
+                    ))
+                    .small(),
+                );
+                ui.label(
+                    egui::RichText::new(rep.summary(is_zh)).small().color(
+                        if rep.is_watertight {
+                            egui::Color32::from_rgb(134, 239, 172)
+                        } else {
+                            egui::Color32::from_rgb(252, 211, 77)
+                        },
+                    ),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "bbox [{:.2}, {:.2}, {:.2}] → [{:.2}, {:.2}, {:.2}] m",
+                        rep.bbox_min[0],
+                        rep.bbox_min[1],
+                        rep.bbox_min[2],
+                        rep.bbox_max[0],
+                        rep.bbox_max[1],
+                        rep.bbox_max[2]
+                    ))
+                    .small(),
+                );
+                if let Some(w) = &rep.scale_warning {
+                    ui.colored_label(egui::Color32::from_rgb(252, 211, 77), w);
+                }
+                // 贴图校验结果
+                if !model.textures.is_empty() {
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!(
+                            "{} ({})",
+                            if is_zh { "PBR 贴图校验" } else { "PBR textures" },
+                            model.textures.len()
+                        ))
+                        .small(),
+                    )
+                    .id_salt(("p3c_textures", model.name.clone()))
+                    .show(ui, |ui| {
+                        for t in model.textures.iter().take(24) {
+                            let color = if t.decoded {
+                                egui::Color32::from_rgb(134, 239, 172)
+                            } else {
+                                egui::Color32::from_rgb(252, 211, 77)
+                            };
+                            ui.colored_label(
+                                color,
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    t.reference,
+                                    t.status_label(is_zh)
+                                ))
+                                .small(),
+                            );
+                        }
+                    });
+                }
+                // 材质清单（贴图缺失时展示程序化声学回退色）
+                if !model.materials.is_empty() {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "材质（■ = 渲染回退色）"
+                        } else {
+                            "Materials (■ = render fallback)"
+                        })
+                        .small()
+                        .strong(),
+                    );
+                    for m in model.materials.iter().take(10) {
+                        let tex_ok = m
+                            .base_color_texture
+                            .as_ref()
+                            .map(|t| {
+                                model
+                                    .textures
+                                    .iter()
+                                    .any(|r| &r.reference == t && r.decoded)
+                            })
+                            .unwrap_or(false);
+                        let c = m.render_color(tex_ok);
+                        let color = egui::Color32::from_rgb(
+                            (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+                            (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+                            (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+                        );
+                        ui.colored_label(
+                            color,
+                            egui::RichText::new(format!("■ {}", m.name)).small(),
+                        );
+                    }
+                }
+            }
+            // 预检叠加开关
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut overlay.visible,
+                    if is_zh { "3D 预检叠加" } else { "3D overlay" },
+                );
+                ui.checkbox(
+                    &mut overlay.show_open_edges,
+                    if is_zh { "红色泄漏缝" } else { "Red leaks" },
+                );
+                ui.checkbox(
+                    &mut overlay.show_non_manifold,
+                    if is_zh { "黄色非流形" } else { "Yellow non-manifold" },
+                );
+                ui.checkbox(
+                    &mut overlay.show_degenerate,
+                    if is_zh { "退化面" } else { "Degenerate" },
+                );
+            });
+            if let Some(rep) = overlay.report.as_ref() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} open · {} non-manifold · {} degenerate",
+                        rep.open_boundary_edges.len(),
+                        rep.non_manifold_edges.len(),
+                        rep.degenerate_triangles.len()
+                    ))
+                    .small(),
+                );
+            }
+        });
+}
+
+/// Phase 3C ②：五层面选择漏斗 + 6 段材质预设库 + 声学伪彩 QC + 撤销/重做。
+fn draw_face_painter_ui(ui: &mut egui::Ui, painter: &mut FacePainterState, is_zh: bool) {
+    let title = if is_zh {
+        "② 面材质画师（5 层选择漏斗）"
+    } else {
+        "② Face Material Painter (5-layer funnel)"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.checkbox(
+                &mut painter.enabled,
+                if is_zh {
+                    "启用选择（捕获鼠标，避免转向冲突）"
+                } else {
+                    "Enable selection (captures pointer)"
+                },
+            );
+            if painter.enabled {
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "L 连通分量 · C 圆形笔刷（滚轮半径）· B 框选 · Shift 累加 · Ctrl+Z/Y 撤销重做 · Esc 清空"
+                    } else {
+                        "L component · C brush (wheel radius) · B marquee · Shift add · Ctrl+Z/Y undo/redo · Esc clear"
+                    })
+                    .small()
+                    .color(egui::Color32::from_rgb(147, 197, 253)),
+                );
+            }
+            // 工具
+            ui.horizontal_wrapped(|ui| {
+                for tool in [
+                    FaceSelectTool::CoplanarFlood,
+                    FaceSelectTool::Component,
+                    FaceSelectTool::CircleBrush,
+                    FaceSelectTool::Marquee,
+                ] {
+                    if ui
+                        .selectable_label(painter.tool == tool, tool.label(is_zh))
+                        .clicked()
+                    {
+                        painter.tool = tool;
+                    }
+                }
+            });
+            // L2 参数
+            ui.add(
+                egui::Slider::new(&mut painter.dihedral_deg, 2.0..=35.0)
+                    .text(if is_zh { "L2 二面角阈值 (°)" } else { "L2 dihedral (°)" }),
+            )
+            .on_hover_text(if is_zh {
+                "共面洪泛沿共享边扩展的最大二面角（默认 10°）"
+            } else {
+                "Max dihedral angle for coplanar flood (default 10°)"
+            });
+            ui.checkbox(
+                &mut painter.same_material_only,
+                if is_zh {
+                    "L2 限制同一视觉材质"
+                } else {
+                    "L2 same visual material only"
+                },
+            );
+            // L4 参数
+            ui.add(
+                egui::Slider::new(&mut painter.brush_radius_px, 6.0..=420.0)
+                    .text(if is_zh { "L4 笔刷半径 (px)" } else { "L4 brush radius (px)" }),
+            );
+            ui.checkbox(
+                &mut painter.front_occlusion,
+                if is_zh {
+                    "L4 前向遮挡剔除（仅可见面）"
+                } else {
+                    "L4 front-occlusion only"
+                },
+            );
+            // L1 材质/分组列表
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "L1 材质 / 分组（点击整组选中）"
+                } else {
+                    "L1 Materials / Groups (click to select)"
+                })
+                .strong()
+                .small(),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("p3c_face_groups")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    if painter.groups.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "(无分组信息)"
+                            } else {
+                                "(no group info)"
+                            })
+                            .small(),
+                        );
+                    }
+                    for idx in 0..painter.groups.len() {
+                        let (name, n, area) = {
+                            let g = &painter.groups[idx];
+                            (g.name.clone(), g.triangles.len(), g.area_m2)
+                        };
+                        if ui
+                            .small_button(format!("{name} · {n} tris · {area:.2} m²"))
+                            .clicked()
+                        {
+                            painter.select_group(idx);
+                        }
+                    }
+                });
+            // 6 段材料预设库
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "6 段声学材料预设"
+                } else {
+                    "6-band acoustic presets"
+                })
+                .strong()
+                .small(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for preset in AcousticPreset::ALL {
+                    let m = FaceMaterial::from_preset(preset);
+                    let label = format!("{} α₁ₖ {:.2}", preset.label(is_zh), m.alpha_1k());
+                    if ui
+                        .selectable_label(painter.brush_material.name == m.name, label)
+                        .clicked()
+                    {
+                        painter.active_preset = preset;
+                        painter.brush_material = m;
+                    }
+                }
+            });
+            // 6 段细调滑块
+            egui::CollapsingHeader::new(
+                egui::RichText::new(if is_zh {
+                    "6 段 α / s 细调"
+                } else {
+                    "6-band α / s fine-tune"
+                })
+                .small(),
+            )
+            .id_salt("p3c_fine_tune")
+            .show(ui, |ui| {
+                for i in 0..6 {
+                    ui.add(
+                        egui::Slider::new(&mut painter.brush_material.alpha[i], 0.0..=1.0)
+                            .text(format!("{} Hz α", BAND_HZ[i] as u32)),
+                    );
+                }
+                for i in 0..6 {
+                    ui.add(
+                        egui::Slider::new(&mut painter.brush_material.scattering[i], 0.0..=1.0)
+                            .text(format!("{} Hz s", BAND_HZ[i] as u32)),
+                    );
+                }
+                if ui.button(if is_zh { "重置为预设值" } else { "Reset to preset" }).clicked() {
+                    painter.brush_material =
+                        FaceMaterial::from_preset(painter.active_preset);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if is_zh { "赋给选区" } else { "Assign to selection" })
+                    .clicked()
+                {
+                    painter.assign_to_selection();
+                }
+                if ui.button("Undo ⟲").clicked() {
+                    painter.undo();
+                }
+                if ui.button("Redo ⟳").clicked() {
+                    painter.redo();
+                }
+            });
+            // L5 智能筛选
+            ui.label(
+                egui::RichText::new(if is_zh {
+                    "L5 智能筛选"
+                } else {
+                    "L5 Smart filters"
+                })
+                .strong()
+                .small(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if is_zh { "未分配" } else { "Unassigned" })
+                    .clicked()
+                {
+                    painter.select_unassigned();
+                }
+                for class in SurfaceNormalClass::ALL {
+                    if ui.button(class.label(is_zh)).clicked() {
+                        painter.select_class(class);
+                    }
+                }
+                if ui
+                    .button(if is_zh {
+                        "微小面继承邻居"
+                    } else {
+                        "Inherit tiny faces"
+                    })
+                    .clicked()
+                {
+                    painter.inherit_tiny();
+                }
+            });
+            ui.add(
+                egui::Slider::new(&mut painter.tiny_area_m2, 0.0005..=0.5)
+                    .logarithmic(true)
+                    .text(if is_zh { "微小面阈值 (m²)" } else { "Tiny-face threshold (m²)" }),
+            );
+            ui.checkbox(
+                &mut painter.qc_view,
+                if is_zh {
+                    "声学伪彩 QC 视图（1 kHz α 蓝→橙 · 洋红=未分配）"
+                } else {
+                    "Acoustic false-colour QC (1 kHz α blue→orange · magenta=unassigned)"
+                },
+            );
+            if let Some(status) = painter.status.clone() {
+                ui.label(egui::RichText::new(status).small());
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {} · {:.2} m² · {:.3} ms · {}",
+                    if is_zh { "选区" } else { "Selection" },
+                    painter.selection.len(),
+                    painter.selection_area_m2(),
+                    painter.last_op_ms,
+                    painter.topology.summary(is_zh)
+                ))
+                .small()
+                .color(egui::Color32::from_rgb(147, 197, 253)),
+            );
+            // 选区赋值后的 6 段等效吸声量（赛宾 m²）
+            let sab = painter
+                .brush_material
+                .absorption_sabins(painter.selection_area_m2());
+            ui.label(
+                egui::RichText::new(format!(
+                    "Σα·S = {:.2} / {:.2} / {:.2} / {:.2} / {:.2} / {:.2} m²",
+                    sab[0], sab[1], sab[2], sab[3], sab[4], sab[5]
+                ))
+                .small()
+                .color(egui::Color32::from_rgb(134, 239, 172)),
+            );
+            // 已保存的逐面材质覆写统计
+            let ov = painter.overrides();
+            let ov_area: f64 = ov.iter().map(|o| o.area_m2(&painter.topology)).sum();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {} / {:.2} m²",
+                    if is_zh {
+                        "已赋材质面"
+                    } else {
+                        "Painted faces"
+                    },
+                    ov.iter().map(|o| o.triangles.len()).sum::<usize>(),
+                    ov_area
+                ))
+                .small(),
+            );
+        });
+}
+
+/// Phase 3C ③：参数化声学构件（吸声体 / 挡板）放置、编辑与 JSON 导出。
+fn draw_acoustic_elements_ui(
+    ui: &mut egui::Ui,
+    elements: &mut AcousticElementState,
+    is_zh: bool,
+) {
+    let title = if is_zh {
+        "③ 声学构件（吸声体 / 挡板）"
+    } else {
+        "③ Acoustic Elements (Absorber / Baffle)"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+        .default_open(false)
+        .show(ui, |ui| {
+            // 类型
+            ui.horizontal_wrapped(|ui| {
+                let before = elements.spawn_kind;
+                for kind in ElementKind::ALL {
+                    ui.selectable_value(&mut elements.spawn_kind, kind, kind.label(is_zh));
+                }
+                if elements.spawn_kind != before {
+                    elements.spawn_mount = elements.spawn_kind.allowed_mounts()[0];
+                }
+            });
+            // 安装方式（随类型约束）
+            ui.horizontal_wrapped(|ui| {
+                for mount in elements.spawn_kind.allowed_mounts().iter().copied() {
+                    ui.selectable_value(&mut elements.spawn_mount, mount, mount.label(is_zh));
+                }
+            });
+            // 材质预设
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if is_zh { "材料:" } else { "Material:" });
+                for preset in AcousticPreset::ALL {
+                    ui.selectable_value(
+                        &mut elements.spawn_preset,
+                        preset,
+                        preset.label(is_zh),
+                    );
+                }
+            });
+            if ui
+                .button(if elements.armed {
+                    if is_zh { "取消放置" } else { "Cancel placement" }
+                } else if is_zh {
+                    "放置（点击房间表面）"
+                } else {
+                    "Place (click room surface)"
+                })
+                .clicked()
+            {
+                elements.armed = !elements.armed;
+                elements.error = None;
+            }
+            ui.checkbox(
+                &mut elements.show_wires,
+                if is_zh { "显示吊挂钢丝" } else { "Show suspension wires" },
+            );
+            // 已有构件列表
+            egui::ScrollArea::vertical()
+                .id_salt("p3c_elements")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    for idx in 0..elements.elements.len() {
+                        let label = {
+                            let el = &elements.elements[idx];
+                            format!(
+                                "{} · {} / {} · {:.2}×{:.2}×{:.2} m · {}",
+                                el.id,
+                                el.kind.label(is_zh),
+                                el.mount.id(),
+                                el.width_m,
+                                el.height_m,
+                                el.thickness_m,
+                                el.ab_group.id()
+                            )
+                        };
+                        if ui
+                            .selectable_label(elements.selected == Some(idx), label)
+                            .clicked()
+                        {
+                            elements.selected = Some(idx);
+                            // M10：选中态会改变 3D 高亮材质 → 必须重建可视化
+                            elements.revision += 1;
+                        }
+                    }
+                });
+            // 选中构件参数编辑
+            if let Some(idx) = elements.selected {
+                if idx < elements.elements.len() {
+                    let el = &mut elements.elements[idx];
+                    let change = ui
+                        .add(egui::Slider::new(&mut el.width_m, 0.10..=6.0).text("W (m)"))
+                        .changed()
+                        | ui.add(egui::Slider::new(&mut el.height_m, 0.10..=4.0).text("H (m)"))
+                            .changed()
+                        | ui.add(
+                            egui::Slider::new(&mut el.thickness_m, 0.02..=0.60).text("T (m)"),
+                        )
+                        .changed()
+                        | ui.add(
+                            egui::Slider::new(&mut el.air_gap_m, 0.0..=0.30)
+                                .text(if is_zh { "空气层 (m)" } else { "Air gap (m)" }),
+                        )
+                        .changed();
+                    if change {
+                        el.clamp_params();
+                        elements.revision += 1;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(&mut el.enabled, if is_zh { "启用" } else { "Enabled" })
+                            .changed()
+                        {
+                            // M10：启用态改变可视材质（淡出/实心）→ 重建
+                            elements.revision += 1;
+                        }
+                        for g in AbGroup::ALL {
+                            if ui
+                                .selectable_value(&mut el.ab_group, g, g.label(is_zh))
+                                .changed()
+                            {
+                                // M10：A/B 分组只是标签，但仍刷新以保持状态文字即时一致
+                                elements.revision += 1;
+                            }
+                        }
+                    });
+                    // 水密性与 2 mm 背衬间隙自检（导出 baker 前的最后一道关）
+                    let rep = el.preflight();
+                    let gap = el.wall_clearance_m();
+                    let mats = el.face_materials();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "front/back/side = {} / {} / {}",
+                            mats[0].1.name, mats[1].1.name, mats[2].1.name
+                        ))
+                        .small(),
+                    );
+                    let ok_color = if rep.is_watertight {
+                        egui::Color32::from_rgb(134, 239, 172)
+                    } else {
+                        egui::Color32::from_rgb(248, 113, 113)
+                    };
+                    ui.colored_label(
+                        ok_color,
+                        egui::RichText::new(format!(
+                            "{}: {} · {} tri · gap {:.1} mm · open {} / non-manifold {} / degenerate {}",
+                            if is_zh { "水密自检" } else { "Watertight" },
+                            if rep.is_watertight {
+                                if is_zh { "通过" } else { "PASS" }
+                            } else if is_zh {
+                                "失败"
+                            } else {
+                                "FAIL"
+                            },
+                            rep.num_triangles,
+                            gap * 1000.0,
+                            rep.open_boundary_edges.len(),
+                            rep.non_manifold_edges.len(),
+                            rep.degenerate_triangles.len()
+                        ))
+                        .small(),
+                    );
+                    if let Some(err) = elements.error.clone() {
+                        ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button(if is_zh { "复制" } else { "Duplicate" }).clicked() {
+                    elements.duplicate_selected();
+                }
+                if ui.button(if is_zh { "删除" } else { "Delete" }).clicked() {
+                    elements.remove_selected();
+                }
+            });
+            if let Some(status) = elements.status.clone() {
+                ui.label(egui::RichText::new(status).small());
+            }
+            ui.label(
+                egui::RichText::new(elements.summary(is_zh))
+                    .small()
+                    .color(egui::Color32::from_rgb(147, 197, 253)),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "A: {} · B: {} · A+B: {}",
+                    elements.active_elements(AbGroup::A).len(),
+                    elements.active_elements(AbGroup::B).len(),
+                    elements.active_elements(AbGroup::Both).len()
+                ))
+                .small(),
+            );
+            let abs = elements.total_absorption_by_band();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Σ α·S (m²): {:.2} / {:.2} / {:.2} / {:.2} / {:.2} / {:.2}",
+                    abs[0], abs[1], abs[2], abs[3], abs[4], abs[5]
+                ))
+                .small(),
+            );
+        });
+}
+
+/// Phase 3C ④：`rart-baker` 侧车烘焙、实时进度、取消、A/B 快照对比与热重载。
+fn draw_baker_ui(
+    ui: &mut egui::Ui,
+    baker: &mut BakerSidecar,
+    painter: &FacePainterState,
+    elements: &AcousticElementState,
+    is_zh: bool,
+) {
+    let title = if is_zh {
+        "④ 烘焙与 A/B 对比（rart-baker）"
+    } else {
+        "④ Bake & A/B Compare (rart-baker)"
+    };
+    egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+        .default_open(false)
+        .show(ui, |ui| {
+            match baker.binary.clone() {
+                Some(p) => {
+                    ui.label(
+                        egui::RichText::new(format!("rart-baker: {}", p.display())).small(),
+                    );
+                }
+                None => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(252, 211, 77),
+                        if is_zh {
+                            "未找到 rart-baker（设置 RART_BAKER 或先构建 rart-baker）"
+                        } else {
+                            "rart-baker not found (set RART_BAKER or build rart-baker)"
+                        },
+                    );
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                for p in BakePreset::ALL {
+                    ui.selectable_value(&mut baker.preset, p, p.label(is_zh));
+                }
+                ui.checkbox(&mut baker.fem, "--fem");
+            });
+            ui.horizontal(|ui| {
+                ui.label(if is_zh { "输出目录" } else { "Out dir" });
+                ui.add(egui::TextEdit::singleline(&mut baker.out_dir).desired_width(150.0));
+            });
+            let mode_id = ui.make_persistent_id("bake_from_editor");
+            let mut from_editor = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(mode_id, || true));
+            if ui.checkbox(&mut from_editor, if is_zh {
+                "烘焙当前编辑内容（自动导出独立副本，取消勾选使用下方文件）"
+            } else {
+                "Bake a fresh editor snapshot (uncheck to use files below)"
+            }).changed() {
+                ui.data_mut(|d| d.insert_temp(mode_id, from_editor));
+            }
+            ui.horizontal(|ui| {
+                ui.label(if is_zh { "房间 OBJ" } else { "Room OBJ" });
+                ui.add(egui::TextEdit::singleline(&mut baker.mesh_obj_path).desired_width(150.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label(if is_zh { "材料 CSV" } else { "Materials CSV" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut baker.materials_csv_path).desired_width(150.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(if is_zh { "构件 JSON" } else { "Elements" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut baker.extra_elements_path).desired_width(150.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(if is_zh { "面材质 JSON" } else { "Face mats" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut baker.face_materials_path).desired_width(150.0),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if is_zh { "导出房间 OBJ" } else { "Export room OBJ" })
+                    .clicked()
+                {
+                    let groups: Vec<(String, Vec<u32>)> = painter
+                        .groups
+                        .iter()
+                        .map(|g| (g.name.clone(), g.triangles.clone()))
+                        .collect();
+                    let path = std::path::Path::new(baker.mesh_obj_path.trim());
+                    match write_obj_file(
+                        path,
+                        "rart_room",
+                        &painter.vertices,
+                        &painter.triangles,
+                        &groups,
+                    ) {
+                        Ok(()) => {
+                            baker.status = Some(format!(
+                                "{}: {} ({} tris)",
+                                if is_zh { "已导出 OBJ" } else { "Exported OBJ" },
+                                path.display(),
+                                painter.triangles.len()
+                            ));
+                            baker.error = None;
+                        }
+                        Err(e) => baker.error = Some(e),
+                    }
+                }
+                if ui
+                    .button(if is_zh { "导出构件" } else { "Export elements" })
+                    .clicked()
+                {
+                    let path = std::path::Path::new(baker.extra_elements_path.trim());
+                    // M3-ar：与 face_materials.json 一致，绑定当前 OBJ 的内容指纹
+                    let obj_hash = crate::import::canonical_obj_hash(painter);
+                    match elements.export_json_with_fingerprint(path, Some(&obj_hash)) {
+                        Ok(()) => {
+                            baker.status = Some(format!(
+                                "{}: {} ({} 个构件)",
+                                if is_zh { "已导出构件" } else { "Exported elements" },
+                                path.display(),
+                                elements.elements.len()
+                            ));
+                            baker.error = None;
+                        }
+                        Err(e) => baker.error = Some(e),
+                    }
+                }
+                if ui
+                    .button(if is_zh { "导出面材质" } else { "Export face mats" })
+                    .clicked()
+                {
+                    let path = std::path::Path::new(baker.face_materials_path.trim());
+                    match crate::import::write_bound_face_materials(&painter, path) {
+                        Ok(()) => {
+                            baker.status = Some(format!(
+                                "{}: {} ({} 组)",
+                                if is_zh { "已导出面材质" } else { "Exported face materials" },
+                                path.display(),
+                                painter.overrides().len()
+                            ));
+                            baker.error = None;
+                        }
+                        Err(e) => baker.error = Some(e),
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if !baker.is_running() {
+                    if ui
+                        .button(if is_zh { "开始烘焙" } else { "Start bake" })
+                        .clicked()
+                    {
+                        let mut req = baker.request_from_fields();
+                        let result = (|| -> Result<(), String> {
+                            let inputs = req.out_bundle.with_extension("inputs");
+                            if let Some(parent) = inputs.parent().filter(|p| !p.as_os_str().is_empty()) {
+                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                            }
+                            // Reserve a new input directory even if an earlier export failed.
+                            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default().as_nanos();
+                            let inputs = inputs.with_extension(format!("{stamp}.inputs"));
+                            std::fs::create_dir(&inputs).map_err(|e| e.to_string())?;
+                            let copy = |src: &std::path::Path, name: &str| {
+                                let target = inputs.join(name);
+                                std::fs::copy(src, &target).map_err(|e| format!("{}: {e}", src.display()))?;
+                                Ok::<_, String>(target)
+                            };
+                            if from_editor {
+                                let files = crate::closed_loop::export_inputs(&inputs, painter, elements)?;
+                                req.mesh_obj = files.mesh_obj;
+                                req.extra_elements = files.elements;
+                                req.face_materials = Some(files.face_materials);
+                            } else {
+                                req.mesh_obj = copy(&req.mesh_obj, "room.obj")?;
+                                req.extra_elements = req.extra_elements.as_deref().map(|p| copy(p, "acoustic_elements.json")).transpose()?;
+                                req.face_materials = req.face_materials.as_deref().map(|p| copy(p, "face_materials.json")).transpose()?;
+                            }
+                            req.materials_csv = req.materials_csv.as_deref().map(|p| copy(p, "materials.csv")).transpose()?;
+                            baker.start(req)
+                        })();
+                        if let Err(e) = result { baker.error = Some(e); }
+                    }
+                } else if ui
+                    .button(if is_zh { "取消烘焙" } else { "Cancel bake" })
+                    .clicked()
+                {
+                    baker.cancel();
+                }
+            });
+            ui.add(
+                egui::ProgressBar::new((baker.progress.pct / 100.0).clamp(0.0, 1.0))
+                    .text(baker.progress.label(is_zh)),
+            );
+            if !baker.progress.detail.is_empty() {
+                ui.label(egui::RichText::new(&baker.progress.detail).small());
+            }
+            if let Some(err) = baker.error.clone() {
+                ui.colored_label(egui::Color32::from_rgb(248, 113, 113), err);
+            }
+            if let Some(status) = baker.status.clone() {
+                ui.label(egui::RichText::new(status).small());
+            }
+            // A/B 快照与 6 段对比表
+            if !baker.snapshots.is_empty() {
+                let mut pending_select: Option<usize> = None;
+                let mut pending_audition: Option<usize> = None;
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "烘焙快照（A/B）"
+                    } else {
+                        "Bake snapshots (A/B)"
+                    })
+                    .strong()
+                    .small(),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("p3c_snapshots")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        // 交互结果延迟到循环外执行（避免与 `baker.snapshots` 的借用冲突）
+                        for (i, snap) in baker.snapshots.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let active = baker.active_audition == Some(i);
+                                let head = if active {
+                                    if is_zh { "▶ " } else { "▶ " }
+                                } else {
+                                    ""
+                                };
+                                if ui
+                                    .selectable_label(
+                                        baker.compare_b == Some(i),
+                                        format!(
+                                            "{head}{} [{}] · {} tris · {} patches · {} ms · {} s ago",
+                                            snap.summary(is_zh),
+                                            i,
+                                            snap.tri_count,
+                                            snap.num_patches,
+                                            snap.elapsed_ms,
+                                            snap.created_at.elapsed().as_secs()
+                                        ),
+                                    )
+                                    .on_hover_text(snap.bundle_path.display().to_string())
+                                    .clicked()
+                                {
+                                    pending_select = Some(i);
+                                }
+                                if let Some(g) = &snap.geometry_evidence {
+                                    let label = if is_zh { "几何探针" } else { "Geometry probe" };
+                                    ui.label(format!("{label} · {} · {:.1}% · {}",
+                                        g["verdict"].as_str().unwrap_or("?"),
+                                        g["coverage_pct"].as_f64().unwrap_or_default(),
+                                        snap.escaped_rays))
+                                        .on_hover_text(g.to_string());
+                                }
+                                if snap.t60_gate_ok != Some(true) {
+                                    let msg = match snap.t60_gate_ok {
+                                        Some(false) => if is_zh { "质量告警" } else { "Quality warning" },
+                                        _ => if is_zh { "质量未知" } else { "Quality unknown" },
+                                    };
+                                    let deviation = snap.worst_t60_err_pct
+                                        .map(|v| format!(" {v:.2}%")).unwrap_or_default();
+                                    ui.colored_label(egui::Color32::YELLOW, format!("{msg}{deviation}"));
+                                }
+                                // 真实切换房间声学（而非仅比较曲线）
+                                if ui
+                                    .small_button(if is_zh { "试听" } else { "Audition" })
+                                    .on_hover_text(if is_zh {
+                                        "把该快照的 .sabundle 热加载进实时音频（淡出、换包、淡入）"
+                                    } else {
+                                        "Hot-load this snapshot's .sabundle into live audio"
+                                    })
+                                    .clicked()
+                                {
+                                    pending_audition = Some(i);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = pending_select {
+                    baker.compare_a = baker.compare_b;
+                    baker.compare_b = Some(i);
+                }
+                if let Some(i) = pending_audition {
+                    if let Err(e) = baker.request_audition(i) {
+                        baker.error = Some(e);
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(if is_zh {
+                            "切换 A/B 试听"
+                        } else {
+                            "Switch A/B Audio"
+                        })
+                        .clicked()
+                    {
+                        if let Err(e) = baker.switch_ab_audio() {
+                            baker.error = Some(e);
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(match baker.active_audition {
+                            Some(i) => format!(
+                                "{}: #{}",
+                                if is_zh { "当前试听" } else { "Auditioning" },
+                                i
+                            ),
+                            None => if is_zh {
+                                "当前试听: 未加载快照".to_string()
+                            } else {
+                                "Auditioning: none".to_string()
+                            },
+                        })
+                        .small(),
+                    );
+                });
+                if let Some(cmp) = baker.comparison() {
+                    egui::Grid::new("p3c_ab_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(if is_zh { "频段" } else { "Band" });
+                            ui.label("T20 A (s)");
+                            ui.label("T20 B (s)");
+                            ui.label("Δ (B−A)");
+                            ui.end_row();
+                            for d in &cmp.t20 {
+                                ui.label(format!("{} Hz", d.band_hz as u32));
+                                let fmt = |v: f64| {
+                                    if v.is_finite() {
+                                        format!("{v:.2}")
+                                    } else {
+                                        "—".to_string()
+                                    }
+                                };
+                                ui.label(fmt(d.a));
+                                ui.label(fmt(d.b));
+                                let color = if !d.is_finite() {
+                                    egui::Color32::GRAY
+                                } else if d.delta < -0.01 {
+                                    egui::Color32::from_rgb(134, 239, 172)
+                                } else if d.delta > 0.01 {
+                                    egui::Color32::from_rgb(248, 113, 113)
+                                } else {
+                                    egui::Color32::GRAY
+                                };
+                                ui.colored_label(color, d.delta_label());
+                                ui.end_row();
+                            }
+                            ui.label(if is_zh { "中高频均值" } else { "Mid/high avg" });
+                            ui.label("");
+                            ui.label("");
+                            let mh = cmp.mid_high_t20_delta();
+                            ui.label(if mh.is_finite() {
+                                format!("{mh:+.2}")
+                            } else {
+                                "—".to_string()
+                            });
+                            ui.end_row();
+                        });
+                }
+            }
+            ui.label(
+                egui::RichText::new(if from_editor { "rart-baker build <editor snapshot>".to_string() } else { baker.command_line_preview() })
+                    .small()
+                    .color(egui::Color32::from_rgb(147, 197, 253)),
+            );
         });
 }
 

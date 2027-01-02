@@ -142,6 +142,17 @@ impl PlayerState {
     pub fn local_eye_y(&self, eye_height_m: f32) -> f32 {
         eye_height_m - CAPSULE_HALF_HEIGHT
     }
+
+    /// 用新的房间三角网格重建 `floor_grid`（导入新房间 / `.sabundle` 热重载后调用）。
+    ///
+    /// `vertices` 为 **Bevy** 空间展平的 `[x, y, z]`，`triangles` 为 `u32` 展平三角形索引。
+    pub fn rebuild_floor_grid(&mut self, vertices: &[f32], triangles: &[u32]) {
+        if vertices.len() >= 9 && triangles.len() >= 3 {
+            self.floor_grid = Some(FloorWalkGrid::from_raw_mesh(vertices, triangles));
+        } else {
+            self.floor_grid = None;
+        }
+    }
 }
 
 /// 生成玩家胶囊体、头部节点与 Mono / SBS 3D 双目相机树。
@@ -359,6 +370,8 @@ pub fn player_look_system(
     mut contexts: EguiContexts,
     mut state: ResMut<PlayerState>,
     editor: Res<AssemblyEditorState>,
+    painter: Res<crate::face_select::FacePainterState>,
+    elements: Res<crate::acoustic_elements::AcousticElementState>,
     audio: NonSend<AudioBridge>,
     mut q_cam: Query<&mut Transform, With<PlayerCamera>>,
 ) {
@@ -387,8 +400,9 @@ pub fn player_look_system(
     }
     state.was_hw_tracker_live = hw_live;
 
-    if editor.enabled {
-        // 装配模式：左键留给 3D Gizmo 与拾取，仅右键在 3D 视口内拖拽旋转镜头
+    if editor.enabled || painter.enabled || elements.armed {
+        // 装配模式 / 面材质画师模式 / 声学构件放置武装态：左键留给 3D Gizmo、拾取、面选择与构件放置，
+        // 仅右键在 3D 视口内拖拽旋转镜头 —— 保证「放置构件」的点击绝不会顺带甩动相机
         let rmb_pressed = mouse_btn.pressed(MouseButton::Right);
         let rmb_just_pressed = mouse_btn.just_pressed(MouseButton::Right);
         if rmb_just_pressed && !pointer_over_hud && !editor.gizmo_pointer_captured {

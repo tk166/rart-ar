@@ -107,6 +107,8 @@ pub struct AssemblyEditorState {
     pub project_path: String,
     pub project_status: Option<String>,
     pub project_error: Option<String>,
+    /// M2-project：加载工程时被容错加载器跳过的畸形条目告警（HUD 必须显示，不得静默丢弃）。
+    pub project_warnings: Vec<String>,
     pub gizmo: TgGizmo,
 }
 
@@ -128,6 +130,7 @@ impl Default for AssemblyEditorState {
             project_path: "rart_project.json".into(),
             project_status: None,
             project_error: None,
+            project_warnings: Vec::new(),
             gizmo: TgGizmo::default(),
         }
     }
