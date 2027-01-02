@@ -2487,7 +2487,18 @@ pub fn preflight_from_bundle(bundle: &rart_core::bundle::Bundle) -> (MeshPreflig
 }
 
 /// 绘制 3D 预检叠加：开放边界边 = **亮红**，非流形边 = **黄色**，退化三角形 = 黄色小圆。
-pub fn draw_preflight_overlay_system(mut gizmos: Gizmos, overlay: Res<PreflightOverlay>) {
+pub fn draw_preflight_overlay_system(
+    mut gizmos: Gizmos,
+    overlay: Res<PreflightOverlay>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
+) {
+    // [H3] Baker 空白工作区绝不绘制启动包残留的预检红黄线
+    if active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty)
+    {
+        return;
+    }
     if !overlay.visible {
         return;
     }
@@ -2704,6 +2715,7 @@ pub fn sync_imported_room_scene_system(
         ),
     >,
     lights: Query<Entity, With<crate::lighting::RoomShellLight>>,
+    mut elem_vis: Query<&mut Visibility, With<crate::acoustic_elements::AcousticElementVisual>>,
 ) {
     if import.revision == 0 || import.imported.is_none() {
         return;
@@ -2711,8 +2723,8 @@ pub fn sync_imported_room_scene_system(
     if active_world.source == crate::ActiveSceneSource::BakerImported(import.revision) {
         return;
     }
-    let switching_from_renderer =
-        matches!(active_world.source, crate::ActiveSceneSource::RendererBundle(_));
+    let switching_from_non_imported =
+        !matches!(active_world.source, crate::ActiveSceneSource::BakerImported(_));
     let fresh_room = import.new_room_revision == import.revision;
     rebuild_imported_room_scene(
         &mut commands,
@@ -2726,8 +2738,11 @@ pub fn sync_imported_room_scene_system(
         lights.iter(),
         &mut q_body,
         &mut q_cam,
-        fresh_room || switching_from_renderer,
+        fresh_room || switching_from_non_imported,
     );
+    for mut v in &mut elem_vis {
+        *v = Visibility::Inherited;
+    }
     active_world.source = crate::ActiveSceneSource::BakerImported(import.revision);
 }
 
@@ -2937,7 +2952,10 @@ pub fn rebuild_imported_room_scene(
         for (entity, mut tf, mut vel) in q_body.iter_mut() {
             tf.translation = body_pos;
             *vel = LinearVelocity::ZERO;
-            commands.entity(entity).insert(RigidBody::Dynamic);
+            // Baker 始终保持创造模式自由飞行（无重力、无物理碰撞阻塞）
+            commands
+                .entity(entity)
+                .insert((RigidBody::Kinematic, GravityScale(0.0)));
         }
         for mut cam_tf in q_cam.iter_mut() {
             cam_tf.translation.y = cam_local_y;

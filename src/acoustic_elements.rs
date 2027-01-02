@@ -1010,12 +1010,26 @@ pub fn element_mesh_data(el: &AcousticElement) -> (Vec<[f32; 3]>, Vec<[f32; 3]>,
 pub fn sync_acoustic_elements_system(
     mut commands: Commands,
     state: ResMut<AcousticElementState>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut gizmos: Gizmos,
     existing: Query<Entity, With<AcousticElementVisual>>,
     mut seen_revision: Local<u64>,
 ) {
+    // [H3] Baker 空白工作区（未导入模型）：彻底抑制构件道具与吊挂钢丝 gizmo
+    if active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty)
+    {
+        if !existing.is_empty() {
+            for e in &existing {
+                commands.entity(e).despawn();
+            }
+        }
+        *seen_revision = 0;
+        return;
+    }
     if *seen_revision == state.revision {
         // 几何未变：只补画悬挂钢丝（每帧轻量 gizmo）
         if state.show_wires {
@@ -1090,9 +1104,11 @@ fn draw_wires(gizmos: &mut Gizmos, el: &AcousticElement) {
 }
 
 /// 构件放置输入系统：`armed` 时左键点击房间表面 → 吸附并新增构件。
+#[allow(clippy::too_many_arguments)]
 pub fn acoustic_element_placement_system(
     mouse: Res<ButtonInput<MouseButton>>,
     mut contexts: bevy_egui::EguiContexts,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     spatial_query: SpatialQuery,
@@ -1101,13 +1117,24 @@ pub fn acoustic_element_placement_system(
     // 而实际已经不再监听左键 —— 用户会以为下一个左键还能继续放。
     mut hud: ResMut<crate::ui::HudState>,
 ) {
+    // [H3] 未导入模型前绝不响应构件放置
+    if active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty)
+    {
+        return;
+    }
     if !state.armed || !mouse.just_pressed(MouseButton::Left) {
         return;
     }
     // 指针悬停在 HUD 上（例如刚点完「放置」按钮）：本次点击不得穿透到 3D 场景
     let hud_over = contexts
         .ctx_mut()
-        .map(|c| crate::editor::is_pointer_over_hud_layer(c))
+        .map(|c| {
+            c.is_pointer_over_egui()
+                || c.egui_wants_pointer_input()
+                || crate::editor::is_pointer_over_hud_layer(c)
+        })
         .unwrap_or(false);
     if hud_over {
         return;

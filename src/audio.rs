@@ -306,6 +306,22 @@ struct StartupRoomRigsSnapshot {
     layout_mode: SpeakerLayoutMode,
 }
 
+/// 在 Baker 未烘焙导入模型中临时适配音箱预览前保存的 Renderer 完整扬声器状态，
+/// 未烘焙直接返回 Renderer 时无损恢复，绝不污染原确认房间的音箱布局。
+#[derive(Clone)]
+struct BakerPreviewRigsSnapshot {
+    rigs: Vec<SpeakerRigNode>,
+    custom_rigs_active: bool,
+    channel_routes: [Option<u8>; MAX_LIVE_SOURCES],
+    last_sub_delay_ms: f64,
+    stereo_spacing_m: f32,
+    toe_in_deg: f32,
+    layout_mode: SpeakerLayoutMode,
+    stage_anchor_rart: [f64; 3],
+    mp1_target_rart: [f64; 3],
+    mp1_floor_z_rart: f64,
+}
+
 /// 舞台专业线阵列默认摆位与吊装高度范围（当前默认高度 3.25 m 即为最低吊装高度）。
 pub const LINE_ARRAY_DEFAULT_SPACING_M: f32 = 13.5;
 pub const LINE_ARRAY_DEFAULT_TOE_IN_DEG: f32 = 6.0;
@@ -466,6 +482,7 @@ pub struct AudioBridge {
     startup_stereo_spacing_m: f32,
     startup_toe_in_deg: f32,
     startup_rigs_snapshot: Option<StartupRoomRigsSnapshot>,
+    baker_preview_saved_rigs: Option<BakerPreviewRigsSnapshot>,
     eye_height_seated_m: f64,
     base_gain_db: f64,
     base_tracks_channels: Vec<TrackAudio>,
@@ -839,6 +856,7 @@ impl AudioBridge {
             startup_stereo_spacing_m: stereo_spacing_m,
             startup_toe_in_deg: toe_in_deg,
             startup_rigs_snapshot: None,
+            baker_preview_saved_rigs: None,
             eye_height_seated_m: room.pack.eye_height_seated_m,
             base_gain_db,
             base_tracks_channels,
@@ -1467,6 +1485,120 @@ impl AudioBridge {
         self.rigs = fitted_rigs;
         self.custom_rigs_active = true;
         self.sync_rigs_to_audio_internal(false, 0.080);
+    }
+
+    /// 在 Baker 导入模型内显式初始化/适配扬声器预览布局：
+    /// 先备份当前 Renderer 确认房间的全部音箱与舞台锚点，再按导入模型真实包围盒 `[lo, hi]`
+    /// 生成并严格钳位扬声器装配（音频挂起态绝不触发会话重启）。
+    pub fn preview_fit_rigs_for_imported_bbox(&mut self, lo: [f64; 3], hi: [f64; 3]) {
+        if self.baker_preview_saved_rigs.is_none() {
+            self.baker_preview_saved_rigs = Some(BakerPreviewRigsSnapshot {
+                rigs: self.rigs.clone(),
+                custom_rigs_active: self.custom_rigs_active,
+                channel_routes: self.channel_routes,
+                last_sub_delay_ms: self.last_sub_delay_ms,
+                stereo_spacing_m: self.stereo_spacing_m,
+                toe_in_deg: self.toe_in_deg,
+                layout_mode: self.layout_mode,
+                stage_anchor_rart: self.stage_anchor_rart,
+                mp1_target_rart: self.mp1_target_rart,
+                mp1_floor_z_rart: self.mp1_floor_z_rart,
+            });
+        }
+
+        let ext_x = (hi[0] - lo[0]).abs().max(0.2);
+        let ext_y = (hi[1] - lo[1]).abs().max(0.2);
+        let ext_z = (hi[2] - lo[2]).abs().max(0.2);
+        let cx = 0.5 * (lo[0] + hi[0]);
+        let cy = 0.5 * (lo[1] + hi[1]);
+        let pad = Self::bbox_interior_padding(lo, hi);
+
+        let safe_eye_h = (ext_z - 0.35)
+            .min(self.eye_height_seated_m)
+            .max((ext_z * 0.45).min(0.65));
+        let mp1_z = clamp_axis(lo[2] + safe_eye_h, lo[2] + 0.05, hi[2] - 0.05);
+        self.mp1_floor_z_rart = lo[2];
+        self.mp1_target_rart = [cx, cy, mp1_z];
+
+        let shift = 2.5_f64.min(0.35 * ext_x);
+        let sx = clamp_axis(
+            cx - self.stage_fwd_rart[0] * shift,
+            lo[0] + pad[0],
+            hi[0] - pad[0],
+        );
+        let sy = clamp_axis(
+            cy - self.stage_fwd_rart[1] * shift,
+            lo[1] + pad[1],
+            hi[1] - pad[1],
+        );
+        self.stage_anchor_rart = [sx, sy, lo[2]];
+
+        let active_spk = self.active_speaker().cloned();
+        let raw_kind = active_spk
+            .as_ref()
+            .map(|s| s.visual_kind)
+            .unwrap_or(SpeakerVisualKind::GenericMonitor);
+        let visual_kind = if raw_kind == SpeakerVisualKind::JblVtxA8B18LineArray && ext_z < 4.0 {
+            SpeakerVisualKind::GenericMonitor
+        } else {
+            raw_kind
+        };
+        let spk_key = active_spk.as_ref().map(speaker_entry_key);
+        let max_sp = ((ext_x.min(ext_y) - 0.5) as f32).clamp(0.6, 15.0);
+        let min_sp = 0.4_f32.min(max_sp);
+        let fit_spacing = ((ext_x.min(ext_y) * 0.55) as f32).clamp(min_sp, max_sp);
+        let fit_toe = self.toe_in_deg.clamp(5.0, 35.0);
+
+        let mut fitted_rigs = generate_template_rigs(
+            &self.bundle,
+            lo[2],
+            self.stage_anchor_rart,
+            self.stage_fwd_rart,
+            self.mp1_target_rart,
+            self.layout_mode,
+            fit_spacing,
+            fit_toe,
+            self.base_gain_db + visual_kind.relative_preamp_db(),
+            visual_kind,
+            spk_key,
+        );
+        for rig in &mut fitted_rigs {
+            Self::clamp_rig_inside_bbox(rig, lo, hi, self.mp1_target_rart);
+        }
+
+        self.stereo_spacing_m = fit_spacing;
+        self.rigs = fitted_rigs;
+        self.custom_rigs_active = true;
+        self.sync_rigs_to_audio_internal(false, 0.080);
+    }
+
+    /// 未烘焙返回 Renderer 时恢复 Baker 预览前备份的确认房间扬声器状态。
+    pub fn restore_rigs_after_baker_preview(&mut self) {
+        let Some(snap) = self.baker_preview_saved_rigs.take() else {
+            return;
+        };
+        self.stage_anchor_rart = snap.stage_anchor_rart;
+        self.mp1_target_rart = snap.mp1_target_rart;
+        self.mp1_floor_z_rart = snap.mp1_floor_z_rart;
+        self.stereo_spacing_m = snap.stereo_spacing_m;
+        self.toe_in_deg = snap.toe_in_deg;
+        self.layout_mode = snap.layout_mode;
+        self.rigs = snap.rigs;
+        self.custom_rigs_active = snap.custom_rigs_active;
+        self.channel_routes = snap.channel_routes;
+        if self.custom_rigs_active && !self.rigs.is_empty() {
+            self.sync_rigs_to_audio_internal(false, 0.080);
+            self.channel_routes = snap.channel_routes;
+            self.last_sub_delay_ms = snap.last_sub_delay_ms;
+        } else {
+            self.rebuild_stage_sources_internal(false, 0.080, true);
+            self.channel_routes = snap.channel_routes;
+        }
+    }
+
+    /// 显式晋升了新的烘焙产物时丢弃旧 Baker 预览备份。
+    pub fn discard_baker_preview_saved_rigs(&mut self) {
+        self.baker_preview_saved_rigs = None;
     }
 
     /// 将一份已烘焙并校验通过的 `.sabundle` 提升为 Renderer 当前确认声学场景。
@@ -6745,5 +6877,37 @@ mod tests {
         assert!(bridge.rigs.iter().any(|r| r.id == added_id));
         assert_eq!(bridge.channel_routes[0], Some(6));
         assert!((bridge.last_sub_delay_ms - 3.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn baker_preview_fit_rigs_isolates_imported_bbox_and_restores_renderer_rigs() {
+        let room = cr4_room();
+        let mut bridge =
+            AudioBridge::start_for_mode(&room, None, None, None, None, -6.0, true, true);
+        let orig_anchor = bridge.stage_anchor_rart;
+        let orig_mp1 = bridge.mp1_target_rart;
+        let orig_rigs_len = bridge.rigs.len();
+        let orig_custom = bridge.custom_rigs_active;
+
+        let lo = [0.0, 0.0, 0.0];
+        let hi = [2.0, 2.0, 2.0];
+        bridge.preview_fit_rigs_for_imported_bbox(lo, hi);
+
+        assert!(!bridge.rigs.is_empty());
+        for rig in &bridge.rigs {
+            let ev = evaluate_rig_kinematics(rig);
+            assert!(
+                AudioBridge::point_inside_bbox(ev.acoustic_pos_rart, lo, hi),
+                "Baker 预览适配的音箱声学中心 {:?} 必须严格落在导入模型包围盒内",
+                ev.acoustic_pos_rart
+            );
+        }
+
+        // 未烘焙返回 Renderer 时完整恢复原 CR4 锚点与装配
+        bridge.restore_rigs_after_baker_preview();
+        assert_eq!(bridge.stage_anchor_rart, orig_anchor);
+        assert_eq!(bridge.mp1_target_rart, orig_mp1);
+        assert_eq!(bridge.rigs.len(), orig_rigs_len);
+        assert_eq!(bridge.custom_rigs_active, orig_custom);
     }
 }

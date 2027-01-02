@@ -11,7 +11,7 @@ use std::sync::Arc;
 use avian3d::prelude::*;
 use bevy::camera::{CameraOutputMode, Exposure};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
-use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
 use rart_core::bundle::Bundle;
@@ -34,6 +34,25 @@ use crate::stereo::{
 pub const CAPSULE_RADIUS: f32 = 0.28;
 pub const CAPSULE_LENGTH: f32 = 1.09;
 pub const CAPSULE_HALF_HEIGHT: f32 = CAPSULE_LENGTH * 0.5 + CAPSULE_RADIUS; // 0.825 m
+
+/// Baker 创造模式自由飞行参数。
+pub const BAKER_FLY_BASE_SPEED_MPS: f32 = 4.5;
+pub const BAKER_FLY_BOOST_MULT: f32 = 3.0;
+pub const BAKER_FLY_PITCH_LIMIT_RAD: f32 = 89.5_f32.to_radians();
+pub const BAKER_FLY_DOLLY_STEP_M: f32 = 0.85;
+
+/// 离开 `AppMode::Renderer` 时保存的听者位姿，返回 `Renderer` 时完整还原，
+/// 防止 Baker 中自由穿墙飞行把 Renderer 听者卡在墙体或虚空中。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavedPlayerPose {
+    pub body_translation: Vec3,
+    pub cam_local_y: f32,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub eye_pos_rart: [f64; 3],
+    pub current_eye_height_m: f32,
+    pub seated_idx: Option<usize>,
+}
 
 #[derive(Component)]
 pub struct PlayerBody;
@@ -92,6 +111,12 @@ pub struct PlayerState {
     pub was_hw_tracker_live: bool,
     /// 标记是否刚完成一次落座/起身（提示音频层立即触发声学更新）。
     pub seat_just_changed: bool,
+    /// 进入 Baker 前保存的 Renderer 玩家位姿（返回 Renderer 时还原）。
+    pub saved_renderer_pose: Option<SavedPlayerPose>,
+    /// Baker UI 按钮请求的聚焦/重置视角动作（与键盘 `F` 等价）。
+    pub pending_baker_focus: bool,
+    /// 本次右键/中键（或 Navigate 下左键）拖拽是否起始于 3D 视口内（防止从 egui 面板拖入视口误甩视角）。
+    pub rmb_owned_by_viewport: bool,
 }
 
 impl PlayerState {
@@ -128,6 +153,9 @@ impl PlayerState {
             look_drag_active: false,
             was_hw_tracker_live: false,
             seat_just_changed: false,
+            saved_renderer_pose: None,
+            pending_baker_focus: false,
+            rmb_owned_by_viewport: false,
         }
     }
 
@@ -176,23 +204,36 @@ impl PlayerState {
 
 /// 生成玩家胶囊体、头部节点与 Mono / SBS 3D 双目相机树。
 pub fn spawn_player(commands: &mut Commands, state: &PlayerState, stereo: &StereoConfig) {
-    spawn_player_with_placement(commands, state, stereo, None);
+    spawn_player_with_placement(commands, state, stereo, None, false);
 }
 
-/// 生成玩家胶囊体与相机树；当 `override_placement` 为 `Some` 时（例如 `--import` 启动直接进 Baker），
-/// 直接以 `RigidBody::Dynamic` 出生在导入房间的安全落点并应用低顶棚眼高夹紧。
+/// 生成玩家胶囊体与相机树；当 `free_fly == true`（例如以 Baker 启动）时直接以
+/// `RigidBody::Kinematic + GravityScale(0.0)` 出生以启用创造模式自由飞行；
+/// 否则按 `override_placement` 或 `RoomPack` 座位/出生点以正常重力出生。
 pub fn spawn_player_with_placement(
     commands: &mut Commands,
     state: &PlayerState,
     stereo: &StereoConfig,
     override_placement: Option<crate::import::SafePlayerPlacement>,
+    free_fly: bool,
 ) {
     let (init_floor, init_yaw_deg, init_eye_h, init_rb) = if let Some(place) = override_placement {
         (
             place.floor_rart,
             state.yaw_rad.to_degrees() as f64,
             place.eye_height_m,
-            RigidBody::Dynamic,
+            if free_fly {
+                RigidBody::Kinematic
+            } else {
+                RigidBody::Dynamic
+            },
+        )
+    } else if free_fly {
+        (
+            [0.0, 0.0, 0.0],
+            state.yaw_rad.to_degrees() as f64,
+            state.eye_standing_m,
+            RigidBody::Kinematic,
         )
     } else if let Some(idx) = state.seated_idx {
         if let Some(s) = state.pack.seats.get(idx) {
@@ -209,7 +250,23 @@ pub fn spawn_player_with_placement(
     let is_sbs = stereo.mode.is_sbs();
     let half_ipd = (stereo.ipd_mm * 0.001) * 0.5;
     let msaa = stereo.quality.msaa();
-    let fog = interior_fog(&state.pack);
+    let fog = if free_fly {
+        DistanceFog {
+            color: Color::NONE,
+            falloff: FogFalloff::Linear {
+                start: 1000.0,
+                end: 2000.0,
+            },
+            ..default()
+        }
+    } else {
+        interior_fog(&state.pack)
+    };
+    let gravity_scale = if free_fly {
+        GravityScale(0.0)
+    } else {
+        GravityScale(1.0)
+    };
     // 室内音乐厅物理曝光（EV100=7.5，避免 Bevy 默认 BLENDER EV9.7 将室内压暗 2+ 档）
     let indoor_exposure = Exposure { ev100: 7.5 };
 
@@ -220,6 +277,7 @@ pub fn spawn_player_with_placement(
             Transform::from_translation(body_pos),
             Visibility::default(),
             init_rb,
+            gravity_scale,
             Collider::capsule(CAPSULE_RADIUS, CAPSULE_LENGTH),
             CollisionLayers::new(GameLayer::PlayerBody, GameLayer::RoomShell),
             LockedAxes::ROTATION_LOCKED,
@@ -772,6 +830,372 @@ pub fn player_move_and_seat_system(
     state.eye_pos_rart = bevy_to_rart_vec3(eye_bevy);
 }
 
+/// 计算 Baker 创造模式自由飞行单步位移（Bevy 世界空间，米）：
+/// - `W/S` / `A/D` 沿相机水平偏航方向移动（不受俯仰影响，自由穿墙/穿楼板）；
+/// Baker 自由漫游位移计算（始终以当前 3D 视角方向为坐标系确定前后左右）：
+/// - `W/S` 沿相机完整 3D 前方/后方（含俯仰角）飞行，`A/D` 沿相机右方/左方平移；
+/// - `E/Space` 上升 `+Y`，`Q/C` 下降 `-Y`；
+/// - `Alt` 开启 3× 加速（不占用 `Shift`，避免与多选冲突）；
+/// - 鼠标滚轮沿相机完整 3D 视线方向平滑推进/拉远。
+pub fn compute_baker_free_fly_displacement(
+    yaw_rad: f32,
+    pitch_rad: f32,
+    dt: f32,
+    forward_in: f32,
+    right_in: f32,
+    up_in: f32,
+    boost: bool,
+    wheel_dolly: f32,
+) -> Vec3 {
+    let view_q = Quat::from_rotation_y(yaw_rad) * Quat::from_rotation_x(pitch_rad);
+    let forward_3d = view_q * Vec3::NEG_Z;
+    let right_3d = view_q * Vec3::X;
+    let mut move_vec = forward_3d * forward_in + right_3d * right_in + Vec3::Y * up_in;
+    if move_vec.length_squared() > 1e-6 {
+        move_vec = move_vec.normalize();
+    }
+    let mult = if boost { BAKER_FLY_BOOST_MULT } else { 1.0 };
+    let linear = move_vec * (BAKER_FLY_BASE_SPEED_MPS * mult * dt.max(0.0));
+
+    let dolly = if wheel_dolly.abs() > 1e-4 {
+        forward_3d * (wheel_dolly.clamp(-5.0, 5.0) * BAKER_FLY_DOLLY_STEP_M * mult)
+    } else {
+        Vec3::ZERO
+    };
+    linear + dolly
+}
+
+/// 将 Baker 漫游眼位（Bevy 坐标）严格限制在导入模型的最大立方体包络范围
+/// `[center - 0.5 * max_side, center + 0.5 * max_side]` 内，防止迷失在模型外的无尽虚空。
+pub fn clamp_baker_eye_to_model_cube(
+    eye_bevy: Vec3,
+    bbox_min_rart: [f64; 3],
+    bbox_max_rart: [f64; 3],
+) -> Vec3 {
+    let center_rart = [
+        0.5 * (bbox_min_rart[0] + bbox_max_rart[0]),
+        0.5 * (bbox_min_rart[1] + bbox_max_rart[1]),
+        0.5 * (bbox_min_rart[2] + bbox_max_rart[2]),
+    ];
+    let ex = (bbox_max_rart[0] - bbox_min_rart[0]).abs();
+    let ey = (bbox_max_rart[1] - bbox_min_rart[1]).abs();
+    let ez = (bbox_max_rart[2] - bbox_min_rart[2]).abs();
+    let half = (0.5 * ex.max(ey).max(ez).max(1.0)) as f32;
+    let center_bevy = rart_to_bevy_vec3(center_rart);
+    Vec3::new(
+        eye_bevy.x.clamp(center_bevy.x - half, center_bevy.x + half),
+        eye_bevy.y.clamp(center_bevy.y - half, center_bevy.y + half),
+        eye_bevy.z.clamp(center_bevy.z - half, center_bevy.z + half),
+    )
+}
+
+/// 根据目标 RART 包围盒与相机垂直 FOV / 纵横比计算 Baker 聚焦位姿 `(body_translation_bevy, yaw_rad, pitch_rad)`。
+pub fn compute_baker_focus_pose(
+    bbox_min_rart: [f64; 3],
+    bbox_max_rart: [f64; 3],
+    preferred_dir_rart: Option<[f64; 3]>,
+    cam_local_y: f32,
+    fov_y_rad: f32,
+    aspect: f32,
+) -> (Vec3, f32, f32) {
+    let center_rart = [
+        0.5 * (bbox_min_rart[0] + bbox_max_rart[0]),
+        0.5 * (bbox_min_rart[1] + bbox_max_rart[1]),
+        0.5 * (bbox_min_rart[2] + bbox_max_rart[2]),
+    ];
+    let ex = (bbox_max_rart[0] - bbox_min_rart[0]).abs();
+    let ey = (bbox_max_rart[1] - bbox_min_rart[1]).abs();
+    let ez = (bbox_max_rart[2] - bbox_min_rart[2]).abs();
+    let diag = ((ex * ex + ey * ey + ez * ez).sqrt() as f32).max(0.5);
+    let radius = (0.5 * diag).max(0.25);
+
+    // [M10] 基于包围球半径 + 垂直/水平最小半视场角自适应计算聚焦距离（放宽上限至 250 m，大型厅堂一屏完整取景）
+    let safe_fov_y = if fov_y_rad.is_finite() {
+        fov_y_rad.clamp(0.35, 2.2)
+    } else {
+        60.0_f32.to_radians()
+    };
+    let safe_aspect = if aspect.is_finite() && aspect > 0.1 {
+        aspect.clamp(0.25, 4.0)
+    } else {
+        16.0 / 9.0
+    };
+    let fov_x = 2.0 * ((0.5 * safe_fov_y).tan() * safe_aspect).atan();
+    let min_half_fov = (0.5 * safe_fov_y.min(fov_x)).clamp(0.15, 1.35);
+    let dist = ((radius / min_half_fov.sin()) * 1.25).clamp(1.2, 250.0);
+
+    let center_bevy = rart_to_bevy_vec3(center_rart);
+    let view_from_dir = preferred_dir_rart
+        .map(rart_to_bevy_vec3)
+        .filter(|v| v.length_squared() > 1e-5)
+        .map(|v| (v.normalize() + Vec3::Y * 0.18).normalize_or(Vec3::Z))
+        .unwrap_or_else(|| Vec3::new(0.62, 0.42, 0.66).normalize());
+
+    let eye_bevy = center_bevy + view_from_dir * dist;
+    let to_center = (center_bevy - eye_bevy).normalize_or(Vec3::NEG_Z);
+    let yaw_rad = (-to_center.x).atan2(-to_center.z);
+    let pitch_rad = to_center
+        .y
+        .clamp(-0.99996, 0.99996)
+        .asin()
+        .clamp(-BAKER_FLY_PITCH_LIMIT_RAD, BAKER_FLY_PITCH_LIMIT_RAD);
+    let body_translation = eye_bevy - Vec3::Y * cam_local_y;
+    (body_translation, yaw_rad, pitch_rad)
+}
+
+/// Baker 专属 Minecraft 创造模式自由飞行导航系统（调度于 `PostUpdate` 且在 egui 消费当帧输入之后运行）：
+/// - `WASD` 水平飞行、`E`/`Space` 垂直上升、`Q`/`C` 垂直下降、`Alt` 3× 加速（不碰 `Shift`；按下 `Ctrl`/`Super` 时静默避免 `Ctrl+A/Z/Y` 侧移）；
+/// - 全部 Baker 工具下右键/中键拖拽 360° 偏航 / ±89.5° 俯仰转向（框选进行中自动抑制）；`Navigate` 工具下左键拖拽也可转向；
+/// - 鼠标滚轮沿视线推拉（支持触控板像素级归一化；非圆形笔刷调半径且指针不在 egui 上时生效）；
+/// - `F` 键或 UI 聚焦按钮按当前相机 FOV 聚焦选中面（无选区时聚焦整座导入模型）；
+/// - 刚体保持 `RigidBody::Kinematic + GravityScale(0.0)`，自由穿墙且永不破坏 Renderer 保存位姿。
+#[allow(clippy::too_many_arguments)]
+pub fn baker_free_fly_system(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse_btn: Res<ButtonInput<MouseButton>>,
+    mouse_motion: Res<AccumulatedMouseMotion>,
+    mouse_scroll: Res<AccumulatedMouseScroll>,
+    mut contexts: EguiContexts,
+    mut state: ResMut<PlayerState>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
+    editor: Res<AssemblyEditorState>,
+    painter: Res<crate::face_select::FacePainterState>,
+    elements: Res<crate::acoustic_elements::AcousticElementState>,
+    mut q_body: Query<(&mut Transform, &mut LinearVelocity), With<PlayerBody>>,
+    mut q_cam: Query<&mut Transform, (With<PlayerCamera>, Without<PlayerBody>)>,
+    q_scene_cams: Query<(&Camera, &Projection), With<Scene3dCamera>>,
+) {
+    let Ok((mut body_tf, mut linvel)) = q_body.single_mut() else {
+        return;
+    };
+    let Ok(mut cam_tf) = q_cam.single_mut() else {
+        return;
+    };
+
+    let (egui_over_or_wants_ptr, egui_using_ptr, egui_wants_kb) = contexts
+        .ctx_mut()
+        .map(|c| {
+            (
+                c.is_pointer_over_egui()
+                    || c.egui_wants_pointer_input()
+                    || is_pointer_over_hud_layer(c),
+                c.egui_is_using_pointer(),
+                c.egui_wants_keyboard_input(),
+            )
+        })
+        .unwrap_or((false, false, false));
+
+    // Baker 期间始终保持无物理速度/无坐姿
+    linvel.0 = Vec3::ZERO;
+    state.seated_idx = None;
+    state.nearest_seat = None;
+    state.transition = None;
+    state.pending_seat_cmd = None;
+    state.was_hw_tracker_live = false;
+
+    // 1. 相机转向：RMB / MMB 在所有 Baker 工具下均可旋转；Navigate 模式下 LMB 亦可旋转。
+    //    [M5] 正在拖框选面（`painter.marquee_active`）时抑制 RMB/MMB 转向；
+    //    [H4] 显式跟踪按下起始归属（`rmb_owned_by_viewport`），防止从 egui 面板拖入视口误甩视角。
+    let is_navigate = !editor.enabled && !painter.enabled && !elements.armed;
+    let rmb_or_mmb_down =
+        mouse_btn.pressed(MouseButton::Right) || mouse_btn.pressed(MouseButton::Middle);
+    let rmb_or_mmb_just =
+        mouse_btn.just_pressed(MouseButton::Right) || mouse_btn.just_pressed(MouseButton::Middle);
+    let look_down = if is_navigate {
+        rmb_or_mmb_down || mouse_btn.pressed(MouseButton::Left)
+    } else {
+        rmb_or_mmb_down
+    };
+    let look_just = if is_navigate {
+        rmb_or_mmb_just || mouse_btn.just_pressed(MouseButton::Left)
+    } else {
+        rmb_or_mmb_just
+    };
+
+    if painter.marquee_active {
+        state.rmb_owned_by_viewport = false;
+        state.look_drag_active = false;
+    } else {
+        if look_just {
+            state.rmb_owned_by_viewport =
+                !egui_over_or_wants_ptr && !editor.gizmo_pointer_captured;
+            state.look_drag_active = state.rmb_owned_by_viewport;
+        }
+        if !look_down || editor.gizmo_dragging || (is_navigate && egui_using_ptr) {
+            state.rmb_owned_by_viewport = false;
+            state.look_drag_active = false;
+        }
+    }
+
+    if state.look_drag_active {
+        let delta = mouse_motion.delta;
+        if delta.length_squared() > 0.0 {
+            let sens = 0.0036;
+            state.yaw_rad -= delta.x * sens;
+            state.pitch_rad = (state.pitch_rad - delta.y * sens)
+                .clamp(-BAKER_FLY_PITCH_LIMIT_RAD, BAKER_FLY_PITCH_LIMIT_RAD);
+        }
+    }
+
+    // 2. 键盘飞行 + 方向键 + F 聚焦（仅当 egui TextEdit 未占用键盘时触发）
+    let dt = time.delta_secs();
+    let mut forward_in = 0.0f32;
+    let mut right_in = 0.0f32;
+    let mut up_in = 0.0f32;
+    let ctrl_or_cmd = keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+        || keys.pressed(KeyCode::SuperLeft)
+        || keys.pressed(KeyCode::SuperRight);
+    let boost = !egui_wants_kb
+        && (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight));
+
+    if !egui_wants_kb {
+        let yaw_speed = 1.65;
+        let pitch_speed = 1.25;
+        if keys.pressed(KeyCode::ArrowLeft) {
+            state.yaw_rad += yaw_speed * dt;
+        }
+        if keys.pressed(KeyCode::ArrowRight) {
+            state.yaw_rad -= yaw_speed * dt;
+        }
+        if keys.pressed(KeyCode::ArrowUp) {
+            state.pitch_rad = (state.pitch_rad + pitch_speed * dt)
+                .clamp(-BAKER_FLY_PITCH_LIMIT_RAD, BAKER_FLY_PITCH_LIMIT_RAD);
+        }
+        if keys.pressed(KeyCode::ArrowDown) {
+            state.pitch_rad = (state.pitch_rad - pitch_speed * dt)
+                .clamp(-BAKER_FLY_PITCH_LIMIT_RAD, BAKER_FLY_PITCH_LIMIT_RAD);
+        }
+
+        // [H2] 按下 Ctrl/Super 时抑制 WASD/EQ/Space/C，避免 Ctrl+A / Ctrl+Z / Ctrl+Y 导致相机侧移
+        if !ctrl_or_cmd {
+            if keys.pressed(KeyCode::KeyW) {
+                forward_in += 1.0;
+            }
+            if keys.pressed(KeyCode::KeyS) {
+                forward_in -= 1.0;
+            }
+            if keys.pressed(KeyCode::KeyD) {
+                right_in += 1.0;
+            }
+            if keys.pressed(KeyCode::KeyA) {
+                right_in -= 1.0;
+            }
+            if keys.pressed(KeyCode::KeyE) || keys.pressed(KeyCode::Space) {
+                up_in += 1.0;
+            }
+            if keys.pressed(KeyCode::KeyQ) || keys.pressed(KeyCode::KeyC) {
+                up_in -= 1.0;
+            }
+            if keys.just_pressed(KeyCode::KeyF) {
+                state.pending_baker_focus = true;
+            }
+        }
+    }
+
+    // 3. 鼠标滚轮推拉（同帧 egui 未占用指针 且 非圆形笔刷调半径模式；触控板像素滚动 / 48.0 归一化）
+    let brush_owns_wheel =
+        painter.enabled && painter.tool == crate::face_select::SelectionMode::Brush;
+    let wheel_dolly =
+        if !egui_over_or_wants_ptr && !editor.gizmo_pointer_captured && !brush_owns_wheel {
+            match mouse_scroll.unit {
+                MouseScrollUnit::Line => mouse_scroll.delta.y,
+                MouseScrollUnit::Pixel => mouse_scroll.delta.y / 48.0,
+            }
+        } else {
+            0.0
+        };
+
+    let disp = compute_baker_free_fly_displacement(
+        state.yaw_rad,
+        state.pitch_rad,
+        dt,
+        forward_in,
+        right_in,
+        up_in,
+        boost,
+        wheel_dolly,
+    );
+    body_tf.translation += disp;
+
+    let is_baker_empty = active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty);
+    let model_bbox = if !is_baker_empty && painter.tri_count() > 0 {
+        Some((painter.topology.bbox_min, painter.topology.bbox_max))
+    } else {
+        None
+    };
+
+    // 4. `F` 键 / UI 按钮聚焦选中面（若无选中面则聚焦整座导入模型；按活动相机真实 FOV 与纵横比取景）
+    if state.pending_baker_focus {
+        state.pending_baker_focus = false;
+        if let Some((model_lo, model_hi)) = model_bbox {
+            let focus_target = if let Some((lo, hi, n_dir)) = painter.selection_bbox_and_inward_dir()
+            {
+                Some((lo, hi, n_dir))
+            } else {
+                Some((model_lo, model_hi, None))
+            };
+            let (fov_y, aspect) = q_scene_cams
+                .iter()
+                .find(|(cam, _)| cam.is_active)
+                .map(|(cam, proj)| {
+                    let fov = match proj {
+                        Projection::Perspective(p) => p.fov,
+                        _ => 60.0_f32.to_radians(),
+                    };
+                    let asp = cam
+                        .logical_viewport_size()
+                        .filter(|s| s.x > 1.0 && s.y > 1.0)
+                        .map(|s| s.x / s.y)
+                        .unwrap_or(16.0 / 9.0);
+                    (fov, asp)
+                })
+                .unwrap_or((60.0_f32.to_radians(), 16.0 / 9.0));
+            if let Some((lo, hi, pref_dir)) = focus_target {
+                let (new_body, mut new_yaw, mut new_pitch) =
+                    compute_baker_focus_pose(lo, hi, pref_dir, cam_tf.translation.y, fov_y, aspect);
+                // 聚焦眼位同样受限于模型最大立方体包络；若被钳位则重新对准目标中心
+                let raw_eye = new_body + Vec3::Y * cam_tf.translation.y;
+                let clamped_eye = clamp_baker_eye_to_model_cube(raw_eye, model_lo, model_hi);
+                if (clamped_eye - raw_eye).length_squared() > 1e-6 {
+                    let target_center_bevy = rart_to_bevy_vec3([
+                        0.5 * (lo[0] + hi[0]),
+                        0.5 * (lo[1] + hi[1]),
+                        0.5 * (lo[2] + hi[2]),
+                    ]);
+                    let to_center = (target_center_bevy - clamped_eye).normalize_or(Vec3::NEG_Z);
+                    new_yaw = (-to_center.x).atan2(-to_center.z);
+                    new_pitch = to_center
+                        .y
+                        .clamp(-0.99996, 0.99996)
+                        .asin()
+                        .clamp(-BAKER_FLY_PITCH_LIMIT_RAD, BAKER_FLY_PITCH_LIMIT_RAD);
+                }
+                body_tf.translation = clamped_eye - Vec3::Y * cam_tf.translation.y;
+                state.yaw_rad = new_yaw;
+                state.pitch_rad = new_pitch;
+            }
+        }
+    }
+
+    // 5. 区域限制：Baker 漫游眼位严格限制在导入模型的最大立方体包络范围内
+    if let Some((model_lo, model_hi)) = model_bbox {
+        let eye_bevy = body_tf.translation + Vec3::Y * cam_tf.translation.y;
+        let clamped_eye = clamp_baker_eye_to_model_cube(eye_bevy, model_lo, model_hi);
+        body_tf.translation = clamped_eye - Vec3::Y * cam_tf.translation.y;
+    }
+
+    // 6. 同步相机旋转与 RART 眼位坐标
+    let q = Quat::from_rotation_y(state.yaw_rad) * Quat::from_rotation_x(state.pitch_rad);
+    cam_tf.rotation = q;
+    state.head_quat_rart = bevy_to_rart_quat(q);
+    let eye_bevy = body_tf.translation + Vec3::Y * cam_tf.translation.y;
+    state.eye_pos_rart = bevy_to_rart_vec3(eye_bevy);
+}
+
 fn wrap_pi(mut a: f32) -> f32 {
     while a > std::f32::consts::PI {
         a -= std::f32::consts::TAU;
@@ -837,5 +1261,78 @@ mod tests {
         assert!((fwd.dot(rgt)).abs() < 1e-5);
         let expected_fwd = (Quat::from_rotation_y(0.75) * Vec3::NEG_Z).normalize();
         assert!((fwd - expected_fwd).length() < 1e-5);
+    }
+
+    /// Pillar 1：Baker 视角坐标系 6-DOF 自由飞行（WASD 始终按当前 3D 视角前后左右 + E/Q 升降 + Alt 3× + 最大立方体包络限制）。
+    #[test]
+    fn baker_free_fly_displacement_and_focus_framing_ignore_gravity_and_floor() {
+        // 1. 俯仰 -45°（向下看）时按 W：必须沿当前 3D 视线方向斜向下前飞，不再贴地水平滑行
+        let pitch_down = -std::f32::consts::FRAC_PI_4;
+        let d_w = compute_baker_free_fly_displacement(0.0, pitch_down, 1.0, 1.0, 0.0, 0.0, false, 0.0);
+        let expected_y = pitch_down.sin() * BAKER_FLY_BASE_SPEED_MPS;
+        let expected_z = -pitch_down.cos() * BAKER_FLY_BASE_SPEED_MPS;
+        assert!(
+            (d_w.y - expected_y).abs() < 1e-4 && (d_w.z - expected_z).abs() < 1e-4,
+            "按 W 应严格沿当前 3D 视角方向前进: got {d_w:?}, expected (0, {expected_y}, {expected_z})"
+        );
+        // 仰视 +30° 按 W：应同时向上 (+Y) 前飞
+        let d_w_up = compute_baker_free_fly_displacement(0.0, 0.5236, 1.0, 1.0, 0.0, 0.0, false, 0.0);
+        assert!(d_w_up.y > 0.4 * BAKER_FLY_BASE_SPEED_MPS && d_w_up.z < 0.0);
+
+        // 1b. 模型最大立方体包络限制（例如 6×4×2 m 房间 → 中心 (3,2,1)，最大边长 6 m → 半边长 3 m）
+        let clamped_far =
+            clamp_baker_eye_to_model_cube(Vec3::new(100.0, -50.0, 80.0), [0.0, 0.0, 0.0], [6.0, 4.0, 2.0]);
+        let center_b = rart_to_bevy_vec3([3.0, 2.0, 1.0]);
+        assert!((clamped_far.x - (center_b.x + 3.0)).abs() < 1e-5);
+        assert!((clamped_far.y - (center_b.y - 3.0)).abs() < 1e-5);
+        assert!((clamped_far.z - (center_b.z + 3.0)).abs() < 1e-5);
+        let inside_pt = center_b + Vec3::new(1.0, 0.5, -2.0);
+        assert_eq!(
+            clamp_baker_eye_to_model_cube(inside_pt, [0.0, 0.0, 0.0], [6.0, 4.0, 2.0]),
+            inside_pt
+        );
+
+        // 2. E/Space 垂直上升 (+Y) 与 Q/C 垂直下降 (-Y)
+        let d_up = compute_baker_free_fly_displacement(0.5, 0.2, 1.0, 0.0, 0.0, 1.0, false, 0.0);
+        assert!((d_up.y - BAKER_FLY_BASE_SPEED_MPS).abs() < 1e-5);
+        assert!(d_up.x.abs() < 1e-6 && d_up.z.abs() < 1e-6);
+
+        let d_down = compute_baker_free_fly_displacement(0.5, 0.2, 1.0, 0.0, 0.0, -1.0, false, 0.0);
+        assert!((d_down.y - (-BAKER_FLY_BASE_SPEED_MPS)).abs() < 1e-5);
+
+        // 3. Alt 3× 加速
+        let d_boost = compute_baker_free_fly_displacement(0.0, 0.0, 1.0, 0.0, 0.0, 1.0, true, 0.0);
+        assert!((d_boost.y - BAKER_FLY_BASE_SPEED_MPS * BAKER_FLY_BOOST_MULT).abs() < 1e-4);
+
+        // 4. 鼠标滚轮沿完整 3D 视线方向推拉（俯仰 30° 向上时前进应同时带 +Y 分量）
+        let d_wheel = compute_baker_free_fly_displacement(0.0, 0.5236, 0.0, 0.0, 0.0, 0.0, false, 1.0);
+        assert!(d_wheel.y > 0.3 && d_wheel.z < -0.5, "滚轮推拉应沿 3D 视线方向: {d_wheel:?}");
+
+        // 5. F 聚焦位姿计算（FOV 自适应）：视线必须精准指向包围盒中心，且支持大型厅堂 (> 55 m)
+        let lo = [-2.0, -3.0, 0.0];
+        let hi = [2.0, 3.0, 4.0];
+        let cam_local_y = 0.825;
+        let (body_pos, yaw, pitch) =
+            compute_baker_focus_pose(lo, hi, None, cam_local_y, 60.0_f32.to_radians(), 16.0 / 9.0);
+        let eye_pos = body_pos + Vec3::Y * cam_local_y;
+        let center_bevy = rart_to_bevy_vec3([0.0, 0.0, 2.0]);
+        let expected_dir = (center_bevy - eye_pos).normalize();
+        let actual_dir = (Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch) * Vec3::NEG_Z)
+            .normalize();
+        assert!(
+            (actual_dir - expected_dir).length() < 1e-4,
+            "F 聚焦相机应精确朝向目标中心: expected {expected_dir:?}, got {actual_dir:?}"
+        );
+        // 超大厅堂 (120×80×30 m) 聚焦距离应随 FOV 合理放大 (> 55 m, <= 250 m)
+        let (hall_body, _, _) = compute_baker_focus_pose(
+            [-60.0, -40.0, 0.0],
+            [60.0, 40.0, 30.0],
+            None,
+            cam_local_y,
+            60.0_f32.to_radians(),
+            16.0 / 9.0,
+        );
+        let hall_dist = (hall_body + Vec3::Y * cam_local_y - rart_to_bevy_vec3([0.0, 0.0, 15.0])).length();
+        assert!(hall_dist > 70.0 && hall_dist <= 250.0, "大型厅堂聚焦距离应自适应 FOV: {hall_dist}");
     }
 }

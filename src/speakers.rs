@@ -217,19 +217,42 @@ pub fn speaker_transform_bevy(floor_pos_rart: [f64; 3], aim_rart: [f64; 3]) -> T
 #[allow(clippy::too_many_arguments)]
 pub fn sync_speaker_props_system(
     mut commands: Commands,
-    existing: Query<Entity, With<SpeakerPropRoot>>,
+    mut existing: Query<(Entity, &mut Visibility), With<SpeakerPropRoot>>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
+    editor: Option<Res<crate::editor::AssemblyEditorState>>,
     mut sync_state: ResMut<SpeakerPropsSyncState>,
     audio: NonSend<AudioBridge>,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    // 严格隔离：Baker 空白画布绝不显示音箱；Baker 导入模型仅在用户显式为该导入版本适配/开启
+    // 音箱装配（`baker_rigs_ready_for_rev == Some(rev)`）后才显示，杜绝 CR4 等 Renderer 音箱悬空泄漏。
+    let speakers_allowed = match active_world.as_deref().map(|w| w.source) {
+        None | Some(crate::ActiveSceneSource::RendererBundle(_)) => true,
+        Some(crate::ActiveSceneSource::BakerEmpty) => false,
+        Some(crate::ActiveSceneSource::BakerImported(rev)) => editor
+            .as_deref()
+            .is_some_and(|e| e.baker_rigs_ready_for_rev == Some(rev)),
+    };
+    if !speakers_allowed {
+        for (_, mut vis) in &mut existing {
+            *vis = Visibility::Hidden;
+        }
+        return;
+    }
+
     if sync_state.synced_revision == audio.visual_revision && !existing.is_empty() {
+        for (_, mut vis) in &mut existing {
+            if *vis != Visibility::Inherited {
+                *vis = Visibility::Inherited;
+            }
+        }
         return;
     }
     sync_state.synced_revision = audio.visual_revision;
 
-    for e in &existing {
+    for (e, _) in &existing {
         commands.entity(e).despawn();
     }
 

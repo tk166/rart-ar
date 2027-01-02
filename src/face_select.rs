@@ -79,10 +79,18 @@ impl FaceMaterial {
         }
     }
 
-    /// 1 kHz 吸声系数（伪彩 QC 视图与 HUD 摘要使用）。
+    /// 1 kHz 吸声系数（兼容旧路径与单测使用）。
+    #[allow(dead_code)]
     #[inline]
     pub fn alpha_1k(&self) -> f32 {
         self.alpha[3].clamp(0.0, 1.0)
+    }
+
+    /// 6 频段平均吸声系数 Mean α（用于逐面列表彩色胶囊与热力图默认频段）。
+    #[inline]
+    pub fn mean_alpha(&self) -> f32 {
+        let sum: f32 = self.alpha.iter().map(|a| a.clamp(0.0, 1.0)).sum();
+        (sum / 6.0).clamp(0.0, 1.0)
     }
 
     /// 规范化副本（有限性 + `0..=1` 夹紧）：登记进材质表 / 持久化 / 导出前统一清洗。
@@ -114,6 +122,7 @@ impl FaceMaterial {
     }
 
     /// 6 段等效吸声量 `α · S`（m² 赛宾）——A/B 对比与房间统计使用。
+    #[allow(dead_code)]
     pub fn absorption_sabins(&self, area_m2: f64) -> [f64; 6] {
         std::array::from_fn(|i| self.alpha[i] as f64 * area_m2)
     }
@@ -443,6 +452,428 @@ impl UnionFind {
     }
 }
 
+// ───────────────────────────── 轻量级纯 Rust 三角形 AABB BVH ─────────────────────────────
+
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    aabb_min: [f64; 3],
+    aabb_max: [f64; 3],
+    /// 叶子节点时 `count > 0` 且 `left_or_first` 为 `prim_indices` 起始下标；
+    /// 内部节点时 `count == 0`，左子节点为 `left_or_first`，右子节点为 `left_or_first + 1`。
+    left_or_first: u32,
+    count: u32,
+}
+
+/// 轻量级平坦数组 AABB BVH：在网格载入/重标定时构建一次，支持 O(log N) 最近命中与 X-Ray 全命中射线求交。
+#[derive(Debug, Clone, Default)]
+pub struct TriangleBvh {
+    nodes: Vec<BvhNode>,
+    prim_indices: Vec<u32>,
+}
+
+#[inline]
+fn ray_aabb_hit(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    aabb_min: [f64; 3],
+    aabb_max: [f64; 3],
+    t_max: f64,
+) -> Option<f64> {
+    let mut tmin = 0.0_f64;
+    let mut tmax = t_max;
+    for a in 0..3 {
+        if dir[a].abs() < 1e-12 {
+            if origin[a] < aabb_min[a] || origin[a] > aabb_max[a] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / dir[a];
+        let t1 = (aabb_min[a] - origin[a]) * inv;
+        let t2 = (aabb_max[a] - origin[a]) * inv;
+        let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+        tmin = tmin.max(lo);
+        tmax = tmax.min(hi);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    Some(tmin)
+}
+
+#[inline]
+fn ray_tri_intersect(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    origin: [f64; 3],
+    dir: [f64; 3],
+    t_max: f64,
+) -> Option<f64> {
+    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let h = [
+        dir[1] * e2[2] - dir[2] * e2[1],
+        dir[2] * e2[0] - dir[0] * e2[2],
+        dir[0] * e2[1] - dir[1] * e2[0],
+    ];
+    let a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = [origin[0] - p0[0], origin[1] - p0[1], origin[2] - p0[2]];
+    let u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+        return None;
+    }
+    let q = [
+        s[1] * e1[2] - s[2] * e1[1],
+        s[2] * e1[0] - s[0] * e1[2],
+        s[0] * e1[1] - s[1] * e1[0],
+    ];
+    let v = f * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]);
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return None;
+    }
+    let t_hit = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+    if t_hit > 1e-6 && t_hit < t_max {
+        Some(t_hit)
+    } else {
+        None
+    }
+}
+
+impl TriangleBvh {
+    const LEAF_SIZE: usize = 8;
+
+    pub fn build(vertices: &[[f64; 3]], triangles: &[[usize; 3]], centroids: &[[f64; 3]]) -> Self {
+        let n = triangles.len();
+        if n == 0 || vertices.is_empty() {
+            return Self::default();
+        }
+        let mut tri_min = vec![[0.0_f64; 3]; n];
+        let mut tri_max = vec![[0.0_f64; 3]; n];
+        for (ti, t) in triangles.iter().enumerate() {
+            if let (Some(&p0), Some(&p1), Some(&p2)) = (
+                vertices.get(t[0]),
+                vertices.get(t[1]),
+                vertices.get(t[2]),
+            ) {
+                tri_min[ti] = [
+                    p0[0].min(p1[0]).min(p2[0]),
+                    p0[1].min(p1[1]).min(p2[1]),
+                    p0[2].min(p1[2]).min(p2[2]),
+                ];
+                tri_max[ti] = [
+                    p0[0].max(p1[0]).max(p2[0]),
+                    p0[1].max(p1[1]).max(p2[1]),
+                    p0[2].max(p1[2]).max(p2[2]),
+                ];
+            }
+        }
+        let mut prim_indices: Vec<u32> = (0..n as u32).collect();
+        let mut nodes: Vec<BvhNode> = Vec::with_capacity((n / 4).max(8) * 2);
+        nodes.push(BvhNode {
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            left_or_first: 0,
+            count: n as u32,
+        });
+        Self::build_node(
+            0,
+            0,
+            n,
+            &mut nodes,
+            &mut prim_indices,
+            &tri_min,
+            &tri_max,
+            centroids,
+        );
+        Self {
+            nodes,
+            prim_indices,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_node(
+        node_idx: usize,
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<BvhNode>,
+        prim_indices: &mut [u32],
+        tri_min: &[[f64; 3]],
+        tri_max: &[[f64; 3]],
+        centroids: &[[f64; 3]],
+    ) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut c_lo = [f64::INFINITY; 3];
+        let mut c_hi = [f64::NEG_INFINITY; 3];
+        for &ti in &prim_indices[start..end] {
+            let i = ti as usize;
+            let b0 = tri_min[i];
+            let b1 = tri_max[i];
+            let c = centroids[i];
+            for a in 0..3 {
+                lo[a] = lo[a].min(b0[a]);
+                hi[a] = hi[a].max(b1[a]);
+                c_lo[a] = c_lo[a].min(c[a]);
+                c_hi[a] = c_hi[a].max(c[a]);
+            }
+        }
+        let count = end - start;
+        if count <= Self::LEAF_SIZE {
+            nodes[node_idx] = BvhNode {
+                aabb_min: lo,
+                aabb_max: hi,
+                left_or_first: start as u32,
+                count: count as u32,
+            };
+            return;
+        }
+        let ext = [c_hi[0] - c_lo[0], c_hi[1] - c_lo[1], c_hi[2] - c_lo[2]];
+        let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+            0
+        } else if ext[1] >= ext[2] {
+            1
+        } else {
+            2
+        };
+        if ext[axis] <= 1e-12 {
+            nodes[node_idx] = BvhNode {
+                aabb_min: lo,
+                aabb_max: hi,
+                left_or_first: start as u32,
+                count: count as u32,
+            };
+            return;
+        }
+        let mid = start + count / 2;
+        prim_indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            centroids[a as usize][axis].total_cmp(&centroids[b as usize][axis])
+        });
+        let left_idx = nodes.len();
+        nodes.push(BvhNode {
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            left_or_first: 0,
+            count: 0,
+        });
+        nodes.push(BvhNode {
+            aabb_min: [0.0; 3],
+            aabb_max: [0.0; 3],
+            left_or_first: 0,
+            count: 0,
+        });
+        nodes[node_idx] = BvhNode {
+            aabb_min: lo,
+            aabb_max: hi,
+            left_or_first: left_idx as u32,
+            count: 0,
+        };
+        Self::build_node(
+            left_idx,
+            start,
+            mid,
+            nodes,
+            prim_indices,
+            tri_min,
+            tri_max,
+            centroids,
+        );
+        Self::build_node(
+            left_idx + 1,
+            mid,
+            end,
+            nodes,
+            prim_indices,
+            tri_min,
+            tri_max,
+            centroids,
+        );
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// O(log N) 最近命中射线求交，返回 `(t_hit, tri_idx)`。
+    pub fn raycast_closest(
+        &self,
+        vertices: &[[f64; 3]],
+        triangles: &[[usize; 3]],
+        origin: [f64; 3],
+        dir: [f64; 3],
+        max_t: f64,
+    ) -> Option<(f64, u32)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_t = max_t;
+        let mut best_tri: Option<u32> = None;
+        let mut stack = [0usize; 64];
+        let mut sp = 0usize;
+        if ray_aabb_hit(origin, dir, self.nodes[0].aabb_min, self.nodes[0].aabb_max, best_t)
+            .is_none()
+        {
+            return None;
+        }
+        stack[sp] = 0;
+        sp += 1;
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp]];
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                for &ti in &self.prim_indices[first..end] {
+                    let Some(t) = triangles.get(ti as usize) else { continue };
+                    let (Some(&p0), Some(&p1), Some(&p2)) = (
+                        vertices.get(t[0]),
+                        vertices.get(t[1]),
+                        vertices.get(t[2]),
+                    ) else {
+                        continue;
+                    };
+                    if let Some(hit_t) = ray_tri_intersect(p0, p1, p2, origin, dir, best_t) {
+                        best_t = hit_t;
+                        best_tri = Some(ti);
+                    }
+                }
+            } else {
+                let left = node.left_or_first as usize;
+                let right = left + 1;
+                let hl = ray_aabb_hit(
+                    origin,
+                    dir,
+                    self.nodes[left].aabb_min,
+                    self.nodes[left].aabb_max,
+                    best_t,
+                );
+                let hr = ray_aabb_hit(
+                    origin,
+                    dir,
+                    self.nodes[right].aabb_min,
+                    self.nodes[right].aabb_max,
+                    best_t,
+                );
+                match (hl, hr) {
+                    (Some(tl), Some(tr)) => {
+                        // 先压远节点、后压近节点，优先遍历近子树以尽早收紧 best_t
+                        if tl <= tr {
+                            if sp + 2 <= stack.len() {
+                                stack[sp] = right;
+                                stack[sp + 1] = left;
+                                sp += 2;
+                            }
+                        } else if sp + 2 <= stack.len() {
+                            stack[sp] = left;
+                            stack[sp + 1] = right;
+                            sp += 2;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if sp < stack.len() {
+                            stack[sp] = left;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if sp < stack.len() {
+                            stack[sp] = right;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        best_tri.map(|ti| (best_t, ti))
+    }
+
+    /// O(log N) 穿透（X-Ray）射线求交：收集沿射线命中的所有三角形索引。
+    pub fn raycast_all(
+        &self,
+        vertices: &[[f64; 3]],
+        triangles: &[[usize; 3]],
+        origin: [f64; 3],
+        dir: [f64; 3],
+        out: &mut Vec<u32>,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        if ray_aabb_hit(
+            origin,
+            dir,
+            self.nodes[0].aabb_min,
+            self.nodes[0].aabb_max,
+            f64::INFINITY,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let mut stack = [0usize; 64];
+        let mut sp = 0usize;
+        stack[sp] = 0;
+        sp += 1;
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp]];
+            if node.count > 0 {
+                let first = node.left_or_first as usize;
+                let end = first + node.count as usize;
+                for &ti in &self.prim_indices[first..end] {
+                    let Some(t) = triangles.get(ti as usize) else { continue };
+                    let (Some(&p0), Some(&p1), Some(&p2)) = (
+                        vertices.get(t[0]),
+                        vertices.get(t[1]),
+                        vertices.get(t[2]),
+                    ) else {
+                        continue;
+                    };
+                    if ray_tri_intersect(p0, p1, p2, origin, dir, f64::INFINITY).is_some() {
+                        out.push(ti);
+                    }
+                }
+            } else {
+                let left = node.left_or_first as usize;
+                let right = left + 1;
+                if ray_aabb_hit(
+                    origin,
+                    dir,
+                    self.nodes[left].aabb_min,
+                    self.nodes[left].aabb_max,
+                    f64::INFINITY,
+                )
+                .is_some()
+                    && sp < stack.len()
+                {
+                    stack[sp] = left;
+                    sp += 1;
+                }
+                if ray_aabb_hit(
+                    origin,
+                    dir,
+                    self.nodes[right].aabb_min,
+                    self.nodes[right].aabb_max,
+                    f64::INFINITY,
+                )
+                .is_some()
+                    && sp < stack.len()
+                {
+                    stack[sp] = right;
+                    sp += 1;
+                }
+            }
+        }
+    }
+}
+
 // ───────────────────────────── 选择拓扑 ─────────────────────────────
 
 /// 选择拓扑（房间载入时一次性预计算；10k+ 三角形构建 < 15 ms）。
@@ -463,6 +894,8 @@ pub struct MeshSelectionTopology {
     pub total_area_m2: f64,
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
+    /// 轻量级平坦 AABB BVH（导入/重标定时构建一次，支撑实时点选与 48×48 框选射线网格）。
+    pub bvh: TriangleBvh,
 }
 
 impl MeshSelectionTopology {
@@ -494,6 +927,7 @@ impl MeshSelectionTopology {
             total_area_m2: 0.0,
             bbox_min: [0.0; 3],
             bbox_max: [0.0; 3],
+            bvh: TriangleBvh::default(),
         };
         if tri_count == 0 {
             return topo;
@@ -601,6 +1035,8 @@ impl MeshSelectionTopology {
             topo.component_of_tri[ti] = id;
         }
         topo.component_count = remap.len();
+        // 5. 构建平坦数组 AABB BVH（加速单点拾取与 2D 混合框选）
+        topo.bvh = TriangleBvh::build(vertices, triangles, &topo.centroids);
         topo
     }
 
@@ -746,7 +1182,7 @@ impl MeshSelectionTopology {
         changed
     }
 
-    /// 射线拾取（Möller–Trumbore，返回最近命中的三角形索引）。
+    /// 射线拾取（优先走 BVH O(log N) 加速，返回最近命中的三角形索引）。
     pub fn raycast(
         &self,
         vertices: &[[f64; 3]],
@@ -754,50 +1190,91 @@ impl MeshSelectionTopology {
         origin: [f64; 3],
         dir: [f64; 3],
     ) -> Option<u32> {
+        if !self.bvh.is_empty() {
+            return self
+                .bvh
+                .raycast_closest(vertices, triangles, origin, dir, f64::INFINITY)
+                .map(|(_, ti)| ti);
+        }
         let mut best: Option<(f64, u32)> = None;
         for (ti, t) in triangles.iter().enumerate() {
-            let (Some(p0), Some(p1), Some(p2)) = (
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
                 vertices.get(t[0]),
                 vertices.get(t[1]),
                 vertices.get(t[2]),
             ) else {
                 continue;
             };
-            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-            let h = [
-                dir[1] * e2[2] - dir[2] * e2[1],
-                dir[2] * e2[0] - dir[0] * e2[2],
-                dir[0] * e2[1] - dir[1] * e2[0],
-            ];
-            let a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
-            if a.abs() < 1e-12 {
-                continue;
-            }
-            let f = 1.0 / a;
-            let s = [origin[0] - p0[0], origin[1] - p0[1], origin[2] - p0[2]];
-            let u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
-            if !(-1e-9..=1.0 + 1e-9).contains(&u) {
-                continue;
-            }
-            let q = [
-                s[1] * e1[2] - s[2] * e1[1],
-                s[2] * e1[0] - s[0] * e1[2],
-                s[0] * e1[1] - s[1] * e1[0],
-            ];
-            let v = f * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]);
-            if v < -1e-9 || u + v > 1.0 + 1e-9 {
-                continue;
-            }
-            let t_hit = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
-            if t_hit <= 1e-6 {
-                continue;
-            }
-            if best.map(|(bt, _)| t_hit < bt).unwrap_or(true) {
+            if let Some(t_hit) = ray_tri_intersect(
+                p0,
+                p1,
+                p2,
+                origin,
+                dir,
+                best.map(|(bt, _)| bt).unwrap_or(f64::INFINITY),
+            ) {
                 best = Some((t_hit, ti as u32));
             }
         }
         best.map(|(_, ti)| ti)
+    }
+
+    /// 射线拾取（带精确距离返回，供可见性遮挡校验使用）。
+    pub fn raycast_with_distance(
+        &self,
+        vertices: &[[f64; 3]],
+        triangles: &[[usize; 3]],
+        origin: [f64; 3],
+        dir: [f64; 3],
+        max_t: f64,
+    ) -> Option<(f64, u32)> {
+        if !self.bvh.is_empty() {
+            return self
+                .bvh
+                .raycast_closest(vertices, triangles, origin, dir, max_t);
+        }
+        let mut best: Option<(f64, u32)> = None;
+        for (ti, t) in triangles.iter().enumerate() {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                vertices.get(t[0]),
+                vertices.get(t[1]),
+                vertices.get(t[2]),
+            ) else {
+                continue;
+            };
+            let limit = best.map(|(bt, _)| bt).unwrap_or(max_t);
+            if let Some(t_hit) = ray_tri_intersect(p0, p1, p2, origin, dir, limit) {
+                best = Some((t_hit, ti as u32));
+            }
+        }
+        best
+    }
+
+    /// 穿透射线求交（X-Ray 模式：返回沿射线命中的所有三角形索引）。
+    pub fn raycast_all(
+        &self,
+        vertices: &[[f64; 3]],
+        triangles: &[[usize; 3]],
+        origin: [f64; 3],
+        dir: [f64; 3],
+        out: &mut Vec<u32>,
+    ) {
+        if !self.bvh.is_empty() {
+            self.bvh.raycast_all(vertices, triangles, origin, dir, out);
+            return;
+        }
+        for (ti, t) in triangles.iter().enumerate() {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                vertices.get(t[0]),
+                vertices.get(t[1]),
+                vertices.get(t[2]),
+            ) else {
+                continue;
+            };
+            if ray_tri_intersect(p0, p1, p2, origin, dir, f64::INFINITY).is_some() {
+                out.push(ti as u32);
+            }
+        }
     }
 
     /// 拓扑构建耗时与规模摘要（HUD 显示）。
@@ -937,34 +1414,292 @@ pub fn select_screen_rect(
     out
 }
 
-// ───────────────────────────── 伪彩 QC ─────────────────────────────
+/// 2D 混合矩形框选（Baker `BoxSelect` 核心算法）：
+/// 1. 密集视口射线网格（约 5 px 步长，封顶 `48 × 48` 条射线，`visible_only` 取最近命中 / X-Ray 取全命中），
+///    保证**顶点全落在框外的巨型墙面/地板**也能精准命中；
+/// 2. 并集：所有投影形心或任意投影顶点落在框内的三角形（`visible_only` 下经 BVH 最近命中可见性校验，
+///    剔除被前墙遮挡的背面墙），保证**落在射线采样间隙里的微小细长面**零漏选。
+#[allow(clippy::too_many_arguments)]
+pub fn select_screen_box_hybrid<F>(
+    topology: &MeshSelectionTopology,
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    projector: &ScreenProjector,
+    ray_for_px: F,
+    camera_origin_rart: [f64; 3],
+    min_px: [f32; 2],
+    max_px: [f32; 2],
+    visible_only: bool,
+) -> Vec<u32>
+where
+    F: Fn([f32; 2]) -> Option<([f64; 3], [f64; 3])>,
+{
+    let n = triangles.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let x0 = min_px[0].min(max_px[0]);
+    let x1 = min_px[0].max(max_px[0]);
+    let y0 = min_px[1].min(max_px[1]);
+    let y1 = min_px[1].max(max_px[1]);
+    let w = (x1 - x0).max(1.0);
+    let h = (y1 - y0).max(1.0);
 
-/// 1 kHz 吸声系数伪彩映射：蓝（α≈0，强反射）→ 橙（α≈1，强吸声）。
-pub fn false_color_1k(alpha: f32) -> [f32; 3] {
-    let a = alpha.clamp(0.0, 1.0);
-    const BLUE: [f32; 3] = [0.12, 0.32, 0.95];
-    const TEAL: [f32; 3] = [0.15, 0.80, 0.72];
-    const AMBER: [f32; 3] = [0.97, 0.80, 0.18];
-    const ORANGE: [f32; 3] = [1.00, 0.38, 0.04];
-    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| {
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-    };
-    if a < 0.5 {
-        lerp(BLUE, TEAL, a * 2.0)
-    } else if a < 0.75 {
-        lerp(TEAL, AMBER, (a - 0.5) * 4.0)
-    } else {
-        lerp(AMBER, ORANGE, (a - 0.75) * 4.0)
+    let mut hit_flags = vec![false; n];
+
+    // (a) 密集视口射线网格（~5 px 步长，最多 48×48 射线）
+    let nx = ((w / 5.0).ceil() as usize).clamp(2, 48);
+    let ny = ((h / 5.0).ceil() as usize).clamp(2, 48);
+    let mut xray_buf = Vec::new();
+    for iy in 0..ny {
+        let py = y0 + (iy as f32 + 0.5) * h / ny as f32;
+        for ix in 0..nx {
+            let px = x0 + (ix as f32 + 0.5) * w / nx as f32;
+            let Some((orig, dir)) = ray_for_px([px, py]) else {
+                continue;
+            };
+            if visible_only {
+                if let Some(ti) = topology.raycast(vertices, triangles, orig, dir) {
+                    if let Some(f) = hit_flags.get_mut(ti as usize) {
+                        *f = true;
+                    }
+                }
+            } else {
+                xray_buf.clear();
+                topology.raycast_all(vertices, triangles, orig, dir, &mut xray_buf);
+                for &ti in &xray_buf {
+                    if let Some(f) = hit_flags.get_mut(ti as usize) {
+                        *f = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // (b) 投影形心 / 任意投影顶点落在框内的三角形（弥补射线网格间隙中的微小细长面）
+    let in_rect = |sp: [f32; 2]| sp[0] >= x0 && sp[0] <= x1 && sp[1] >= y0 && sp[1] <= y1;
+    for (ti, t) in triangles.iter().enumerate() {
+        if hit_flags[ti] {
+            continue;
+        }
+        let Some(&centroid) = topology.centroids.get(ti) else {
+            continue;
+        };
+        let mut sample_pt: Option<[f64; 3]> = None;
+        if let Some(sp) = projector.project(centroid) {
+            if in_rect(sp) {
+                sample_pt = Some(centroid);
+            }
+        }
+        if sample_pt.is_none() {
+            for &vi in t {
+                if let Some(&vp) = vertices.get(vi) {
+                    if let Some(sp) = projector.project(vp) {
+                        if in_rect(sp) {
+                            // [M4] 向形心内收以避免擦过共享顶点/共享边，但保证内收后的采样点
+                            // 投影仍然严格落在框选矩形内部（若 15% 超出框外则二分缩减步长）。
+                            let mut chosen = vp;
+                            for factor in [0.15_f64, 0.075, 0.0375, 0.015] {
+                                let cand = [
+                                    vp[0] * (1.0 - factor) + centroid[0] * factor,
+                                    vp[1] * (1.0 - factor) + centroid[1] * factor,
+                                    vp[2] * (1.0 - factor) + centroid[2] * factor,
+                                ];
+                                if projector.project(cand).is_some_and(in_rect) {
+                                    chosen = cand;
+                                    break;
+                                }
+                            }
+                            sample_pt = Some(chosen);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(target) = sample_pt else {
+            continue;
+        };
+        if !visible_only {
+            hit_flags[ti] = true;
+            continue;
+        }
+        // 可见性射线测试（0.05 mm 容差，防止紧邻双层墙被误判可见）
+        const VIS_TOL_M: f64 = 5e-5;
+        let d = [
+            target[0] - camera_origin_rart[0],
+            target[1] - camera_origin_rart[1],
+            target[2] - camera_origin_rart[2],
+        ];
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if dist < 1e-6 {
+            hit_flags[ti] = true;
+            continue;
+        }
+        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+        match topology.raycast_with_distance(
+            vertices,
+            triangles,
+            camera_origin_rart,
+            dir,
+            dist + VIS_TOL_M,
+        ) {
+            Some((hit_t, hit_ti)) => {
+                if hit_ti == ti as u32 || hit_t >= dist - VIS_TOL_M {
+                    hit_flags[ti] = true;
+                }
+            }
+            None => {
+                hit_flags[ti] = true;
+            }
+        }
+    }
+
+    hit_flags
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, hit)| hit.then_some(i as u32))
+        .collect()
+}
+
+// ───────────────────────────── α 吸声伪彩热力图 ─────────────────────────────
+
+/// 声学吸声系数 α 热力图频段选择（均值 + 6 个倍频程中心频段）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AlphaHeatmapBand {
+    #[default]
+    Mean,
+    Hz125,
+    Hz250,
+    Hz500,
+    Hz1000,
+    Hz2000,
+    Hz4000,
+}
+
+impl AlphaHeatmapBand {
+    pub const ALL: [Self; 7] = [
+        Self::Mean,
+        Self::Hz125,
+        Self::Hz250,
+        Self::Hz500,
+        Self::Hz1000,
+        Self::Hz2000,
+        Self::Hz4000,
+    ];
+
+    #[inline]
+    pub fn slider_index(self) -> usize {
+        match self {
+            Self::Mean => 0,
+            Self::Hz125 => 1,
+            Self::Hz250 => 2,
+            Self::Hz500 => 3,
+            Self::Hz1000 => 4,
+            Self::Hz2000 => 5,
+            Self::Hz4000 => 6,
+        }
+    }
+
+    #[inline]
+    pub fn from_slider_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Mean)
+    }
+
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Mean => "Avg",
+            Self::Hz125 => "125 Hz",
+            Self::Hz250 => "250 Hz",
+            Self::Hz500 => "500 Hz",
+            Self::Hz1000 => "1 kHz",
+            Self::Hz2000 => "2 kHz",
+            Self::Hz4000 => "4 kHz",
+        }
+    }
+
+    #[inline]
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Mean, true) => "全频均值 (Avg)",
+            (Self::Mean, false) => "Mean (Avg)",
+            (Self::Hz125, _) => "125 Hz",
+            (Self::Hz250, _) => "250 Hz",
+            (Self::Hz500, _) => "500 Hz",
+            (Self::Hz1000, _) => "1 kHz",
+            (Self::Hz2000, _) => "2 kHz",
+            (Self::Hz4000, _) => "4 kHz",
+        }
+    }
+
+    /// 提取指定频段的吸声系数 α ∈ [0, 1]。
+    #[inline]
+    pub fn alpha_of(self, mat: &FaceMaterial) -> f32 {
+        match self {
+            Self::Mean => mat.mean_alpha(),
+            Self::Hz125 => mat.alpha[0].clamp(0.0, 1.0),
+            Self::Hz250 => mat.alpha[1].clamp(0.0, 1.0),
+            Self::Hz500 => mat.alpha[2].clamp(0.0, 1.0),
+            Self::Hz1000 => mat.alpha[3].clamp(0.0, 1.0),
+            Self::Hz2000 => mat.alpha[4].clamp(0.0, 1.0),
+            Self::Hz4000 => mat.alpha[5].clamp(0.0, 1.0),
+        }
     }
 }
 
-/// 未分配材质的洋红警示色（伪彩 QC 视图）。
-pub const UNASSIGNED_MAGENTA: [f32; 3] = [0.96, 0.09, 0.86];
+/// 共享吸声系数 α 伪彩热力图色带：
+/// `0.00` 深蓝 → `0.25` 青绿 → `0.50` 亮黄 → `0.75` 橙色 → `1.00` 深红。
+pub fn alpha_to_heatmap_rgb(alpha: f32) -> [f32; 3] {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    const C0: [f32; 3] = [0.09, 0.24, 0.88]; // 0.00 deep blue
+    const C1: [f32; 3] = [0.08, 0.76, 0.78]; // 0.25 cyan-teal
+    const C2: [f32; 3] = [0.97, 0.88, 0.16]; // 0.50 yellow
+    const C3: [f32; 3] = [0.98, 0.48, 0.08]; // 0.75 orange
+    const C4: [f32; 3] = [0.86, 0.10, 0.20]; // 1.00 crimson
+    let lerp = |u: [f32; 3], v: [f32; 3], t: f32| {
+        [
+            u[0] + (v[0] - u[0]) * t,
+            u[1] + (v[1] - u[1]) * t,
+            u[2] + (v[2] - u[2]) * t,
+        ]
+    };
+    if a < 0.25 {
+        lerp(C0, C1, a * 4.0)
+    } else if a < 0.50 {
+        lerp(C1, C2, (a - 0.25) * 4.0)
+    } else if a < 0.75 {
+        lerp(C2, C3, (a - 0.50) * 4.0)
+    } else {
+        lerp(C3, C4, (a - 0.75) * 4.0)
+    }
+}
 
-/// 伪彩 QC 叠加层沿法向的偏移（m）：确保热力图永不与房间壳体共面 Z-fighting。
+/// 未分配材质的鲜明洋红警示色（热力图视图与逐面列表胶囊共用）。
+pub const UNASSIGNED_MAGENTA: [f32; 3] = [0.76, 0.22, 0.76];
+
+/// sRGB [0..1] → 线性 RGBA（用于 Bevy `Mesh::ATTRIBUTE_COLOR` 顶点色，确保 3D 热力图与 2D egui 色标一致）。
+#[inline]
+pub fn srgb_to_linear_rgba(rgb: [f32; 3]) -> [f32; 4] {
+    Color::srgb(rgb[0], rgb[1], rgb[2]).to_linear().to_f32_array()
+}
+
+/// 兼容旧名：`false_color_1k` 直接委托至共享 `alpha_to_heatmap_rgb`。
+#[allow(dead_code)]
+#[inline]
+pub fn false_color_1k(alpha: f32) -> [f32; 3] {
+    alpha_to_heatmap_rgb(alpha)
+}
+
+/// 历史常量（现热力图改为隐藏原壳体并在原面双面渲染，保留供分层单测参考）。
+#[allow(dead_code)]
 pub const QC_OVERLAY_OFFSET_M: f64 = 0.0025;
 
-// ───────────────────────────── 选择工具与状态 ─────────────────────────────
+// ───────────────────────────── 选择工具、修饰键与逐面列表状态 ─────────────────────────────
 
 /// L1 分组/材质列表条目（名称 + 三角形集合 + 面积）。
 #[derive(Debug, Clone, PartialEq)]
@@ -974,36 +1709,137 @@ pub struct FaceGroupStat {
     pub area_m2: f64,
 }
 
-/// 面选择工具。
+/// 面选择模式（Baker `② Materials` 默认激活 `BoxSelect` 2D 矩形框选）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FaceSelectTool {
-    /// L2：单击 + 共面 BFS 洪泛。
+pub enum SelectionMode {
+    /// 2D 矩形框选（左键拖框批量选面 / 单击点选，Baker 默认）。
     #[default]
-    CoplanarFlood,
-    /// L3：单击 + 连通分量（`L`）。
+    BoxSelect,
+    /// 单击点选单个三角形。
+    Click,
+    /// L2：单击 + 共面 BFS 洪泛。
+    Coplanar,
+    /// L3：单击 + 连通分量。
     Component,
-    /// L4：屏空间圆形笔刷（`C` + 滚轮调半径）。
-    CircleBrush,
-    /// L4：屏空间框选（`B` 拖拽）。
-    Marquee,
+    /// L4：屏空间圆形笔刷（滚轮调半径）。
+    Brush,
 }
 
-impl FaceSelectTool {
+/// 兼容别名：`FaceSelectTool` 即 `SelectionMode`。
+#[allow(dead_code)]
+pub type FaceSelectTool = SelectionMode;
+
+impl SelectionMode {
+    pub const ALL: [Self; 5] = [
+        Self::BoxSelect,
+        Self::Click,
+        Self::Coplanar,
+        Self::Component,
+        Self::Brush,
+    ];
+
     pub fn label(self, is_zh: bool) -> &'static str {
         match (self, is_zh) {
-            (Self::CoplanarFlood, true) => "共面洪泛 (L2)",
-            (Self::Component, true) => "连通分量 (L3 · L)",
-            (Self::CircleBrush, true) => "圆形笔刷 (L4 · C)",
-            (Self::Marquee, true) => "框选 (L4 · B)",
-            (Self::CoplanarFlood, false) => "Coplanar Flood (L2)",
-            (Self::Component, false) => "Component (L3 · L)",
-            (Self::CircleBrush, false) => "Circle Brush (L4 · C)",
-            (Self::Marquee, false) => "Marquee (L4 · B)",
+            (Self::BoxSelect, true) => "矩形框选",
+            (Self::Click, true) => "点选",
+            (Self::Coplanar, true) => "共面",
+            (Self::Component, true) => "连通",
+            (Self::Brush, true) => "笔刷",
+            (Self::BoxSelect, false) => "Box Select",
+            (Self::Click, false) => "Click",
+            (Self::Coplanar, false) => "Coplanar",
+            (Self::Component, false) => "Component",
+            (Self::Brush, false) => "Brush",
         }
     }
 }
 
-/// 面材质画师全局状态（5 层选择漏斗 + 6 段材质 + 撤销/重做 + 伪彩 QC）。
+/// 标准多选修饰操作语义（所有 3D 工具与逐面列表统一遵守）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionOp {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+    Toggle,
+}
+
+/// `② Materials` 面板子标签：逐面虚拟列表 vs L1 材质分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaterialsPanelTab {
+    #[default]
+    Faces,
+    Groups,
+}
+
+impl MaterialsPanelTab {
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Faces, true) => "逐面列表",
+            (Self::Groups, true) => "材质分组",
+            (Self::Faces, false) => "Faces",
+            (Self::Groups, false) => "Groups",
+        }
+    }
+}
+
+/// 逐面列表过滤器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FaceListFilter {
+    #[default]
+    All,
+    Unassigned,
+    Selected,
+}
+
+impl FaceListFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Unassigned, Self::Selected];
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::All, true) => "全部",
+            (Self::Unassigned, true) => "未分配",
+            (Self::Selected, true) => "已选",
+            (Self::All, false) => "All",
+            (Self::Unassigned, false) => "Unassigned",
+            (Self::Selected, false) => "Selected",
+        }
+    }
+}
+
+/// 逐面列表排序方式（仅在脏标记为 true 时重算一次，绝不逐帧排序）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FaceListSort {
+    #[default]
+    IndexAsc,
+    AreaDesc,
+    MeanAlphaAsc,
+    MeanAlphaDesc,
+}
+
+impl FaceListSort {
+    pub const ALL: [Self; 4] = [
+        Self::IndexAsc,
+        Self::AreaDesc,
+        Self::MeanAlphaAsc,
+        Self::MeanAlphaDesc,
+    ];
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::IndexAsc, true) => "面编号 #",
+            (Self::AreaDesc, true) => "面积 ↓ (m²)",
+            (Self::MeanAlphaAsc, true) => "均值 α ↑",
+            (Self::MeanAlphaDesc, true) => "均值 α ↓",
+            (Self::IndexAsc, false) => "Face #",
+            (Self::AreaDesc, false) => "Area ↓ (m²)",
+            (Self::MeanAlphaAsc, false) => "Mean α ↑",
+            (Self::MeanAlphaDesc, false) => "Mean α ↓",
+        }
+    }
+}
+
+/// 面材质画师全局状态（2D 混合框选 + 多层选择漏斗 + 6 段材质 + 撤销/重做 + α 伪彩热力图 + 虚拟化逐面列表）。
 #[derive(Resource)]
 pub struct FacePainterState {
     pub topology: MeshSelectionTopology,
@@ -1013,32 +1849,29 @@ pub struct FacePainterState {
     pub vertices: Vec<[f64; 3]>,
     pub triangles: Vec<[usize; 3]>,
     /// 逐三角形材质表下标（`None` = 未分配），指向 [`Self::palette`]。
-    ///
-    /// 02 整改：**不再只存预设序号**。滑块细调后的 6 段 α/s 必须原样保留，
-    /// 因此槽位改为「本会话唯一材质表」的下标（同名异值的两组系数各占一项）。
     pub slots: Vec<Option<u8>>,
     /// 唯一材质表（名称 + 6 段 α + 6 段 s），`slots` 用它的下标。
-    ///
-    /// 只在加载 / 赋值 / 工程恢复时按**完整材质值**登记；撤销、重做、伪彩 QC 与导出
-    /// 全部读这一份数据，因此不会再出现「滑块调过、导出却按预设名重建」的脱节。
     pub palette: Vec<FaceMaterial>,
+    /// 当前选中三角形列表（始终保持升序且去重，支持 O(log N) 查询与 O(N+M) 集合运算）。
     pub selection: Vec<u32>,
-    pub tool: FaceSelectTool,
+    pub tool: SelectionMode,
     /// L2 二面角阈值（2°–35°，默认 10°）。
     pub dihedral_deg: f32,
     /// L2 是否限制为同一视觉材质。
     pub same_material_only: bool,
     /// L4 笔刷半径（px）。
     pub brush_radius_px: f32,
-    /// L4 是否启用前向遮挡剔除。
-    pub front_occlusion: bool,
+    /// 仅选中可见正面（默认 `true`）；关闭则为穿透选中（X-Ray）。
+    pub visible_only: bool,
     /// L5 微小面阈值（m²）。
     pub tiny_area_m2: f64,
-    /// 声学伪彩 QC 视图开关。
+    /// α 声学吸声伪彩热力图开关。
     pub qc_view: bool,
-    /// QC 网格需要重建。
+    /// 热力图显示频段（默认 `Mean` 全频均值，可切换 125 Hz..4 kHz）。
+    pub heatmap_band: AlphaHeatmapBand,
+    /// 热力图网格需要重建。
     pub qc_dirty: bool,
-    /// QC 洋红闪烁相位（0/1 交替）。
+    /// 热力图洋红闪烁相位（0/1 交替）。
     pub qc_blink_phase: u32,
     /// 当前用于赋值的新面材质预设。
     pub active_preset: AcousticPreset,
@@ -1050,19 +1883,36 @@ pub struct FacePainterState {
     pub status: Option<String>,
     /// 上次笔刷位置（`>= 3 px` 移动节流）。
     pub last_brush_px: Option<[f32; 2]>,
-    /// marquee 起点（像素）。
+    /// 框选起点（相机视口局部像素）。
     pub marquee_start_px: Option<[f32; 2]>,
+    /// 框选当前点（相机视口局部像素）。
     pub marquee_current_px: Option<[f32; 2]>,
+    /// 框选在整窗逻辑像素坐标下的起止点（供 egui 2D 覆盖层精准绘制）。
+    pub marquee_screen_rect: Option<([f32; 2], [f32; 2])>,
+    /// 当前是否处于活动框选拖拽中（用于抑制 RMB/MMB 转向冲突）。
+    pub marquee_active: bool,
+    /// 本次左键按下是否起始于 3D 视口内（防止从 egui 滑块拖入视口误触发框选或笔刷）。
+    pub lmb_owned_by_viewport: bool,
+    /// 当前框选拖拽对应的修饰键模式（Replace / Add / Subtract）。
+    pub marquee_op: SelectionOp,
     /// 最近一次操作的耗时（ms，Gate 1 性能自检显示）。
     pub last_op_ms: f64,
     pub revision: u64,
-    /// **选区代数**：`selection` 每次变化（选择/清空/撤销/重做/换网格）自增。
-    ///
-    /// 3D 高亮网格与轮廓线只在代数变化时重建，逐帧 O(1) 早退 —— 这是
-    /// 「点击 L1 分组后立刻在 3D 里看到面高亮」的低代价前提。
+    /// 几何代数（仅在网格加载或重标定时自增；热力图切换频段/材质时不变，支持原地更新顶点色）。
+    pub geom_revision: u64,
+    /// **选区代数**：`selection` 每次变化自增，3D 高亮网格与轮廓线按需重建。
     pub selection_revision: u64,
     /// 载入的 mesh 预检报告（HUD 复用）。
     pub preflight: Option<MeshPreflightReport>,
+    // ── 虚拟化逐面列表缓存状态 ──
+    pub materials_tab: MaterialsPanelTab,
+    pub face_filter: FaceListFilter,
+    pub face_group_filter: Option<usize>,
+    pub face_sort: FaceListSort,
+    pub cached_face_rows: Vec<u32>,
+    pub face_rows_dirty: bool,
+    /// Shift+Click 范围选择的稳定三角形索引锚点（排序/筛选变更后不漂移）。
+    pub list_anchor_tri: Option<usize>,
 }
 
 impl Default for FacePainterState {
@@ -1075,13 +1925,14 @@ impl Default for FacePainterState {
             slots: Vec::new(),
             palette: Vec::new(),
             selection: Vec::new(),
-            tool: FaceSelectTool::CoplanarFlood,
+            tool: SelectionMode::BoxSelect,
             dihedral_deg: 10.0,
             same_material_only: false,
             brush_radius_px: 42.0,
-            front_occlusion: false,
+            visible_only: true,
             tiny_area_m2: TINY_FACE_AREA_M2,
             qc_view: false,
+            heatmap_band: AlphaHeatmapBand::Mean,
             qc_dirty: false,
             qc_blink_phase: 0,
             active_preset: AcousticPreset::Drywall,
@@ -1093,10 +1944,22 @@ impl Default for FacePainterState {
             last_brush_px: None,
             marquee_start_px: None,
             marquee_current_px: None,
+            marquee_screen_rect: None,
+            marquee_active: false,
+            lmb_owned_by_viewport: false,
+            marquee_op: SelectionOp::Replace,
             last_op_ms: 0.0,
             revision: 1,
+            geom_revision: 1,
             selection_revision: 1,
             preflight: None,
+            materials_tab: MaterialsPanelTab::Faces,
+            face_filter: FaceListFilter::All,
+            face_group_filter: None,
+            face_sort: FaceListSort::IndexAsc,
+            cached_face_rows: Vec::new(),
+            face_rows_dirty: true,
+            list_anchor_tri: None,
         }
     }
 }
@@ -1126,7 +1989,13 @@ impl FacePainterState {
         self.redo_stack.clear();
         self.preflight = preflight;
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
+        self.face_group_filter = None;
+        self.list_anchor_tri = None;
+        self.marquee_active = false;
+        self.lmb_owned_by_viewport = false;
         self.revision += 1;
+        self.geom_revision = self.geom_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(self.topology.summary(false));
     }
@@ -1155,13 +2024,20 @@ impl FacePainterState {
         self.selection.clear();
         self.marquee_start_px = None;
         self.marquee_current_px = None;
+        self.marquee_screen_rect = None;
+        self.marquee_active = false;
+        self.lmb_owned_by_viewport = false;
         self.last_brush_px = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.qc_view = false;
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
+        self.face_group_filter = None;
+        self.list_anchor_tri = None;
         self.preflight = preflight;
         self.revision = self.revision.wrapping_add(1);
+        self.geom_revision = self.geom_revision.wrapping_add(1);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.status = Some(self.topology.summary(false));
     }
@@ -1195,7 +2071,9 @@ impl FacePainterState {
         }
         self.preflight = preflight;
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.geom_revision = self.geom_revision.wrapping_add(1);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(self.topology.summary(false));
@@ -1261,6 +2139,7 @@ impl FacePainterState {
             }
         }
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
     }
 
     /// 材质表登记（按**完整材质值**去重），返回逐面槽位下标。
@@ -1302,35 +2181,358 @@ impl FacePainterState {
         self.groups = groups;
     }
 
-    /// L1：按分组一键选中（返回选中面数）。
-    pub fn select_group(&mut self, idx: usize) -> usize {
-        let Some(g) = self.groups.get(idx) else {
-            return 0;
+    /// O(log N) 判断三角形是否在当前选区内（`self.selection` 保持有序去重）。
+    #[inline]
+    pub fn is_selected(&self, tri: u32) -> bool {
+        self.selection.binary_search(&tri).is_ok()
+    }
+
+    /// 统一多选集合运算（替换 / 并集加选 / 差集减选 / 反选切换），始终保持 `selection` 升序无重复。
+    pub fn apply_selection(&mut self, mut incoming: Vec<u32>, op: SelectionOp) -> usize {
+        incoming.sort_unstable();
+        incoming.dedup();
+        let had_incoming = !incoming.is_empty();
+        // 确保自身有序去重（兼容单测直接赋值 self.selection）
+        self.selection.sort_unstable();
+        self.selection.dedup();
+
+        let next = match op {
+            SelectionOp::Replace => incoming,
+            SelectionOp::Add => {
+                let mut merged = Vec::with_capacity(self.selection.len() + incoming.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.selection.len() && j < incoming.len() {
+                    match self.selection[i].cmp(&incoming[j]) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(self.selection[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(incoming[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            merged.push(self.selection[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                merged.extend_from_slice(&self.selection[i..]);
+                merged.extend_from_slice(&incoming[j..]);
+                merged
+            }
+            SelectionOp::Subtract => {
+                let mut diff = Vec::with_capacity(self.selection.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.selection.len() && j < incoming.len() {
+                    match self.selection[i].cmp(&incoming[j]) {
+                        std::cmp::Ordering::Less => {
+                            diff.push(self.selection[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                diff.extend_from_slice(&self.selection[i..]);
+                diff
+            }
+            SelectionOp::Toggle => {
+                // 对称差集（已在选区内则移除，不在则加入）
+                let mut sym = Vec::with_capacity(self.selection.len() + incoming.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < self.selection.len() && j < incoming.len() {
+                    match self.selection[i].cmp(&incoming[j]) {
+                        std::cmp::Ordering::Less => {
+                            sym.push(self.selection[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            sym.push(incoming[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                sym.extend_from_slice(&self.selection[i..]);
+                sym.extend_from_slice(&incoming[j..]);
+                sym
+            }
         };
-        self.selection = g.triangles.clone();
-        self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.status = Some(format!(
-            "L1 分组「{}」: {} 面 / {:.2} m²",
-            g.name,
-            g.triangles.len(),
-            g.area_m2
-        ));
+
+        if next != self.selection || had_incoming {
+            self.selection = next;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            if self.face_filter == FaceListFilter::Selected {
+                self.face_rows_dirty = true;
+            }
+        }
         self.selection.len()
     }
 
+    /// 全选当前过滤器下可见的全部面（键盘 `Ctrl+A` 与 UI「All (Ctrl+A)」按钮共用同一路径，
+    /// 绝不越过当前过滤条件静默选中并覆盖隐藏面）。
+    pub fn select_visible_face_rows(&mut self) -> usize {
+        self.ensure_face_rows_cache();
+        let visible = self.cached_face_rows.clone();
+        let n = self.apply_selection(visible, SelectionOp::Replace);
+        self.status = Some(format!("全选当前可见 {n} 个面"));
+        n
+    }
+
+    /// 全选所有面（兼容入口：委托至 `select_visible_face_rows`）。
+    #[allow(dead_code)]
+    pub fn select_all(&mut self) -> usize {
+        self.select_visible_face_rows()
+    }
+
+    /// 反选当前选区。
+    pub fn invert_selection(&mut self) -> usize {
+        let all: Vec<u32> = (0..self.tri_count() as u32).collect();
+        let n = self.apply_selection(all, SelectionOp::Toggle);
+        self.status = Some(format!("反选后共 {n} 个面"));
+        n
+    }
+
+    /// L1：按分组选中（支持 `Shift` 加选、`Ctrl` 减选/反选）。
+    pub fn select_group_with_op(&mut self, idx: usize, op: SelectionOp) -> usize {
+        let Some(g) = self.groups.get(idx) else {
+            return 0;
+        };
+        let tris = g.triangles.clone();
+        let name = g.name.clone();
+        let area = g.area_m2;
+        let count = tris.len();
+        self.apply_selection(tris, op);
+        self.status = Some(format!("L1 分组「{name}」: {count} 面 / {area:.2} m²"));
+        self.selection.len()
+    }
+
+    /// L1：按分组一键选中（返回选中面数）。
+    pub fn select_group(&mut self, idx: usize) -> usize {
+        self.select_group_with_op(idx, SelectionOp::Replace)
+    }
+
     /// 清空当前选区（`Esc` / 切换房间 / 模式互斥时调用）。
-    ///
-    /// 返回清空前是否有选区；`selection_revision` 只在**真正变化**时自增，
-    /// 因此反复清空不会白建一次 3D 高亮网格。
     pub fn clear_selection(&mut self) -> bool {
         self.marquee_start_px = None;
         self.marquee_current_px = None;
+        self.marquee_screen_rect = None;
+        self.marquee_active = false;
         if self.selection.is_empty() {
             return false;
         }
         self.selection.clear();
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        if self.face_filter == FaceListFilter::Selected {
+            self.face_rows_dirty = true;
+        }
         true
+    }
+
+    /// 切换热力图频段并标记顶点色脏（原地更新网格，绝不销毁重建实体）。
+    pub fn set_heatmap_band(&mut self, band: AlphaHeatmapBand) {
+        if self.heatmap_band != band {
+            self.heatmap_band = band;
+            self.qc_dirty = true;
+        }
+    }
+
+    /// 计算当前选区的 RART 包围盒与平均朝内法向（供 Baker `F` 键聚焦选中面）。
+    pub fn selection_bbox_and_inward_dir(&self) -> Option<([f64; 3], [f64; 3], Option<[f64; 3]>)> {
+        if self.selection.is_empty() || self.vertices.is_empty() {
+            return None;
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut n_sum = [0.0_f64; 3];
+        let mut any = false;
+        for &ti in &self.selection {
+            let Some(t) = self.triangles.get(ti as usize) else { continue };
+            for &vi in t {
+                if let Some(&p) = self.vertices.get(vi) {
+                    any = true;
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(p[a]);
+                        hi[a] = hi[a].max(p[a]);
+                    }
+                }
+            }
+            let n = inward_unit_normal(&self.topology, ti as usize);
+            let area = self.topology.areas.get(ti as usize).copied().unwrap_or(1.0).max(1e-6);
+            n_sum[0] += n[0] * area;
+            n_sum[1] += n[1] * area;
+            n_sum[2] += n[2] * area;
+        }
+        if !any {
+            return None;
+        }
+        let n_len = (n_sum[0] * n_sum[0] + n_sum[1] * n_sum[1] + n_sum[2] * n_sum[2]).sqrt();
+        let pref_dir = if n_len > 1e-4 {
+            Some([n_sum[0] / n_len, n_sum[1] / n_len, n_sum[2] / n_len])
+        } else {
+            None
+        };
+        Some((lo, hi, pref_dir))
+    }
+
+    // ── 虚拟化逐面列表缓存与 Ctrl / Shift 批量多选 ──
+
+    pub fn set_face_filter(&mut self, filter: FaceListFilter) {
+        if self.face_filter != filter {
+            self.face_filter = filter;
+            self.face_rows_dirty = true;
+        }
+    }
+
+    pub fn set_face_group_filter(&mut self, group_idx: Option<usize>) {
+        if self.face_group_filter != group_idx {
+            self.face_group_filter = group_idx;
+            self.face_rows_dirty = true;
+        }
+    }
+
+    pub fn set_face_sort(&mut self, sort: FaceListSort) {
+        if self.face_sort != sort {
+            self.face_sort = sort;
+            self.face_rows_dirty = true;
+        }
+    }
+
+    /// 仅在脏标记为 `true` 时重建过滤与排序后的行索引缓存（50,000+ 面稳态渲染零排序开销）。
+    pub fn ensure_face_rows_cache(&mut self) {
+        if !self.face_rows_dirty {
+            return;
+        }
+        let n = self.tri_count();
+        let mut rows: Vec<u32> = if let Some(gi) = self.face_group_filter {
+            self.groups
+                .get(gi)
+                .map(|g| g.triangles.clone())
+                .unwrap_or_default()
+        } else if self.face_filter == FaceListFilter::Selected {
+            self.selection.clone()
+        } else {
+            (0..n as u32).collect()
+        };
+
+        match self.face_filter {
+            FaceListFilter::All => {}
+            FaceListFilter::Unassigned => {
+                rows.retain(|&ti| {
+                    self.slots
+                        .get(ti as usize)
+                        .copied()
+                        .flatten()
+                        .is_none()
+                });
+            }
+            FaceListFilter::Selected => {
+                self.selection.sort_unstable();
+                self.selection.dedup();
+                rows.retain(|&ti| self.selection.binary_search(&ti).is_ok());
+            }
+        }
+
+        match self.face_sort {
+            FaceListSort::IndexAsc => rows.sort_unstable(),
+            FaceListSort::AreaDesc => {
+                let areas = &self.topology.areas;
+                rows.sort_unstable_by(|&a, &b| {
+                    let aa = areas.get(a as usize).copied().unwrap_or(0.0);
+                    let ab = areas.get(b as usize).copied().unwrap_or(0.0);
+                    ab.total_cmp(&aa).then_with(|| a.cmp(&b))
+                });
+            }
+            FaceListSort::MeanAlphaAsc => {
+                let slots = &self.slots;
+                let palette = &self.palette;
+                let mean_a = |ti: u32| -> f32 {
+                    slots
+                        .get(ti as usize)
+                        .copied()
+                        .flatten()
+                        .and_then(|s| palette.get(s as usize))
+                        .map(FaceMaterial::mean_alpha)
+                        .unwrap_or(-1.0)
+                };
+                rows.sort_unstable_by(|&a, &b| {
+                    mean_a(a).total_cmp(&mean_a(b)).then_with(|| a.cmp(&b))
+                });
+            }
+            FaceListSort::MeanAlphaDesc => {
+                let slots = &self.slots;
+                let palette = &self.palette;
+                let mean_a = |ti: u32| -> f32 {
+                    slots
+                        .get(ti as usize)
+                        .copied()
+                        .flatten()
+                        .and_then(|s| palette.get(s as usize))
+                        .map(FaceMaterial::mean_alpha)
+                        .unwrap_or(-1.0)
+                };
+                rows.sort_unstable_by(|&a, &b| {
+                    mean_a(b).total_cmp(&mean_a(a)).then_with(|| a.cmp(&b))
+                });
+            }
+        }
+
+        self.cached_face_rows = rows;
+        self.face_rows_dirty = false;
+    }
+
+    /// 虚拟化逐面列表标准 Click / Ctrl+Click / Shift+Click 批量选择（与 3D 视口 1:1 双向同步）。
+    /// 使用稳定三角形索引 `list_anchor_tri` 作为 Shift 锚点，排序或过滤变化后不选错面。
+    pub fn list_click_row(&mut self, row_pos: usize, ctrl: bool, shift: bool) {
+        self.ensure_face_rows_cache();
+        let Some(&tri) = self.cached_face_rows.get(row_pos) else {
+            return;
+        };
+        if shift {
+            let anchor_pos = self
+                .list_anchor_tri
+                .and_then(|anchor_t| {
+                    self.cached_face_rows
+                        .iter()
+                        .position(|&x| x as usize == anchor_t)
+                });
+            if let Some(anchor) = anchor_pos {
+                let lo = anchor.min(row_pos);
+                let hi = anchor.max(row_pos);
+                let range_tris: Vec<u32> = self.cached_face_rows[lo..=hi].to_vec();
+                let op = if ctrl {
+                    SelectionOp::Add
+                } else {
+                    SelectionOp::Replace
+                };
+                self.apply_selection(range_tris, op);
+            } else {
+                // 锚点三角形已不在当前过滤列表中：作为一次全新的单击选择并更新锚点
+                let op = if ctrl {
+                    SelectionOp::Add
+                } else {
+                    SelectionOp::Replace
+                };
+                self.apply_selection(vec![tri], op);
+                self.list_anchor_tri = Some(tri as usize);
+            }
+        } else if ctrl {
+            self.apply_selection(vec![tri], SelectionOp::Toggle);
+            self.list_anchor_tri = Some(tri as usize);
+        } else {
+            self.apply_selection(vec![tri], SelectionOp::Replace);
+            self.list_anchor_tri = Some(tri as usize);
+        }
     }
 
     /// 当前逐三角形材质覆写（用于 `rart_project.json` 持久化）。
@@ -1445,6 +2647,7 @@ impl FacePainterState {
             }
         }
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
         self.revision += 1;
         self.status = Some(format!(
             "已恢复 {} 组面材质覆写（{painted} 个面）",
@@ -1525,11 +2728,12 @@ impl FacePainterState {
         let n = self.selection.len();
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.qc_dirty = true;
+        self.face_rows_dirty = true;
         self.revision += 1;
         self.status = Some(format!(
-            "已为 {n} 个面赋材质 {}（α₁ₖ={:.2}，{:.2} m²）",
+            "已为 {n} 个面赋材质 {}（ᾱ={:.2}，{:.2} m²）",
             self.brush_material.name,
-            material.alpha_1k(),
+            material.mean_alpha(),
             self.selection_area_m2()
         ));
         n
@@ -1545,16 +2749,16 @@ impl FacePainterState {
 
     /// L5：全选未分配材质的面。
     pub fn select_unassigned(&mut self) -> usize {
-        self.selection = self.topology.select_unassigned(&self.slots);
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let tris = self.topology.select_unassigned(&self.slots);
+        self.apply_selection(tris, SelectionOp::Replace);
         self.status = Some(format!("选中 {} 个未分配面", self.selection.len()));
         self.selection.len()
     }
 
     /// L5：按法向分类筛选（地面/天花/墙面）。
     pub fn select_class(&mut self, class: SurfaceNormalClass) -> usize {
-        self.selection = self.topology.select_by_normal_class(class);
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let tris = self.topology.select_by_normal_class(class);
+        self.apply_selection(tris, SelectionOp::Replace);
         self.status = Some(format!("选中 {} 个{}面", self.selection.len(), class.label(true)));
         self.selection.len()
     }
@@ -1569,14 +2773,15 @@ impl FacePainterState {
                 self.slots[i] = v.map(|x| x as u8);
             }
             self.qc_dirty = true;
+            self.face_rows_dirty = true;
             self.revision += 1;
         }
         self.status = Some(format!("{n} 个微小面继承邻居材质"));
         n
     }
 
-    /// L2：以种子面做共面洪泛（同一视觉材质门控可选）。
-    pub fn select_coplanar(&mut self, seed: u32) -> usize {
+    /// L2：以种子面做共面洪泛（支持 Replace / Add / Toggle）。
+    pub fn select_coplanar_with_op(&mut self, seed: u32, op: SelectionOp) -> usize {
         let filter: Option<Vec<u32>> = if self.same_material_only {
             match self.topology.material_of_tri.get(seed as usize).copied().flatten() {
                 Some(m) => Some(vec![m]),
@@ -1586,10 +2791,19 @@ impl FacePainterState {
             None
         };
         let t0 = std::time::Instant::now();
-        self.selection = self
+        let group = self
             .topology
             .coplanar_bfs(seed, self.dihedral_deg as f64, filter.as_deref());
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let eff_op = if op == SelectionOp::Toggle {
+            if self.is_selected(seed) {
+                SelectionOp::Subtract
+            } else {
+                SelectionOp::Add
+            }
+        } else {
+            op
+        };
+        self.apply_selection(group, eff_op);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(format!(
             "L2 共面洪泛: {} 面（{:.1}° 阈值，{:.3} ms）",
@@ -1600,11 +2814,26 @@ impl FacePainterState {
         self.selection.len()
     }
 
-    /// L3：以种子面选中整个连通分量。
-    pub fn select_component(&mut self, seed: u32) -> usize {
+    /// L2：以种子面做共面洪泛（默认替换选区）。
+    #[allow(dead_code)]
+    pub fn select_coplanar(&mut self, seed: u32) -> usize {
+        self.select_coplanar_with_op(seed, SelectionOp::Replace)
+    }
+
+    /// L3：以种子面选中整个连通分量（支持 Replace / Add / Toggle）。
+    pub fn select_component_with_op(&mut self, seed: u32, op: SelectionOp) -> usize {
         let t0 = std::time::Instant::now();
-        self.selection = self.topology.connected_component(seed);
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        let group = self.topology.connected_component(seed);
+        let eff_op = if op == SelectionOp::Toggle {
+            if self.is_selected(seed) {
+                SelectionOp::Subtract
+            } else {
+                SelectionOp::Add
+            }
+        } else {
+            op
+        };
+        self.apply_selection(group, eff_op);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.status = Some(format!(
             "L3 连通分量: {} 面（{:.3} ms）",
@@ -1614,12 +2843,18 @@ impl FacePainterState {
         self.selection.len()
     }
 
-    /// L4：屏空间圆形笔刷。
-    pub fn brush_select(
+    /// L3：以种子面选中整个连通分量（默认替换选区）。
+    #[allow(dead_code)]
+    pub fn select_component(&mut self, seed: u32) -> usize {
+        self.select_component_with_op(seed, SelectionOp::Replace)
+    }
+
+    /// L4：屏空间圆形笔刷（支持 Replace / Add / Subtract）。
+    pub fn brush_select_with_op(
         &mut self,
         projector: &ScreenProjector,
         center_px: [f32; 2],
-        add: bool,
+        op: SelectionOp,
         front_visible: Option<&dyn Fn([f64; 3]) -> bool>,
     ) -> usize {
         let t0 = std::time::Instant::now();
@@ -1630,16 +2865,7 @@ impl FacePainterState {
             self.brush_radius_px,
             front_visible,
         );
-        if add {
-            for t in hit {
-                if !self.selection.contains(&t) {
-                    self.selection.push(t);
-                }
-            }
-        } else {
-            self.selection = hit;
-        }
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.apply_selection(hit, op);
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.last_brush_px = Some(center_px);
         self.status = Some(format!(
@@ -1651,7 +2877,69 @@ impl FacePainterState {
         self.selection.len()
     }
 
-    /// L4：屏空间框选。
+    /// L4：屏空间圆形笔刷（兼容旧签名）。
+    #[allow(dead_code)]
+    pub fn brush_select(
+        &mut self,
+        projector: &ScreenProjector,
+        center_px: [f32; 2],
+        add: bool,
+        front_visible: Option<&dyn Fn([f64; 3]) -> bool>,
+    ) -> usize {
+        self.brush_select_with_op(
+            projector,
+            center_px,
+            if add {
+                SelectionOp::Add
+            } else {
+                SelectionOp::Replace
+            },
+            front_visible,
+        )
+    }
+
+    /// 2D 混合矩形框选（BVH 射线网格 ∪ 投影形心/顶点 + 可见性剔除 + Replace/Add/Subtract）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn box_select_hybrid<F>(
+        &mut self,
+        projector: &ScreenProjector,
+        ray_for_px: F,
+        camera_origin_rart: [f64; 3],
+        a: [f32; 2],
+        b: [f32; 2],
+        op: SelectionOp,
+    ) -> usize
+    where
+        F: Fn([f32; 2]) -> Option<([f64; 3], [f64; 3])>,
+    {
+        let t0 = std::time::Instant::now();
+        let hit = select_screen_box_hybrid(
+            &self.topology,
+            &self.vertices,
+            &self.triangles,
+            projector,
+            ray_for_px,
+            camera_origin_rart,
+            a,
+            b,
+            self.visible_only,
+        );
+        self.apply_selection(hit, op);
+        self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.marquee_start_px = None;
+        self.marquee_current_px = None;
+        self.marquee_screen_rect = None;
+        self.marquee_active = false;
+        self.status = Some(format!(
+            "矩形框选: {} 面（{:.2} ms）",
+            self.selection.len(),
+            self.last_op_ms
+        ));
+        self.selection.len()
+    }
+
+    /// L4：屏空间框选（兼容旧测试入口）。
+    #[allow(dead_code)]
     pub fn marquee_select(
         &mut self,
         projector: &ScreenProjector,
@@ -1662,19 +2950,18 @@ impl FacePainterState {
     ) -> usize {
         let t0 = std::time::Instant::now();
         let hit = select_screen_rect(&self.topology, projector, a, b, front_visible);
-        if add {
-            for t in hit {
-                if !self.selection.contains(&t) {
-                    self.selection.push(t);
-                }
-            }
-        } else {
-            self.selection = hit;
-        }
-        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.apply_selection(
+            hit,
+            if add {
+                SelectionOp::Add
+            } else {
+                SelectionOp::Replace
+            },
+        );
         self.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.marquee_start_px = None;
         self.marquee_current_px = None;
+        self.marquee_screen_rect = None;
         self.status = Some(format!(
             "L4 框选: {} 面（{:.3} ms）",
             self.selection.len(),
@@ -1683,15 +2970,13 @@ impl FacePainterState {
         self.selection.len()
     }
 
-    /// 伪彩 QC：逐三角形颜色（1 kHz α 蓝→橙；未分配 = 洋红）。
-    ///
-    /// 02：按**实际保存的六带材质值**取 1 kHz α，而不是按预设名重建，
-    /// 因此滑块细调/自定义材质的伪彩与烘焙系数一致。
+    /// α 吸声伪彩热力图逐三角形颜色（按当前 `heatmap_band` 查表；未分配 = 鲜明洋红）。
     pub fn qc_colors(&self) -> Vec<[f32; 3]> {
+        let band = self.heatmap_band;
         let mut out = Vec::with_capacity(self.tri_count());
         for slot in &self.slots {
             match (*slot).and_then(|p| self.palette.get(p as usize)) {
-                Some(m) => out.push(false_color_1k(m.alpha_1k())),
+                Some(m) => out.push(alpha_to_heatmap_rgb(band.alpha_of(m))),
                 None => out.push(UNASSIGNED_MAGENTA),
             }
         }
@@ -1727,6 +3012,119 @@ pub fn preset_index(preset: AcousticPreset) -> u8 {
 /// 屏幕覆盖层标记（伪彩 QC 网格实体）。
 #[derive(Component)]
 pub struct FaceQcOverlay;
+
+/// 热力图棱角框线默认二面角阈值（度）。
+pub const HEATMAP_CREASE_MIN_ANGLE_DEG: f64 = 10.0;
+
+/// 热力图棱角框线沿面法向/角平分线的双向抬升量（m），彻底避免被不透明热力图网格深度测试遮挡。
+pub const HEATMAP_CREASE_OFFSET_M: f64 = 0.005;
+
+/// 热力图棱角框线每帧最大渲染线段数（防止百万面网格拖垮 Gizmos 绘制）。
+pub const MAX_HEATMAP_CREASE_EDGES: usize = 30_000;
+
+/// 热力图棱角框线颜色（高对比亮灰白，无论深蓝/品红/黄橙热力图底色都能一眼看清 3D 棱角）。
+pub const HEATMAP_CREASE_COLOR: Color = Color::srgb(0.94, 0.96, 1.0);
+
+/// 从网格中提取所有棱角边（相邻两面夹角 `> min_angle_deg`）以及开放边界/非流形边，
+/// 沿角平分线/面法向做 `±HEATMAP_CREASE_OFFSET_M` 双侧抬升，返回可直接用于 `Gizmos::line` 的 Bevy 端点对列表。
+///
+/// 按 `0.1 mm` 量化顶点位置建立无向边键，避免 UV/法线拆缝把 `0°` 共面误判为棱角。
+pub fn extract_crease_edge_segments_bevy(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    normals: &[[f64; 3]],
+    min_angle_deg: f64,
+) -> Vec<(Vec3, Vec3)> {
+    if vertices.is_empty() || triangles.is_empty() {
+        return Vec::new();
+    }
+    let q_key = |p: [f64; 3]| -> [i64; 3] {
+        [
+            (p[0] * 10_000.0).round() as i64,
+            (p[1] * 10_000.0).round() as i64,
+            (p[2] * 10_000.0).round() as i64,
+        ]
+    };
+
+    // 边键 -> (两端原始坐标, 关联三角形索引列表)
+    let mut edge_map: HashMap<([i64; 3], [i64; 3]), ([f64; 3], [f64; 3], Vec<usize>)> =
+        HashMap::with_capacity(triangles.len() * 2);
+
+    for (ti, t) in triangles.iter().enumerate() {
+        let (Some(&p0), Some(&p1), Some(&p2)) =
+            (vertices.get(t[0]), vertices.get(t[1]), vertices.get(t[2]))
+        else {
+            continue;
+        };
+        let pts = [p0, p1, p2];
+        for e in 0..3 {
+            let pa = pts[e];
+            let pb = pts[(e + 1) % 3];
+            let ka = q_key(pa);
+            let kb = q_key(pb);
+            if ka == kb {
+                continue;
+            }
+            let (key, a_pt, b_pt) = if ka < kb {
+                ((ka, kb), pa, pb)
+            } else {
+                ((kb, ka), pb, pa)
+            };
+            edge_map
+                .entry(key)
+                .or_insert_with(|| (a_pt, b_pt, Vec::with_capacity(2)))
+                .2
+                .push(ti);
+        }
+    }
+
+    let cos_thresh = min_angle_deg.clamp(0.0, 180.0).to_radians().cos();
+    let mut segments: Vec<(Vec3, Vec3)> = Vec::new();
+
+    for (_, (pa, pb, tris)) in edge_map {
+        let offset_dir_rart: Option<[f64; 3]> = match tris.len() {
+            0 => None,
+            1 => {
+                // 开放边界边：沿相邻面法向双向抬升
+                let n0 = normals.get(tris[0]).copied().unwrap_or([0.0, 0.0, 1.0]);
+                Some(n0)
+            }
+            2 => {
+                let n0 = normals.get(tris[0]).copied().unwrap_or([0.0, 0.0, 1.0]);
+                let n1 = normals.get(tris[1]).copied().unwrap_or([0.0, 0.0, 1.0]);
+                let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
+                if dot < cos_thresh {
+                    // 取两面法向角平分线（若两法向近反向导致和为零，则退回 n0）
+                    let bx = n0[0] + n1[0];
+                    let by = n0[1] + n1[1];
+                    let bz = n0[2] + n1[2];
+                    let blen = (bx * bx + by * by + bz * bz).sqrt();
+                    if blen > 1e-4 {
+                        Some([bx / blen, by / blen, bz / blen])
+                    } else {
+                        Some(n0)
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => {
+                // 非流形交棱：取首面法向
+                let n0 = normals.get(tris[0]).copied().unwrap_or([0.0, 0.0, 1.0]);
+                Some(n0)
+            }
+        };
+        if let Some(dir) = offset_dir_rart {
+            let ba = rart_to_bevy_vec3(pa);
+            let bb = rart_to_bevy_vec3(pb);
+            let off = rart_to_bevy_vec3(dir).normalize_or(Vec3::Y) * (HEATMAP_CREASE_OFFSET_M as f32);
+            // 双侧抬升（室内外均处于不透明热力图网格前方，绝不被 Z-buffer 吞掉）
+            segments.push((ba + off, bb + off));
+            segments.push((ba - off, bb - off));
+        }
+    }
+    segments
+}
 
 /// 选中面**半透明面覆盖**实体标记（3D 里一眼看清「哪些面被选中」）。
 #[derive(Component)]
@@ -1804,10 +3202,8 @@ impl FaceSelectionSurfaceGeometry {
     }
 }
 
-/// 构建选中面半透明填充网格（沿朝内法向抬升 `offset_m`）。
-///
-/// 所有输出顶点、法向必须有限（无 `NaN` / `inf`）：几何来自房间壳体，理论上有界，
-/// 但这里仍逐分量过滤，保证坏数据不会把整个 3D 高亮拖成一片空白。
+/// 构建选中面**双侧 (`±offset_m`)** 半透明填充网格，保证无论从房间内部还是外部
+/// （含 `F` 键聚焦外部视角与热力图开启时）都能清晰看到选中面青色高亮。
 pub fn build_face_selection_surface_geometry(
     vertices: &[[f64; 3]],
     triangles: &[[usize; 3]],
@@ -1826,29 +3222,33 @@ pub fn build_face_selection_surface_geometry(
             continue;
         };
         let n = inward_unit_normal(topology, ti as usize);
-        let o = [n[0] * offset_m, n[1] * offset_m, n[2] * offset_m];
-        let lifted = [
-            [p0[0] + o[0], p0[1] + o[1], p0[2] + o[2]],
-            [p1[0] + o[0], p1[1] + o[1], p1[2] + o[2]],
-            [p2[0] + o[0], p2[1] + o[1], p2[2] + o[2]],
-        ];
-        if lifted
-            .iter()
-            .any(|p| p.iter().any(|c| !c.is_finite()))
-            || n.iter().any(|c| !c.is_finite())
-        {
+        if n.iter().any(|c| !c.is_finite()) {
             continue;
         }
-        // 朝向房间内部的法向在 Bevy 空间里可直接作为顶点法向（同一 SO(3) 旋转）。
-        let n_bevy = rart_to_bevy_vec3(n);
-        let base = out.positions.len() as u32;
-        for p in lifted {
-            let b = rart_to_bevy_vec3(p);
-            out.positions.push([b.x, b.y, b.z]);
-            out.normals.push([n_bevy.x, n_bevy.y, n_bevy.z]);
+        for sign in [1.0_f64, -1.0_f64] {
+            let o = [
+                n[0] * offset_m * sign,
+                n[1] * offset_m * sign,
+                n[2] * offset_m * sign,
+            ];
+            let lifted = [
+                [p0[0] + o[0], p0[1] + o[1], p0[2] + o[2]],
+                [p1[0] + o[0], p1[1] + o[1], p1[2] + o[2]],
+                [p2[0] + o[0], p2[1] + o[1], p2[2] + o[2]],
+            ];
+            if lifted.iter().any(|p| p.iter().any(|c| !c.is_finite())) {
+                continue;
+            }
+            let n_bevy = rart_to_bevy_vec3([n[0] * sign, n[1] * sign, n[2] * sign]);
+            let base = out.positions.len() as u32;
+            for p in lifted {
+                let b = rart_to_bevy_vec3(p);
+                out.positions.push([b.x, b.y, b.z]);
+                out.normals.push([n_bevy.x, n_bevy.y, n_bevy.z]);
+            }
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            out.tri_count += 1;
         }
-        out.indices.extend_from_slice(&[base, base + 1, base + 2]);
-        out.tri_count += 1;
     }
     out
 }
@@ -1933,14 +3333,17 @@ pub fn build_face_selection_edges(
         } else {
             [0.0, 0.0, offset_m]
         };
-        let edge = FaceSelectionEdge {
-            a: [pa[0] + o[0], pa[1] + o[1], pa[2] + o[2]],
-            b: [pb[0] + o[0], pb[1] + o[1], pb[2] + o[2]],
-        };
-        if count <= 1 {
-            out.boundary.push(edge);
-        } else {
-            out.interior.push(edge);
+        // [H1] 发射 ±offset_m 双侧轮廓线，保证从房间内外两侧观察均有清晰外框
+        for sign in [1.0_f64, -1.0_f64] {
+            let edge = FaceSelectionEdge {
+                a: [pa[0] + o[0] * sign, pa[1] + o[1] * sign, pa[2] + o[2] * sign],
+                b: [pb[0] + o[0] * sign, pb[1] + o[1] * sign, pb[2] + o[2] * sign],
+            };
+            if count <= 1 {
+                out.boundary.push(edge);
+            } else {
+                out.interior.push(edge);
+            }
         }
     }
     // HashMap 迭代顺序不稳定：固定排序让单测可复现。
@@ -1966,18 +3369,16 @@ pub fn build_face_selection_edges(
     out
 }
 
-/// 读取当前活动 3D 相机的相位投影器（SBS 模式取该视口的一半）。
-fn active_projector(
+/// 读取当前活动 3D 相机的投影器与反投影所需的实体引用（SBS 模式取活动眼）。
+fn active_camera_projector<'a>(
     windows: &Query<&Window, With<PrimaryWindow>>,
-    cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-) -> Option<(ScreenProjector, [f32; 2], Rect)> {
+    cameras: &'a Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) -> Option<(ScreenProjector, [f32; 2], Rect, &'a Camera, &'a GlobalTransform)> {
     let Ok(window) = windows.single() else {
         return None;
     };
     let cursor = window.cursor_position()?;
     for (camera, transform) in cameras.iter() {
-        // P3-UX 修复：SBS 双目模式下未激活的另一只眼相机绝不可参与拾取/投影
-        // （否则射线原点落在被隐藏的眼睛上，屏幕笔刷与点选会整体偏移半屏）。
         if !camera.is_active {
             continue;
         }
@@ -1991,127 +3392,263 @@ fn active_projector(
         if size.x < 2.0 || size.y < 2.0 {
             continue;
         }
-        let projector = ScreenProjector::from_camera(
-            transform,
-            camera.clip_from_view(),
-            size.x,
-            size.y,
-        );
+        let projector =
+            ScreenProjector::from_camera(transform, camera.clip_from_view(), size.x, size.y);
         let local = [cursor.x - rect.min.x, cursor.y - rect.min.y];
-        return Some((projector, local, rect));
+        return Some((projector, local, rect, camera, transform));
     }
     None
 }
 
-/// 面选择键盘/鼠标输入系统（`L` / `C` / `B` / `Ctrl+Z` / `Ctrl+Y` / 滚轮笔刷半径）。
+/// 面选择键盘/鼠标输入系统（2D 混合矩形框选 + 点选/共面/连通/笔刷 + 标准 Shift/Ctrl 多选 + `Ctrl+A`/`Esc`/`Ctrl+Z`/`Ctrl+Y`）。
 #[allow(clippy::too_many_arguments)]
 pub fn face_select_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     scroll: Res<AccumulatedMouseScroll>,
     mut contexts: EguiContexts,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    spatial_query: avian3d::prelude::SpatialQuery,
     mut state: ResMut<FacePainterState>,
 ) {
-    if !state.enabled {
-        return;
-    }
-
-    // HUD 命中测试：指针悬停在 HUD 面板上时绝不穿透到 3D 选择/笔刷，
-    // egui 正在输入时绝不抢走 L / C / B / Ctrl+Z 等键盘快捷键
-    let (hud_over, egui_wants_kb) = contexts
-        .ctx_mut()
-        .map(|c| (is_pointer_over_hud_layer(c), c.egui_wants_keyboard_input()))
-        .unwrap_or((false, false));
-
-    // 滚轮调整笔刷半径（仅在启用且指针不在 HUD 上时生效）
-    let wheel_delta = scroll.delta.y;
-    if !hud_over && wheel_delta.abs() > 1e-4 {
-        state.brush_radius_px =
-            (state.brush_radius_px * (1.0 + 0.12 * wheel_delta)).clamp(6.0, 420.0);
-    }
-
-    if egui_wants_kb {
-        // egui 正在编辑文本/滑动条：跳过所有键盘快捷键与鼠标绘制
-        return;
-    }
-
-    // 快捷键
-    if keys.just_pressed(KeyCode::KeyL) {
-        state.tool = FaceSelectTool::Component;
-        state.status = Some("L3 连通分量模式".into());
-    }
-    if keys.just_pressed(KeyCode::KeyC) {
-        state.tool = FaceSelectTool::CircleBrush;
-        state.status = Some("L4 圆形笔刷模式（滚轮调半径）".into());
-    }
-    if keys.just_pressed(KeyCode::KeyB) {
-        state.tool = FaceSelectTool::Marquee;
-        state.status = Some("L4 框选模式（拖拽选区）".into());
+    // 空白工作区（尚未导入模型）：不做任何 3D 拾取或框选
+    if active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty)
+        || state.tri_count() == 0
+    {
         state.marquee_start_px = None;
-    }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if ctrl && keys.just_pressed(KeyCode::KeyZ) {
-        state.undo();
-    }
-    if ctrl && keys.just_pressed(KeyCode::KeyY) {
-        state.redo();
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        // 统一走 `clear_selection()`：同时重置 marquee 状态并递增 `selection_revision`。
-        state.clear_selection();
-    }
-
-    // 指针在 HUD 上：不投影、不拾取、不绘制（避免点击面板时误改材质）
-    if hud_over {
+        state.marquee_current_px = None;
+        state.marquee_screen_rect = None;
+        state.marquee_active = false;
+        state.lmb_owned_by_viewport = false;
         state.last_brush_px = None;
         return;
     }
 
-    let Some((projector, local_px, _rect)) = active_projector(&windows, &cameras) else {
+    let (hud_over, egui_wants_ptr, egui_wants_kb) = contexts
+        .ctx_mut()
+        .map(|c| {
+            (
+                is_pointer_over_hud_layer(c),
+                c.is_pointer_over_egui() || c.egui_wants_pointer_input(),
+                c.egui_wants_keyboard_input(),
+            )
+        })
+        .unwrap_or((false, false, false));
+    let ui_blocks_ptr = hud_over || egui_wants_ptr;
+
+    let ctrl = keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+        || keys.pressed(KeyCode::SuperLeft)
+        || keys.pressed(KeyCode::SuperRight);
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+    // 通用键盘快捷键（只要 egui TextEdit 未占用键盘即可触发，绝不绑定 C/F 等飞行键）
+    if !egui_wants_kb {
+        if ctrl && keys.just_pressed(KeyCode::KeyA) {
+            // [H2] 与 UI「All (Ctrl+A)」走同一条过滤视图全选路径，绝不静默覆盖隐藏面
+            state.select_visible_face_rows();
+        }
+        if ctrl && keys.just_pressed(KeyCode::KeyZ) {
+            if shift {
+                state.redo();
+            } else {
+                state.undo();
+            }
+        }
+        if ctrl && keys.just_pressed(KeyCode::KeyY) {
+            state.redo();
+        }
+        if keys.just_pressed(KeyCode::Escape) {
+            state.clear_selection();
+        }
+    }
+
+    if !state.enabled {
+        state.marquee_start_px = None;
+        state.marquee_current_px = None;
+        state.marquee_screen_rect = None;
+        state.marquee_active = false;
+        state.lmb_owned_by_viewport = false;
+        state.last_brush_px = None;
+        return;
+    }
+
+    // [H4] 显式左键归属跟踪：只有按下瞬时指针位于 3D 视口内（不在任何 egui 面板/浮卡上）
+    // 才允许本次手势驱动框选/笔刷/点选；从 egui 滑块拖入 3D 视口绝不触发选面。
+    if mouse.just_pressed(MouseButton::Left) {
+        state.lmb_owned_by_viewport = !ui_blocks_ptr;
+    }
+    if !mouse.pressed(MouseButton::Left) && !mouse.just_released(MouseButton::Left) {
+        state.lmb_owned_by_viewport = false;
+    }
+
+    // 仅在圆形笔刷模式下由滚轮调笔刷半径；其他选择模式滚轮归自由飞行推拉
+    if state.tool == SelectionMode::Brush && !ui_blocks_ptr {
+        let wheel_delta = scroll.delta.y;
+        if wheel_delta.abs() > 1e-4 {
+            state.brush_radius_px =
+                (state.brush_radius_px * (1.0 + 0.12 * wheel_delta)).clamp(6.0, 420.0);
+        }
+    }
+
+    let drag_op = if shift {
+        SelectionOp::Add
+    } else if ctrl {
+        SelectionOp::Subtract
+    } else {
+        SelectionOp::Replace
+    };
+    let click_op = if shift {
+        SelectionOp::Add
+    } else if ctrl {
+        SelectionOp::Toggle
+    } else {
+        SelectionOp::Replace
+    };
+
+    // 若未获得视口按压归属且没有进行中的框选，直接退出
+    if !state.lmb_owned_by_viewport && !state.marquee_active {
+        state.last_brush_px = None;
+        return;
+    }
+
+    let cam_proj = active_camera_projector(&windows, &cameras);
+    let Some((projector, local_px, rect, camera, cam_tf)) = cam_proj else {
+        if mouse.just_released(MouseButton::Left) {
+            state.marquee_start_px = None;
+            state.marquee_current_px = None;
+            state.marquee_screen_rect = None;
+            state.marquee_active = false;
+            state.lmb_owned_by_viewport = false;
+        }
         return;
     };
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let front_pred = |p: [f64; 3]| -> bool {
-        // 前向遮挡剔除：从相机向面形心做 ray cast，命中的首个面需在该形心附近
-        // P3-UX 修复：必须取**激活**的 3D 相机（SBS 未激活眼会给出错误视点）。
-        let eye = match cameras.iter().find(|(c, _)| c.is_active) {
-            Some((_, t)) => t.translation(),
-            None => return true,
-        };
-        let target = rart_to_bevy_vec3(p);
-        let dir = (target - eye).normalize_or_zero();
-        if dir == Vec3::ZERO {
-            return true;
+
+    let cam_origin_rart = bevy_to_rart_vec3(cam_tf.translation());
+    let make_ray_rart = |vp_local: [f32; 2]| -> Option<([f64; 3], [f64; 3])> {
+        let win_pt = Vec2::new(vp_local[0] + rect.min.x, vp_local[1] + rect.min.y);
+        let ray = camera.viewport_to_world(cam_tf, win_pt).ok()?;
+        let orig = bevy_to_rart_vec3(ray.origin);
+        let d = bevy_to_rart_vec3(*ray.direction);
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-9 {
+            return None;
         }
-        let filter = avian3d::prelude::SpatialQueryFilter::from_mask(
-            crate::constraints::GameLayer::RoomShell,
-        );
-        let Ok(dir3) = bevy::math::Dir3::new(dir) else {
-            return true;
-        };
-        match spatial_query.cast_ray(
-            eye,
-            dir3,
-            (target - eye).length() + 0.06,
-            true,
-            &filter,
-        ) {
-            Some(hit) => hit.distance + 0.05 >= (target - eye).length(),
-            None => true,
-        }
-    };
-    let front_opt: Option<&dyn Fn([f64; 3]) -> bool> = if state.front_occlusion {
-        Some(&front_pred)
-    } else {
-        None
+        Some((orig, [d[0] / len, d[1] / len, d[2] / len]))
     };
 
     match state.tool {
-        FaceSelectTool::CircleBrush => {
-            if mouse.pressed(MouseButton::Left) {
+        SelectionMode::BoxSelect => {
+            state.marquee_op = drag_op;
+            // [M6] 分步判断 just_pressed → pressed → just_released（支持同帧按下并松开，不留僵尸框）
+            if mouse.just_pressed(MouseButton::Left) && state.lmb_owned_by_viewport {
+                state.marquee_start_px = Some(local_px);
+                state.marquee_current_px = Some(local_px);
+                let sp = [local_px[0] + rect.min.x, local_px[1] + rect.min.y];
+                state.marquee_screen_rect = Some((sp, sp));
+                state.marquee_active = true;
+            }
+            if mouse.pressed(MouseButton::Left) && state.marquee_start_px.is_some() {
+                state.marquee_current_px = Some(local_px);
+                if let Some(a) = state.marquee_start_px {
+                    state.marquee_screen_rect = Some((
+                        [a[0] + rect.min.x, a[1] + rect.min.y],
+                        [local_px[0] + rect.min.x, local_px[1] + rect.min.y],
+                    ));
+                }
+            }
+            if mouse.just_released(MouseButton::Left) && state.marquee_start_px.is_some() {
+                // [M6] 松手帧先刷新终点为当前最新光标位置，避免快速拖框丢失最后一步位移
+                state.marquee_current_px = Some(local_px);
+                if let Some(a) = state.marquee_start_px {
+                    let b = local_px;
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    if dx * dx + dy * dy >= 16.0 {
+                        // >= 4 px 拖拽：2D 混合矩形框选（BVH 射线网格 ∪ 投影形心/顶点）
+                        state.box_select_hybrid(
+                            &projector,
+                            make_ray_rart,
+                            cam_origin_rart,
+                            a,
+                            b,
+                            drag_op,
+                        );
+                    } else {
+                        // < 4 px 单击：精准射线点选单个面
+                        if let Some((orig, dir)) = make_ray_rart(b) {
+                            if let Some(ti) =
+                                state
+                                    .topology
+                                    .raycast(&state.vertices, &state.triangles, orig, dir)
+                            {
+                                state.apply_selection(vec![ti], click_op);
+                                state.status = Some(format!(
+                                    "点选面 #{ti}（共选中 {} 面）",
+                                    state.selection.len()
+                                ));
+                            } else if click_op == SelectionOp::Replace {
+                                state.clear_selection();
+                            }
+                        } else if click_op == SelectionOp::Replace {
+                            state.clear_selection();
+                        }
+                    }
+                }
+                state.marquee_start_px = None;
+                state.marquee_current_px = None;
+                state.marquee_screen_rect = None;
+                state.marquee_active = false;
+                state.lmb_owned_by_viewport = false;
+            }
+        }
+        SelectionMode::Click => {
+            if mouse.just_pressed(MouseButton::Left) && state.lmb_owned_by_viewport {
+                if let Some((orig, dir)) = make_ray_rart(local_px) {
+                    if let Some(ti) =
+                        state
+                            .topology
+                            .raycast(&state.vertices, &state.triangles, orig, dir)
+                    {
+                        state.apply_selection(vec![ti], click_op);
+                        state.status = Some(format!(
+                            "点选面 #{ti}（共选中 {} 面）",
+                            state.selection.len()
+                        ));
+                    } else if click_op == SelectionOp::Replace {
+                        state.clear_selection();
+                    }
+                }
+            }
+        }
+        SelectionMode::Coplanar | SelectionMode::Component => {
+            if mouse.just_pressed(MouseButton::Left) && state.lmb_owned_by_viewport {
+                let Some((orig, dir)) = make_ray_rart(local_px) else {
+                    return;
+                };
+                if let Some(seed) =
+                    state
+                        .topology
+                        .raycast(&state.vertices, &state.triangles, orig, dir)
+                {
+                    match state.tool {
+                        SelectionMode::Component => {
+                            state.select_component_with_op(seed, click_op);
+                        }
+                        _ => {
+                            state.select_coplanar_with_op(seed, click_op);
+                        }
+                    }
+                } else if click_op == SelectionOp::Replace {
+                    state.clear_selection();
+                }
+            }
+        }
+        SelectionMode::Brush => {
+            if mouse.pressed(MouseButton::Left) && state.lmb_owned_by_viewport && !ui_blocks_ptr {
                 let need_move = match state.last_brush_px {
                     Some(prev) => {
                         let dx = local_px[0] - prev[0];
@@ -2121,110 +3658,118 @@ pub fn face_select_input_system(
                     None => true,
                 };
                 if need_move {
-                    let add = shift || state.last_brush_px.is_some();
-                    state.brush_select(&projector, local_px, add, front_opt);
+                    let op = if ctrl {
+                        SelectionOp::Subtract
+                    } else if shift || state.last_brush_px.is_some() {
+                        SelectionOp::Add
+                    } else {
+                        SelectionOp::Replace
+                    };
+                    let visible_only = state.visible_only;
+                    if visible_only {
+                        let hit = {
+                            let topo = &state.topology;
+                            let verts = &state.vertices;
+                            let tris = &state.triangles;
+                            let vis_pred = |centroid: [f64; 3]| -> bool {
+                                let d = [
+                                    centroid[0] - cam_origin_rart[0],
+                                    centroid[1] - cam_origin_rart[1],
+                                    centroid[2] - cam_origin_rart[2],
+                                ];
+                                let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                                if dist < 1e-6 {
+                                    return true;
+                                }
+                                let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+                                match topo.raycast_with_distance(
+                                    verts,
+                                    tris,
+                                    cam_origin_rart,
+                                    dir,
+                                    dist + 5e-5,
+                                ) {
+                                    Some((hit_t, _)) => hit_t >= dist - 0.03,
+                                    None => true,
+                                }
+                            };
+                            select_screen_circle(
+                                topo,
+                                &projector,
+                                local_px,
+                                state.brush_radius_px,
+                                Some(&vis_pred),
+                            )
+                        };
+                        let t0 = std::time::Instant::now();
+                        state.apply_selection(hit, op);
+                        state.last_op_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        state.last_brush_px = Some(local_px);
+                    } else {
+                        state.brush_select_with_op(&projector, local_px, op, None);
+                    }
                 }
             } else {
                 state.last_brush_px = None;
             }
         }
-        FaceSelectTool::Marquee => {
-            if mouse.just_pressed(MouseButton::Left) {
-                state.marquee_start_px = Some(local_px);
-                state.marquee_current_px = Some(local_px);
-            } else if mouse.pressed(MouseButton::Left) {
-                state.marquee_current_px = Some(local_px);
-            } else if mouse.just_released(MouseButton::Left) {
-                if let (Some(a), Some(b)) = (state.marquee_start_px, state.marquee_current_px) {
-                    let dist2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
-                    if dist2 >= 4.0 {
-                        state.marquee_select(&projector, a, b, shift, front_opt);
-                    }
-                }
-                state.marquee_start_px = None;
-                state.marquee_current_px = None;
-            }
-        }
-        FaceSelectTool::CoplanarFlood | FaceSelectTool::Component => {
-            if mouse.just_pressed(MouseButton::Left) {
-                let Some(seed) = pick_triangle(&cameras, &windows, &state) else {
-                    return;
-                };
-                match state.tool {
-                    FaceSelectTool::Component => {
-                        state.select_component(seed);
-                    }
-                    _ => {
-                        state.select_coplanar(seed);
-                    }
-                }
-            }
-        }
+    }
+    if mouse.just_released(MouseButton::Left) {
+        state.lmb_owned_by_viewport = false;
     }
 }
 
-/// 由光标位置反投影出拾取射线并命中三角形（RART 空间）。
-fn pick_triangle(
-    cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    windows: &Query<&Window, With<PrimaryWindow>>,
-    state: &FacePainterState,
-) -> Option<u32> {
-    let window = windows.single().ok()?;
-    let cursor = window.cursor_position()?;
-    for (camera, transform) in cameras.iter() {
-        // P3-UX 修复：绝不能从 SBS 未激活的另一只眼相机反投影（会错位半屏）。
-        if !camera.is_active {
-            continue;
-        }
-        let Some(rect) = camera.logical_viewport_rect() else {
-            continue;
-        };
-        if !rect.contains(cursor) {
-            continue;
-        }
-        let Ok(ray) = camera.viewport_to_world(transform, cursor) else {
-            continue;
-        };
-        let origin = bevy_to_rart_vec3(ray.origin);
-        let dir = bevy_to_rart_vec3(*ray.direction);
-        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-        if len < 1e-9 {
-            continue;
-        }
-        let dir = [dir[0] / len, dir[1] / len, dir[2] / len];
-        if let Some(ti) = state
-            .topology
-            .raycast(&state.vertices, &state.triangles, origin, dir)
-        {
-            return Some(ti);
-        }
-    }
-    None
-}
-
-/// 选中面高亮 + marquee 矩形 gizmo 绘制。
+/// 选中面外轮廓 + 内部棱线 + 热力图棱角结构线（夹角 > 10°）3D Gizmo 绘制
+/// （全部走 Bevy 原生 `Gizmos` 管线，零 `StandardMaterial::LineList` / `wgpu` 校验隐患）。
 pub fn face_selection_overlay_system(
     mut gizmos: Gizmos,
     state: Res<FacePainterState>,
     hud: Res<crate::ui::HudState>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    // [MEDIUM-5] 选区棱线只在 `selection_revision` 变化时重算：
-    // `build_face_selection_edges` 每次都要建 HashMap + 双路排序，60–120 fps 下逐帧跑
-    // 就是纯浪费（10k 面选区约 30k 条边）。缓存后每帧只有 O(1) 命中判断。
-    mut cached: Local<Option<(u64, FaceSelectionEdges)>>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
+    mut cached_sel: Local<Option<(u64, FaceSelectionEdges)>>,
+    mut cached_creases: Local<Option<(u64, usize, Vec<(Vec3, Vec3)>)>>,
 ) {
-    // P3-UX：高亮不再被 `state.enabled` 门控！只要在 Baker 工作区且有选区，
-    // 点任意 L1 分组按钮即立刻在 3D 里看到该组面的亮黄外轮廓。
-    if !hud.is_baker() || state.selection.is_empty() {
-        *cached = None;
+    let is_empty = active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty);
+    if !hud.is_baker() || is_empty {
+        *cached_sel = None;
+        *cached_creases = None;
         return;
     }
 
-    // 外轮廓（只被 1 个选中面引用的边）与内部共享边（>= 2 个选中面）分开绘制：
-    // 轮廓亮黄抬升 6.5 mm、内部暗青抬升 5.5 mm，始终压在 4.5 mm 的半透明填充之上。
-    if cached.as_ref().map(|(rev, _)| *rev) != Some(state.selection_revision) {
-        *cached = Some((
+    // 1. 热力图棱角框线（二面角 > 10° + 开放边界）：按 (geom_revision, tri_count) 缓存一次，零逐帧拓扑开销
+    if state.qc_view && state.tri_count() > 0 {
+        let tri_count = state.tri_count();
+        let needs_rebuild = cached_creases
+            .as_ref()
+            .is_none_or(|(rev, tc, _)| *rev != state.geom_revision || *tc != tri_count);
+        if needs_rebuild {
+            let segs = extract_crease_edge_segments_bevy(
+                &state.vertices,
+                &state.triangles,
+                &state.topology.normals,
+                HEATMAP_CREASE_MIN_ANGLE_DEG,
+            );
+            *cached_creases = Some((state.geom_revision, tri_count, segs));
+        }
+        if let Some((_, _, segs)) = cached_creases.as_ref() {
+            for &(a, b) in segs.iter().take(MAX_HEATMAP_CREASE_EDGES) {
+                gizmos.line(a, b, HEATMAP_CREASE_COLOR);
+            }
+        }
+    } else {
+        *cached_creases = None;
+    }
+
+    // 2. 选中面内部棱线 + 外轮廓亮边
+    if state.selection.is_empty() {
+        *cached_sel = None;
+        return;
+    }
+
+    if cached_sel.as_ref().map(|(rev, _)| *rev) != Some(state.selection_revision) {
+        *cached_sel = Some((
             state.selection_revision,
             build_face_selection_edges(
                 &state.vertices,
@@ -2234,7 +3779,7 @@ pub fn face_selection_overlay_system(
             ),
         ));
     }
-    let Some((_, edges)) = cached.as_ref() else {
+    let Some((_, edges)) = cached_sel.as_ref() else {
         return;
     };
     for e in &edges.interior {
@@ -2251,51 +3796,23 @@ pub fn face_selection_overlay_system(
             FACE_SELECT_BOUNDARY_COLOR,
         );
     }
-
-    // marquee 矩形（屏幕坐标 → 世界：直接绘制在相机前方固定距离的平面上）
-    if let (Some(a), Some(b)) = (state.marquee_start_px, state.marquee_current_px) {
-        if let Some((camera, transform)) = cameras.iter().find(|(c, _)| c.is_active) {
-            if let Some(rect) = camera.logical_viewport_rect() {
-                let to_world = |p: [f32; 2]| -> Option<Vec3> {
-                    camera
-                        .viewport_to_world(transform, Vec2::new(p[0] + rect.min.x, p[1] + rect.min.y))
-                        .ok()
-                        .map(|r| r.origin + r.direction * 1.4)
-                };
-                if let (Some(w0), Some(w1)) = (to_world(a), to_world(b)) {
-                    let d = w1 - w0;
-                    let corners = [w0, w0 + Vec3::new(d.x, 0.0, 0.0), w1, w0 + Vec3::new(0.0, d.y, 0.0)];
-                    for i in 0..4 {
-                        gizmos.line(
-                            corners[i],
-                            corners[(i + 1) % 4],
-                            Color::srgba(1.0, 0.85, 0.15, 0.9),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let _ = windows;
 }
 
 /// 选中面**半透明面填充**网格同步（`FaceSelectionSurfaceOverlay`）。
-///
-/// 触发条件：`hud.workspace_mode == Baker && !selected.is_empty()`，并在
-/// `selection_revision` 变化时重建 —— **不再**依赖 `painter.enabled`，因此点击 L1
-/// 分组 / 智能筛选按钮后立刻就能在 3D 里看到选中面被青色半透明覆盖。
-/// Renderer 模式或选区为空时销毁该实体。
 pub fn sync_face_selection_mesh_system(
     mut commands: Commands,
     state: Res<FacePainterState>,
     hud: Res<crate::ui::HudState>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     existing: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), With<FaceSelectionSurfaceOverlay>>,
     mut last_rev: Local<Option<u64>>,
 ) {
-    let should_show =
-        hud.is_baker() && !state.selection.is_empty();
+    let is_empty = active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty);
+    let should_show = hud.is_baker() && !is_empty && !state.selection.is_empty();
     let overlay_exists = !existing.is_empty();
     if !should_show {
         if overlay_exists {
@@ -2362,89 +3879,134 @@ fn face_selection_fill_material() -> StandardMaterial {
     }
 }
 
-/// 声学伪彩 QC 视图网格同步（`qc_view` 打开时显示，关闭时移除）。
+/// 声学吸声 α 伪彩热力图网格同步（[H1] 开启时隐藏 `RoomShellVisual` 并在原面双面渲染，内外均清晰且零 Z-fighting；
+/// [M7] 切换频段/材质时原地就地更新 `ATTRIBUTE_COLOR`（sRGB→线性），零位置/索引重分配）。
 #[allow(clippy::too_many_arguments)]
 pub fn sync_face_qc_view_system(
     mut commands: Commands,
     mut state: ResMut<FacePainterState>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     existing: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), With<FaceQcOverlay>>,
+    mut room_visuals: Query<
+        &mut Visibility,
+        (With<crate::import::RoomShellVisual>, Without<FaceQcOverlay>),
+    >,
     time: Res<Time>,
+    mut cached_geom: Local<Option<(Handle<Mesh>, usize, u64)>>,
 ) {
-    if !state.qc_view {
+    let is_empty = active_world
+        .as_deref()
+        .is_some_and(|w| w.source == crate::ActiveSceneSource::BakerEmpty);
+    if !state.qc_view || is_empty {
         for (e, _, _) in &existing {
             commands.entity(e).despawn();
         }
+        *cached_geom = None;
+        // 恢复房间原壳体可见性
+        for mut v in &mut room_visuals {
+            if *v != Visibility::Inherited {
+                *v = Visibility::Inherited;
+            }
+        }
         return;
     }
-    // 洋红未分配面闪烁：每 0.42 s 翻转一次亮度（只在 QC 视图开启时重建，代价可忽略）
+
+    // [H1] 热力图开启时隐藏原双面不透明房间壳体，使热力图在房间内外两侧都 100% 可见且零 Z-fighting
+    for mut v in &mut room_visuals {
+        if *v != Visibility::Hidden {
+            *v = Visibility::Hidden;
+        }
+    }
+
+    let tri_count = state.tri_count();
+    if tri_count == 0 || state.vertices.is_empty() {
+        return;
+    }
+
+    // [M7] 若已无未分配面，跳过闪烁相位触发，稳态零工作量
+    let has_unassigned = state.slots.iter().any(|s| s.is_none());
     let phase = ((time.elapsed_secs() / 0.42) as u32) & 1;
-    let blink = if phase == 0 { 1.0 } else { 0.62 };
-    // 仅在几何/材质变更（或闪烁相位翻转）时重建顶点色，避免每帧重建大网格
-    let blink_changed = state.qc_blink_phase != phase;
+    let blink = if has_unassigned && phase == 1 {
+        0.62
+    } else {
+        1.0
+    };
+    let blink_changed = has_unassigned && state.qc_blink_phase != phase;
     state.qc_blink_phase = phase;
-    if !state.qc_dirty && !blink_changed && !existing.is_empty() {
+
+    let geom_matches = cached_geom
+        .as_ref()
+        .is_some_and(|(_, tc, gr)| *tc == tri_count && *gr == state.geom_revision)
+        && !existing.is_empty();
+
+    if !state.qc_dirty && !blink_changed && geom_matches {
         return;
     }
-    if state.tri_count() == 0 || state.vertices.is_empty() {
-        return;
-    }
-    // 逐三角形展平（每面 3 独立顶点，便于逐面着色）
+
     let colors = state.qc_colors();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(state.tri_count() * 3);
-    let mut vertex_colors: Vec<[f32; 4]> = Vec::with_capacity(state.tri_count() * 3);
+    let expected_verts = tri_count * 3;
+
+    // [M7] 几何未变：原地更新已有 Mesh 的 `ATTRIBUTE_COLOR`（线性空间），绝不重分配位置/索引
+    if geom_matches {
+        if let Some((ref handle, _, _)) = *cached_geom {
+            if let Some(mut mesh) = meshes.get_mut(handle) {
+                if let Some(bevy::mesh::VertexAttributeValues::Float32x4(ref mut vc)) =
+                    mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+                {
+                    if vc.len() == expected_verts {
+                        for ti in 0..tri_count {
+                            let c = colors.get(ti).copied().unwrap_or(UNASSIGNED_MAGENTA);
+                            let c = if c == UNASSIGNED_MAGENTA {
+                                [c[0] * blink, c[1] * blink, c[2] * blink]
+                            } else {
+                                c
+                            };
+                            let lin = srgb_to_linear_rgba(c);
+                            let base = ti * 3;
+                            vc[base] = lin;
+                            vc[base + 1] = lin;
+                            vc[base + 2] = lin;
+                        }
+                        state.qc_dirty = false;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 首次创建或几何变化后重建未偏移表面网格（原面渲染 + 完整法向 + sRGB→线性顶点色）
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(expected_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(expected_verts);
+    let mut vertex_colors: Vec<[f32; 4]> = Vec::with_capacity(expected_verts);
     for (ti, t) in state.triangles.iter().enumerate() {
         let c = colors.get(ti).copied().unwrap_or(UNASSIGNED_MAGENTA);
-        // 未分配面（洋红）随闪烁相位起伏，已分配面恒定为伪彩色
         let c = if c == UNASSIGNED_MAGENTA {
             [c[0] * blink, c[1] * blink, c[2] * blink]
         } else {
             c
         };
-        // 沿「朝向房间 bbox 中心」的方向抬升 2.5 mm：伪彩热力图与房间壳体永不共面 Z-fighting
-        let centroid = state
-            .topology
-            .centroids
-            .get(ti)
-            .copied()
-            .unwrap_or([0.0; 3]);
-        let n = state
+        let lin = srgb_to_linear_rgba(c);
+        let n_rart = state
             .topology
             .normals
             .get(ti)
             .copied()
             .unwrap_or([0.0, 0.0, 1.0]);
-        let bbox_center = [
-            0.5 * (state.topology.bbox_min[0] + state.topology.bbox_max[0]),
-            0.5 * (state.topology.bbox_min[1] + state.topology.bbox_max[1]),
-            0.5 * (state.topology.bbox_min[2] + state.topology.bbox_max[2]),
-        ];
-        let to_center = [
-            bbox_center[0] - centroid[0],
-            bbox_center[1] - centroid[1],
-            bbox_center[2] - centroid[2],
-        ];
-        let facing = n[0] * to_center[0] + n[1] * to_center[1] + n[2] * to_center[2];
-        let sign = if facing >= 0.0 { 1.0 } else { -1.0 };
-        let offset = [
-            n[0] * QC_OVERLAY_OFFSET_M * sign,
-            n[1] * QC_OVERLAY_OFFSET_M * sign,
-            n[2] * QC_OVERLAY_OFFSET_M * sign,
-        ];
+        let n_bevy = rart_to_bevy_vec3(n_rart).normalize_or(Vec3::Y);
         for k in 0..3 {
-            let Some(p) = state.vertices.get(t[k]) else {
+            let Some(&p) = state.vertices.get(t[k]) else {
                 positions.push([0.0; 3]);
-                vertex_colors.push([c[0], c[1], c[2], 1.0]);
+                normals.push([0.0, 1.0, 0.0]);
+                vertex_colors.push(lin);
                 continue;
             };
-            let b = rart_to_bevy_vec3([
-                p[0] + offset[0],
-                p[1] + offset[1],
-                p[2] + offset[2],
-            ]);
+            let b = rart_to_bevy_vec3(p);
             positions.push([b.x, b.y, b.z]);
-            vertex_colors.push([c[0], c[1], c[2], 1.0]);
+            normals.push([n_bevy.x, n_bevy.y, n_bevy.z]);
+            vertex_colors.push(lin);
         }
     }
     let mut mesh = Mesh::new(
@@ -2452,28 +4014,37 @@ pub fn sync_face_qc_view_system(
         bevy::asset::RenderAssetUsages::MAIN_WORLD | bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vertex_colors);
-    mesh.insert_indices(bevy::mesh::Indices::U32((0..(state.tri_count() * 3) as u32).collect()));
+    mesh.insert_indices(bevy::mesh::Indices::U32(
+        (0..expected_verts as u32).collect(),
+    ));
 
-    if let Some((_, mesh_handle, _)) = existing.iter().next() {
-        let _ = meshes.insert(&mesh_handle.0, mesh);
+    let mesh_handle = if let Some((_, existing_handle, _)) = existing.iter().next() {
+        let _ = meshes.insert(&existing_handle.0, mesh);
+        existing_handle.0.clone()
     } else {
-        let mesh_handle = meshes.add(mesh);
+        let h = meshes.add(mesh);
         let mat = materials.add(StandardMaterial {
             base_color: Color::WHITE,
             unlit: true,
+            double_sided: true,
             cull_mode: None,
             alpha_mode: AlphaMode::Opaque,
-            emissive: LinearRgba::rgb(0.42, 0.02, 0.38),
+            emissive: LinearRgba::BLACK,
             ..default()
         });
         commands.spawn((
             Name::new("FaceQcOverlay"),
             FaceQcOverlay,
-            Mesh3d(mesh_handle),
+            Mesh3d(h.clone()),
             MeshMaterial3d(mat),
+            Transform::default(),
+            Visibility::default(),
         ));
-    }
+        h
+    };
+    *cached_geom = Some((mesh_handle, tri_count, state.geom_revision));
     state.qc_dirty = false;
 }
 
@@ -2886,14 +4457,18 @@ mod tests {
         assert_eq!(ov[1].triangles, vec![2, 3]);
         assert_eq!(ov[1].material, b);
 
-        // 伪彩 QC 用实际保存的 1 kHz α
+        // 伪彩热力图默认采用 Mean 频段，并可切换至 1 kHz 等单频段（均读实际保存的六带系数）
+        let qc_mean = state.qc_colors();
+        assert_eq!(qc_mean[0], alpha_to_heatmap_rgb(a.mean_alpha()));
+        assert_eq!(qc_mean[2], alpha_to_heatmap_rgb(b.mean_alpha()));
+        assert_ne!(qc_mean[0], qc_mean[2], "两组系数的伪彩必须不同");
+        state.set_heatmap_band(AlphaHeatmapBand::Hz1000);
         let qc = state.qc_colors();
-        assert_eq!(qc[0], false_color_1k(a.alpha_1k()));
-        assert_eq!(qc[2], false_color_1k(b.alpha_1k()));
-        assert_ne!(qc[0], qc[2], "两组系数的伪彩必须不同");
+        assert_eq!(qc[0], alpha_to_heatmap_rgb(a.alpha_1k()));
+        assert_eq!(qc[2], alpha_to_heatmap_rgb(b.alpha_1k()));
         assert_ne!(
             qc[0],
-            false_color_1k(preset.alpha_1k()),
+            alpha_to_heatmap_rgb(preset.alpha_1k()),
             "伪彩不得退回预设系数"
         );
 
@@ -2912,6 +4487,7 @@ mod tests {
         let back: Vec<FaceMaterialOverride> = serde_json::from_str(&txt).unwrap();
         let mut restored = FacePainterState::default();
         restored.load_mesh(state.vertices.clone(), state.triangles.clone(), &[], None);
+        restored.set_heatmap_band(AlphaHeatmapBand::Hz1000);
         assert_eq!(restored.apply_overrides(&back).unwrap(), 4);
         assert_eq!(restored.material_of_tri(0), Some(&a), "恢复不得按名称重建");
         assert_eq!(restored.material_of_tri(2), Some(&b));
@@ -3113,21 +4689,31 @@ mod tests {
         assert_eq!(state.tiny_area_m2, 0.001);
         let qc = state.qc_colors();
         assert_eq!(qc.len(), 32);
-        assert_eq!(qc[0], false_color_1k(FaceMaterial::from_preset(AcousticPreset::Carpet).alpha_1k()));
+        assert_eq!(
+            qc[0],
+            alpha_to_heatmap_rgb(FaceMaterial::from_preset(AcousticPreset::Carpet).mean_alpha())
+        );
         assert_eq!(qc[31], UNASSIGNED_MAGENTA);
     }
 
     #[test]
     fn false_color_ramp_is_monotonic_from_blue_to_orange() {
-        let lo = false_color_1k(0.0);
-        let mid = false_color_1k(0.5);
-        let hi = false_color_1k(1.0);
-        assert!(lo[2] > lo[0], "低吸声应为蓝色: {lo:?}");
-        assert!(hi[0] > hi[2], "高吸声应为橙色: {hi:?}");
-        assert!(mid[1] > lo[1], "中段绿色分量应升高: {mid:?}");
-        assert_eq!(false_color_1k(-1.0), lo);
-        assert_eq!(false_color_1k(2.0), hi);
-        assert!(UNASSIGNED_MAGENTA[0] > 0.9 && UNASSIGNED_MAGENTA[2] > 0.8);
+        let lo = alpha_to_heatmap_rgb(0.0);
+        let q1 = alpha_to_heatmap_rgb(0.25);
+        let mid = alpha_to_heatmap_rgb(0.5);
+        let q3 = alpha_to_heatmap_rgb(0.75);
+        let hi = alpha_to_heatmap_rgb(1.0);
+        assert!(lo[2] > lo[0], "低吸声应为深蓝: {lo:?}");
+        assert!(q1[1] > lo[1] && q1[2] > 0.6, "0.25 应为青绿: {q1:?}");
+        assert!(mid[0] > 0.85 && mid[1] > 0.8, "0.50 应为亮黄: {mid:?}");
+        assert!(q3[0] > 0.9 && q3[1] > 0.4 && q3[2] < 0.2, "0.75 应为橙色: {q3:?}");
+        assert!(hi[0] > 0.8 && hi[1] < 0.2 && hi[2] < 0.3, "高吸声应为深红: {hi:?}");
+        assert_eq!(alpha_to_heatmap_rgb(-1.0), lo);
+        assert_eq!(alpha_to_heatmap_rgb(2.0), hi);
+        assert_eq!(alpha_to_heatmap_rgb(f32::NAN), lo);
+        assert!((UNASSIGNED_MAGENTA[0] - 0.76).abs() < 1e-6);
+        assert!((UNASSIGNED_MAGENTA[1] - 0.22).abs() < 1e-6);
+        assert!((UNASSIGNED_MAGENTA[2] - 0.76).abs() < 1e-6);
     }
 
     #[test]
@@ -3167,22 +4753,32 @@ mod tests {
         let (verts, tris) = unit_quad();
         let topo = MeshSelectionTopology::build(&verts, &tris);
         let edges = build_face_selection_edges(&verts, &tris, &topo, &[0, 1]);
-        // 四边形外轮廓 4 条边只被 1 个选中三角形引用；对角线被 2 个共享 ⇒ 内部边
-        assert_eq!(edges.boundary.len(), 4, "选区外轮廓应为 4 条边");
-        assert_eq!(edges.interior.len(), 1, "共享对角线应为 1 条内部边");
-        // 外轮廓抬升 6.5 mm、内部边抬升 5.5 mm（沿 +z 的朝内法向）
+        // [H1] 四边形外轮廓 4 条边 × 双侧 (±6.5 mm) = 8 段；共享对角线 × 双侧 (±5.5 mm) = 2 段
+        assert_eq!(edges.boundary.len(), 8, "选区双侧外轮廓应为 8 条边");
+        assert_eq!(edges.interior.len(), 2, "共享对角线双侧应为 2 条内部边");
+        let b_pos = edges
+            .boundary
+            .iter()
+            .filter(|e| (e.a[2] - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12)
+            .count();
+        let b_neg = edges
+            .boundary
+            .iter()
+            .filter(|e| (e.a[2] + FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12)
+            .count();
+        assert_eq!((b_pos, b_neg), (4, 4), "外轮廓必须同时在 +6.5 mm 与 -6.5 mm 两侧生成");
         for e in &edges.boundary {
-            assert!((e.a[2] - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
-            assert!((e.b[2] - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
+            assert!((e.a[2].abs() - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
+            assert!((e.b[2].abs() - FACE_SELECT_BOUNDARY_OFFSET_M).abs() < 1e-12);
             assert!(e.a.iter().all(|c| c.is_finite()) && e.b.iter().all(|c| c.is_finite()));
         }
         for e in &edges.interior {
-            assert!((e.a[2] - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
-            assert!((e.b[2] - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
+            assert!((e.a[2].abs() - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
+            assert!((e.b[2].abs() - FACE_SELECT_INTERIOR_OFFSET_M).abs() < 1e-12);
         }
-        // 只选 1 个三角形：3 条边全在轮廓上，没有内部边
+        // 只选 1 个三角形：3 条边 × 双侧 = 6 段轮廓，无内部边
         let single = build_face_selection_edges(&verts, &tris, &topo, &[0]);
-        assert_eq!(single.boundary.len(), 3);
+        assert_eq!(single.boundary.len(), 6);
         assert_eq!(single.interior.len(), 0);
     }
 
@@ -3197,14 +4793,29 @@ mod tests {
             &[0, 1],
             FACE_SELECT_SURFACE_OFFSET_M,
         );
-        assert_eq!(geom.tri_count, 2);
-        assert_eq!(geom.positions.len(), 6); // flat-shaded：每面 3 个独立顶点
-        assert_eq!(geom.indices.len(), 6);
-        assert_eq!(geom.normals.len(), 6);
+        // [H1] 2 个选中三角形 × 双侧 (±4.5 mm) = 4 个高亮三角形 / 12 顶点
+        assert_eq!(geom.tri_count, 4);
+        assert_eq!(geom.positions.len(), 12);
+        assert_eq!(geom.indices.len(), 12);
+        assert_eq!(geom.normals.len(), 12);
+        let pos_side = geom
+            .positions
+            .iter()
+            .filter(|p| (p[1] - FACE_SELECT_SURFACE_OFFSET_M as f32).abs() < 1e-6)
+            .count();
+        let neg_side = geom
+            .positions
+            .iter()
+            .filter(|p| (p[1] + FACE_SELECT_SURFACE_OFFSET_M as f32).abs() < 1e-6)
+            .count();
+        assert_eq!(
+            (pos_side, neg_side),
+            (6, 6),
+            "选中面半透明填充必须同时包含 +4.5 mm 内侧与 -4.5 mm 外侧双壳"
+        );
         for p in &geom.positions {
             assert!(p.iter().all(|c| c.is_finite()), "顶点不得含 NaN/inf");
-            // RART +z 抬升 4.5 mm ⇒ Bevy +y 抬升 4.5 mm
-            assert!((p[1] - FACE_SELECT_SURFACE_OFFSET_M as f32).abs() < 1e-6);
+            assert!((p[1].abs() - FACE_SELECT_SURFACE_OFFSET_M as f32).abs() < 1e-6);
             assert!(p[0].abs() <= 1.0 + 1e-6 && p[2].abs() <= 1.0 + 1e-6);
         }
         for n in &geom.normals {
@@ -3289,5 +4900,567 @@ mod tests {
         assert_eq!(state.groups.len(), 1);
         assert!(state.selection_revision > before);
         assert_eq!(state.tri_count(), 8);
+    }
+
+    // ────────────── Baker UX 专项单测（Pillar 2 / 3 / 4）──────────────
+
+    /// Pillar 2：2D 混合矩形框选测试：
+    /// 1) 顶点与形心全部落在小框外的**巨型前墙**必须通过射线网格被选中；
+    /// 2) 被前墙完全遮挡的**后墙**在 `visible_only = true` 时被严格拒绝，在 X-Ray (`visible_only = false`) 时被选中；
+    /// 3) `Shift` 并集加选、`Ctrl` 减选与单击反选全部精确无误。
+    #[test]
+    fn hybrid_box_select_handles_large_walls_occlusion_xray_and_modifiers() {
+        // 构造三组位于不同深度（RART +X 为相机正前方）的垂直平面：
+        // - 相机位于 RART (0, 0, 0) → Bevy (0, 0, 0)，朝向 RART +X（即 Bevy -Z）
+        // - 巨型前墙 (tris 0, 1): x = 4.0, y ∈ [-10, 10], z ∈ [-10, 10]（四角和形心均在中心小框外或仅一面在中心偏置）
+        //   把前墙偏置到 y ∈ [-4, 16], z ∈ [-4, 16] 使所有顶点与形心都严格落在小框 [460..560, 460..560] 外！
+        // - 被遮挡的后墙 (tris 2, 3): x = 8.0, y ∈ [-10, 10], z ∈ [-10, 10]（正对画面中心，被前墙完全遮挡）
+        // - 侧边小三角 (tri 4): x = 3.0, 位于左上方独立空旷处，用于测试 Shift 加选与 Ctrl 减选/反选
+        let vertices = vec![
+            // 巨型前墙 (0..4): x = 4, y ∈ [-3, 17], z ∈ [-3, 17]（重心 y=7, z=7 远在视野偏处，四角全在视野外）
+            [4.0, -3.0, -3.0],
+            [4.0, 17.0, -3.0],
+            [4.0, 17.0, 17.0],
+            [4.0, -3.0, 17.0],
+            // 后墙 (4..8): x = 8, y ∈ [-1, 1], z ∈ [-1, 1]（投影正好落在屏幕中央框内，但被前墙遮挡）
+            [8.0, -1.0, -1.0],
+            [8.0, 1.0, -1.0],
+            [8.0, 1.0, 1.0],
+            [8.0, -1.0, 1.0],
+            // 独立小三角 (8..11): x = 2.0, y ∈ [-1.4, -0.8], z ∈ [0.8, 1.4]（位于画面右上象限，在巨型前墙前面）
+            [2.0, -1.4, 0.8],
+            [2.0, -0.8, 0.8],
+            [2.0, -1.1, 1.4],
+        ];
+        let triangles = vec![
+            [0, 1, 2], // tri 0: 巨型前墙下半
+            [0, 2, 3], // tri 1: 巨型前墙上半（覆盖屏幕中心 (0, 0)）
+            [4, 5, 6], // tri 2: 被遮挡的后墙
+            [4, 6, 7], // tri 3: 被遮挡的后墙
+            [8, 9, 10], // tri 4: 前方独立小三角
+        ];
+
+        let mut painter = FacePainterState::default();
+        assert_eq!(painter.tool, SelectionMode::BoxSelect, "默认工具应为 BoxSelect");
+        assert!(painter.visible_only, "默认应启用仅选中可见正面");
+        painter.load_mesh(vertices, triangles, &[], None);
+
+        // 标准透视相机：Bevy 原点 (0,0,0)，朝向 -Z，90° 垂直 FOV，1000×1000 视口
+        let width = 1000.0f32;
+        let height = 1000.0f32;
+        let proj_mat = bevy::camera::CameraProjection::get_clip_from_view(&PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_2,
+            aspect_ratio: 1.0,
+            near: 0.1,
+            far: 100.0,
+            ..default()
+        });
+        let projector = ScreenProjector::from_mat4(proj_mat, width, height);
+        let cam_origin_rart = [0.0, 0.0, 0.0];
+        let ray_for_px = |px: [f32; 2]| -> Option<([f64; 3], [f64; 3])> {
+            // NDC [-1, 1], 90° FOV ⇒ tan(45°) = 1.0
+            let nx = (px[0] / width) * 2.0 - 1.0;
+            let ny = 1.0 - (px[1] / height) * 2.0;
+            let dir_bevy = Vec3::new(nx, ny, -1.0).normalize();
+            let dir_rart = bevy_to_rart_vec3(dir_bevy);
+            Some((cam_origin_rart, dir_rart))
+        };
+
+        // 校验巨型前墙的顶点与形心均不落在中心小框 [480..520, 480..520] 内
+        let small_min = [480.0, 480.0];
+        let small_max = [520.0, 520.0];
+        let in_small = |sp: [f32; 2]| {
+            sp[0] >= small_min[0]
+                && sp[0] <= small_max[0]
+                && sp[1] >= small_min[1]
+                && sp[1] <= small_max[1]
+        };
+        for vi in 0..4 {
+            if let Some(sp) = projector.project(painter.vertices[vi]) {
+                assert!(!in_small(sp), "巨型墙顶点不应落在小框内: {sp:?}");
+            }
+        }
+        assert!(
+            !in_small(projector.project(painter.topology.centroids[0]).unwrap_or([-1.0, -1.0])),
+            "巨型墙 tri 0 形心不应落在小框内"
+        );
+        assert!(
+            !in_small(projector.project(painter.topology.centroids[1]).unwrap_or([-1.0, -1.0])),
+            "巨型墙 tri 1 形心不应落在小框内"
+        );
+
+        // 1. Visible only = true：框选屏幕中心小框 → 命中巨型前墙，严格剔除被遮挡的后墙 (tris 2, 3)
+        painter.visible_only = true;
+        painter.box_select_hybrid(
+            &projector,
+            ray_for_px,
+            cam_origin_rart,
+            small_min,
+            small_max,
+            SelectionOp::Replace,
+        );
+        assert!(
+            painter.is_selected(0) || painter.is_selected(1),
+            "顶点与形心全在框外的巨型前墙必须通过射线网格被选中，实得 {:?}",
+            painter.selection
+        );
+        assert!(
+            !painter.is_selected(2) && !painter.is_selected(3),
+            "visible_only=true 时被前墙遮挡的后墙不得被选中，实得 {:?}",
+            painter.selection
+        );
+
+        // 2. X-Ray (visible_only = false)：同一小框必须穿透选中后墙 (tris 2, 3)
+        painter.visible_only = false;
+        painter.box_select_hybrid(
+            &projector,
+            ray_for_px,
+            cam_origin_rart,
+            small_min,
+            small_max,
+            SelectionOp::Replace,
+        );
+        assert!(
+            painter.is_selected(2) && painter.is_selected(3),
+            "X-Ray 模式下穿透框选应选中后墙 tris 2,3，实得 {:?}",
+            painter.selection
+        );
+
+        // 3. Shift 加选 (Add) + Ctrl 减选 (Subtract) + Ctrl 单击反选 (Toggle)
+        painter.visible_only = true;
+        painter.apply_selection(vec![0, 1], SelectionOp::Replace);
+        let tri4_sp = projector.project(painter.topology.centroids[4]).unwrap();
+        painter.box_select_hybrid(
+            &projector,
+            ray_for_px,
+            cam_origin_rart,
+            [tri4_sp[0] - 25.0, tri4_sp[1] - 25.0],
+            [tri4_sp[0] + 25.0, tri4_sp[1] + 25.0],
+            SelectionOp::Add,
+        );
+        assert!(painter.is_selected(0) && painter.is_selected(1) && painter.is_selected(4));
+
+        // Ctrl 框选减选 tri 4
+        painter.box_select_hybrid(
+            &projector,
+            ray_for_px,
+            cam_origin_rart,
+            [tri4_sp[0] - 25.0, tri4_sp[1] - 25.0],
+            [tri4_sp[0] + 25.0, tri4_sp[1] + 25.0],
+            SelectionOp::Subtract,
+        );
+        assert!(!painter.is_selected(4), "Ctrl 框选应减去 tri 4");
+        assert!(painter.is_selected(0) && painter.is_selected(1));
+
+        // Ctrl 单击 Toggle
+        painter.apply_selection(vec![0], SelectionOp::Toggle);
+        assert!(!painter.is_selected(0) && painter.is_selected(1));
+        painter.apply_selection(vec![0], SelectionOp::Toggle);
+        assert!(painter.is_selected(0) && painter.is_selected(1));
+    }
+
+    /// Pillar 3：`AlphaHeatmapBand` 均值 + 6 频段查找、`qc_dirty` 联动与色标单调边界验证。
+    #[test]
+    fn alpha_heatmap_bands_and_rgb_ramp_cover_mean_six_bands_and_unassigned() {
+        let m = FaceMaterial::new(
+            "Graded",
+            [0.10, 0.20, 0.30, 0.50, 0.70, 0.90],
+            [0.15; 6],
+        );
+        let expected_mean = (0.10 + 0.20 + 0.30 + 0.50 + 0.70 + 0.90) / 6.0;
+        assert!((AlphaHeatmapBand::Mean.alpha_of(&m) - expected_mean).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz125.alpha_of(&m) - 0.10).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz250.alpha_of(&m) - 0.20).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz500.alpha_of(&m) - 0.30).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz1000.alpha_of(&m) - 0.50).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz2000.alpha_of(&m) - 0.70).abs() < 1e-6);
+        assert!((AlphaHeatmapBand::Hz4000.alpha_of(&m) - 0.90).abs() < 1e-6);
+
+        for (i, band) in AlphaHeatmapBand::ALL.iter().enumerate() {
+            assert_eq!(band.slider_index(), i);
+            assert_eq!(AlphaHeatmapBand::from_slider_index(i), *band);
+            assert!(!band.short_label().is_empty());
+            assert!(!band.label(true).is_empty());
+            assert!(!band.label(false).is_empty());
+        }
+
+        // 所有采样点严格落在 [0, 1] 合法 RGB 范围
+        for step in 0..=100 {
+            let a = step as f32 / 100.0;
+            let rgb = alpha_to_heatmap_rgb(a);
+            assert!(rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        }
+
+        // 切换频段必须标脏 qc_dirty 并立即反映在 qc_colors()
+        let (verts, tris) = unit_quad();
+        let mut painter = FacePainterState::default();
+        painter.load_mesh(verts, tris, &[], None);
+        painter.selection = vec![0];
+        painter.brush_material = m.clone();
+        painter.assign_to_selection();
+        painter.qc_dirty = false;
+
+        painter.set_heatmap_band(AlphaHeatmapBand::Hz125);
+        assert!(painter.qc_dirty, "切换热力图频段必须置 qc_dirty = true");
+        let c125 = painter.qc_colors();
+        assert_eq!(c125[0], alpha_to_heatmap_rgb(0.10));
+        assert_eq!(c125[1], UNASSIGNED_MAGENTA);
+
+        painter.qc_dirty = false;
+        painter.set_heatmap_band(AlphaHeatmapBand::Hz4000);
+        assert!(painter.qc_dirty);
+        let c4k = painter.qc_colors();
+        assert_eq!(c4k[0], alpha_to_heatmap_rgb(0.90));
+        assert_ne!(c125[0], c4k[0]);
+    }
+
+    /// Pillar 4：虚拟化逐面列表缓存过滤/排序 + Click/Ctrl+Click/Shift+Click 范围多选 + 批量赋材质 + Undo/Redo。
+    #[test]
+    fn virtualized_face_list_cache_range_multiselect_and_batch_undo_redo() {
+        // 构造 4 个面积递增的独立三角形（面积依次 0.5, 1.0, 2.0, 4.0 m²）
+        let verts = vec![
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], // tri 0: 0.5 m²
+            [5.0, 0.0, 0.0], [7.0, 0.0, 0.0], [5.0, 1.0, 0.0], // tri 1: 1.0 m²
+            [10.0, 0.0, 0.0], [12.0, 0.0, 0.0], [10.0, 2.0, 0.0], // tri 2: 2.0 m²
+            [20.0, 0.0, 0.0], [24.0, 0.0, 0.0], [20.0, 2.0, 0.0], // tri 3: 4.0 m²
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]];
+        let mut painter = FacePainterState::default();
+        painter.load_mesh(verts, tris, &[], None);
+
+        // 给 tri 0 赋低吸声混凝土，给 tri 2 赋高吸声岩棉，tri 1 和 tri 3 未分配
+        painter.apply_selection(vec![0], SelectionOp::Replace);
+        painter.brush_material = FaceMaterial::from_preset(AcousticPreset::Concrete);
+        painter.assign_to_selection();
+
+        painter.apply_selection(vec![2], SelectionOp::Replace);
+        painter.brush_material = FaceMaterial::from_preset(AcousticPreset::MineralWool);
+        painter.assign_to_selection();
+
+        // 1. 按面积降序排序并验证脏标志清除
+        painter.set_face_sort(FaceListSort::AreaDesc);
+        assert!(painter.face_rows_dirty);
+        painter.ensure_face_rows_cache();
+        assert!(!painter.face_rows_dirty);
+        assert_eq!(painter.cached_face_rows, vec![3, 2, 1, 0]);
+
+        // 2. 按 Mean α 降序排序：岩棉 (2) > 混凝土 (0) > 未分配 (1, 3)
+        painter.set_face_sort(FaceListSort::MeanAlphaDesc);
+        painter.ensure_face_rows_cache();
+        assert_eq!(painter.cached_face_rows, vec![2, 0, 1, 3]);
+
+        // 3. 过滤未分配面
+        painter.set_face_filter(FaceListFilter::Unassigned);
+        painter.ensure_face_rows_cache();
+        assert_eq!(painter.cached_face_rows, vec![1, 3]);
+
+        // 4. 恢复全部 + AreaDesc ([3, 2, 1, 0])，测试标准 Click / Ctrl+Click / Shift+Click
+        painter.set_face_filter(FaceListFilter::All);
+        painter.set_face_sort(FaceListSort::AreaDesc);
+        painter.ensure_face_rows_cache();
+        assert_eq!(painter.cached_face_rows, vec![3, 2, 1, 0]);
+
+        // 普通点击第 1 行 (tri 2) → 单选 + 记录稳定三角形索引锚点 2
+        painter.list_click_row(1, false, false);
+        assert_eq!(painter.selection, vec![2]);
+        assert_eq!(painter.list_anchor_tri, Some(2));
+
+        // Shift+Click 第 3 行 (tri 0) → 选中当前排序下 [1..=3] = tris {2, 1, 0}
+        painter.list_click_row(3, false, true);
+        assert_eq!(painter.selection, vec![0, 1, 2]);
+
+        // Ctrl+Click 第 0 行 (tri 3) → 加入选区，锚点更新为三角形 3
+        painter.list_click_row(0, true, false);
+        assert_eq!(painter.selection, vec![0, 1, 2, 3]);
+        assert_eq!(painter.list_anchor_tri, Some(3));
+
+        // Ctrl+Click 第 2 行 (tri 1) → 从选区移除
+        painter.list_click_row(2, true, false);
+        assert_eq!(painter.selection, vec![0, 2, 3]);
+
+        // 5. 批量赋材质 + 单步 Undo / Redo
+        let carpet = FaceMaterial::from_preset(AcousticPreset::Carpet);
+        painter.brush_material = carpet.clone();
+        assert_eq!(painter.assign_to_selection(), 3);
+        assert!(painter.face_rows_dirty, "批量赋材质必须标记列表缓存为脏");
+        assert_eq!(painter.material_of_tri(0), Some(&carpet));
+        assert_eq!(painter.material_of_tri(2), Some(&carpet));
+        assert_eq!(painter.material_of_tri(3), Some(&carpet));
+        assert_eq!(painter.material_of_tri(1), None);
+
+        assert!(painter.undo(), "批量赋材质应作为单次可撤销记录");
+        assert_eq!(
+            painter.material_of_tri(0),
+            Some(&FaceMaterial::from_preset(AcousticPreset::Concrete))
+        );
+        assert_eq!(
+            painter.material_of_tri(2),
+            Some(&FaceMaterial::from_preset(AcousticPreset::MineralWool))
+        );
+        assert_eq!(painter.material_of_tri(3), None);
+
+        assert!(painter.redo());
+        assert_eq!(painter.material_of_tri(3), Some(&carpet));
+    }
+
+    /// [H1 + M7] 热力图开启时隐藏 `RoomShellVisual`（内外双侧均清晰可见）、写入线性顶点色、
+    /// 切换频段时原地更新 `ATTRIBUTE_COLOR`（不换 Mesh Handle），关闭时恢复 `RoomShellVisual`。
+    #[test]
+    fn h1_m7_heatmap_hides_room_shell_writes_linear_colors_and_updates_in_place() {
+        let (verts, tris) = unit_quad();
+        let mut painter = FacePainterState::default();
+        painter.load_mesh(verts, tris, &[], None);
+        // 给两个面分别赋低吸声和高吸声材质（不同频段 α 明显不同）
+        let mat_a = FaceMaterial::new("Sloped", [0.10, 0.20, 0.30, 0.60, 0.80, 0.95], [0.1; 6]);
+        painter.apply_selection(vec![0, 1], SelectionOp::Replace);
+        painter.brush_material = mat_a.clone();
+        painter.assign_to_selection();
+        painter.qc_view = true;
+        painter.set_heatmap_band(AlphaHeatmapBand::Hz125);
+
+        let mut app = App::new();
+        app.insert_resource(painter)
+            .insert_resource(crate::ActiveWorldKind {
+                source: crate::ActiveSceneSource::BakerImported(1),
+                ..Default::default()
+            })
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Time::<()>::default())
+            .add_systems(Update, sync_face_qc_view_system);
+
+        let shell_e = app
+            .world_mut()
+            .spawn((crate::import::RoomShellVisual, Visibility::Inherited))
+            .id();
+
+        // 1. 开启热力图：RoomShellVisual 隐藏，FaceQcOverlay 生成且顶点色为 sRGB→线性转换值
+        app.update();
+        assert_eq!(
+            *app.world().entity(shell_e).get::<Visibility>().unwrap(),
+            Visibility::Hidden,
+            "热力图开启时必须隐藏 RoomShellVisual 以确保房间外侧可见"
+        );
+        let mesh_handle = {
+            let mut q = app.world_mut().query_filtered::<&Mesh3d, With<FaceQcOverlay>>();
+            let h = q.single(app.world()).expect("应生成 FaceQcOverlay");
+            h.0.clone()
+        };
+        let expected_lin_125 = srgb_to_linear_rgba(alpha_to_heatmap_rgb(0.10));
+        {
+            let mesh = app.world().resource::<Assets<Mesh>>().get(&mesh_handle).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x4(cols)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("FaceQcOverlay 缺少 Float32x4 ATTRIBUTE_COLOR");
+            };
+            assert_eq!(cols.len(), 6);
+            for c in cols {
+                for ch in 0..4 {
+                    assert!((c[ch] - expected_lin_125[ch]).abs() < 1e-5);
+                }
+            }
+        }
+
+        // 2. [M7] 切换频段到 4 kHz：必须复用同一个 Mesh handle 原地更新顶点色
+        app.world_mut()
+            .resource_mut::<FacePainterState>()
+            .set_heatmap_band(AlphaHeatmapBand::Hz4000);
+        app.update();
+        let mesh_handle_after = {
+            let mut q = app.world_mut().query_filtered::<&Mesh3d, With<FaceQcOverlay>>();
+            q.single(app.world()).unwrap().0.clone()
+        };
+        assert_eq!(mesh_handle, mesh_handle_after, "切换频段必须原地复用同一 Mesh Handle");
+        let expected_lin_4k = srgb_to_linear_rgba(alpha_to_heatmap_rgb(0.95));
+        {
+            let mesh = app.world().resource::<Assets<Mesh>>().get(&mesh_handle).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x4(cols)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("缺少 ATTRIBUTE_COLOR");
+            };
+            for ch in 0..4 {
+                assert!((cols[0][ch] - expected_lin_4k[ch]).abs() < 1e-5);
+            }
+        }
+
+        // 3. 关闭热力图：FaceQcOverlay 销毁，RoomShellVisual 恢复 Visibility::Inherited
+        app.world_mut().resource_mut::<FacePainterState>().qc_view = false;
+        app.update();
+        assert_eq!(
+            *app.world().entity(shell_e).get::<Visibility>().unwrap(),
+            Visibility::Inherited,
+            "关闭热力图后必须恢复 RoomShellVisual 可见性"
+        );
+        let qc_count = app
+            .world_mut()
+            .query_filtered::<Entity, With<FaceQcOverlay>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(qc_count, 0);
+    }
+
+    #[test]
+    fn heatmap_crease_edges_detect_angles_above_10_deg_and_skip_coplanar_diagonals() {
+        // 1. 闭合立方体：6 面 12 三角形 → 6 条 0° 共面对角线应被忽略，12 条 90° 硬棱必须全部命中
+        let verts = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let tris = vec![
+            [0, 2, 1], [0, 3, 2], // 底面
+            [4, 5, 6], [4, 6, 7], // 顶面
+            [0, 1, 5], [0, 5, 4], // 前面
+            [2, 3, 7], [2, 7, 6], // 后面
+            [1, 2, 6], [1, 6, 5], // 右面
+            [3, 0, 4], [3, 4, 7], // 左面
+        ];
+        let topo = MeshSelectionTopology::build(&verts, &tris);
+        let segs = extract_crease_edge_segments_bevy(&verts, &tris, &topo.normals, 10.0);
+        assert_eq!(
+            segs.len(),
+            12 * 2,
+            "闭合立方体应恰好提取 12 条 90° 棱边（双侧抬升 24 段），排除 6 条共面对角线"
+        );
+
+        // 2. 两面夹角 5°（<= 10°）的共享内边不应被判定为棱角；夹角 15°（> 10°）的共享内边必须被提取
+        let hinge = |deg: f64| -> usize {
+            let rad = deg.to_radians();
+            let v = vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, rad.cos(), rad.sin()],
+            ];
+            let t = vec![[0, 1, 2], [1, 3, 2]];
+            let tp = MeshSelectionTopology::build(&v, &t);
+            extract_crease_edge_segments_bevy(&v, &t, &tp.normals, 10.0).len() / 2
+        };
+        // 4 条外边界 + 共享内边（5° 时仅 4 条外边界；15° 时 4 + 1 = 5 条）
+        assert_eq!(hinge(5.0), 4, "5° 缓折边不应绘制棱线");
+        assert_eq!(hinge(15.0), 5, "15° 棱角边必须绘制棱线");
+    }
+
+    /// [H2] 过滤视图下 `select_visible_face_rows()`（Ctrl+A 与 All 按钮共用）只选中当前可见过滤行，
+    /// 绝不越过过滤条件选中并覆写隐藏面。
+    #[test]
+    fn h2_filtered_ctrl_a_selects_only_visible_rows_not_hidden_faces() {
+        let (verts, tris) = grid_mesh(2); // 8 个面
+        let mut painter = FacePainterState::default();
+        painter.load_mesh(verts, tris, &[], None);
+        // 仅给 0, 1, 2 赋混凝土，剩余 3..=7 为未分配
+        painter.apply_selection(vec![0, 1, 2], SelectionOp::Replace);
+        painter.brush_material = FaceMaterial::from_preset(AcousticPreset::Concrete);
+        painter.assign_to_selection();
+
+        // 切换到「未分配」过滤后触发 Ctrl+A（select_visible_face_rows）
+        painter.set_face_filter(FaceListFilter::Unassigned);
+        let n = painter.select_visible_face_rows();
+        assert_eq!(n, 5);
+        assert_eq!(
+            painter.selection,
+            vec![3, 4, 5, 6, 7],
+            "过滤视图 Ctrl+A 不得选中已分配的隐藏面 0,1,2"
+        );
+
+        // 对选中面批量赋地毯：原先 0,1,2 保持混凝土不受破坏
+        painter.brush_material = FaceMaterial::from_preset(AcousticPreset::Carpet);
+        painter.assign_to_selection();
+        for ti in 0..=2 {
+            assert_eq!(
+                painter.material_of_tri(ti),
+                Some(&FaceMaterial::from_preset(AcousticPreset::Concrete))
+            );
+        }
+        for ti in 3..=7 {
+            assert_eq!(
+                painter.material_of_tri(ti),
+                Some(&FaceMaterial::from_preset(AcousticPreset::Carpet))
+            );
+        }
+    }
+
+    /// [M2] BVH 精确平行射线 slab 测试：射线严格平行于某个轴且坐标正好落在 `aabb_max` 边界上时不得误拒。
+    #[test]
+    fn m2_bvh_parallel_ray_on_aabb_max_boundary_hits_cleanly() {
+        // 三角形位于平面 z = 2.0（与 AABB 的 z_max = 2.0 重合），沿 +X 轴发射平行射线 (dir = [1, 0, 0])
+        // 命中位于 x = 5.0 处且一条边正好落在 z = 2.0 的垂直三角形
+        let verts = vec![
+            [5.0, -1.0, 0.0],
+            [5.0, 1.0, 0.0],
+            [5.0, 0.0, 2.0],
+            // 额外放一个更远的三角形，确保 BVH 有多节点与真实包围盒 [5..6]×[-1..1]×[0..2]
+            [6.0, -1.0, 0.0],
+            [6.0, 1.0, 0.0],
+            [6.0, 0.0, 2.0],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let topo = MeshSelectionTopology::build(&verts, &tris);
+        // 射线严格在 y = 0.0、z = 2.0 (= aabb_max[2])，沿 +X 平行射向三角形顶点/上边界
+        assert!(
+            ray_aabb_hit([0.0, 0.0, 2.0], [1.0, 0.0, 0.0], [5.0, -1.0, 0.0], [6.0, 1.0, 2.0], 100.0)
+                .is_some(),
+            "平行射线正好落在 aabb_max[2] 上时 ray_aabb_hit 必须命中"
+        );
+        let hit = topo.raycast(&verts, &tris, [0.0, 0.0, 2.0], [1.0, 0.0, 0.0]);
+        assert_eq!(hit, Some(0), "BVH 平行边界射线应精准命中 tri 0");
+        // 超出边界一点点 (z = 2.001) 必须拒绝
+        assert!(
+            ray_aabb_hit(
+                [0.0, 0.0, 2.001],
+                [1.0, 0.0, 0.0],
+                [5.0, -1.0, 0.0],
+                [6.0, 1.0, 2.0],
+                100.0
+            )
+            .is_none()
+        );
+    }
+
+    /// [M9] 稳定三角形 ID 锚点（`list_anchor_tri`）：排序或过滤变化后 Shift+Click 仍以原锚点三角形为准，
+    /// 当原锚点三角形被过滤掉时干净退化为单选并重置锚点。
+    #[test]
+    fn m9_list_anchor_tri_survives_sort_and_filter_changes() {
+        let verts = vec![
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], // tri 0: 0.5 m²
+            [5.0, 0.0, 0.0], [7.0, 0.0, 0.0], [5.0, 1.0, 0.0], // tri 1: 1.0 m²
+            [10.0, 0.0, 0.0], [12.0, 0.0, 0.0], [10.0, 2.0, 0.0], // tri 2: 2.0 m²
+            [20.0, 0.0, 0.0], [24.0, 0.0, 0.0], [20.0, 2.0, 0.0], // tri 3: 4.0 m²
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]];
+        let mut painter = FacePainterState::default();
+        painter.load_mesh(verts, tris, &[], None);
+
+        // 1. IndexAsc ([0, 1, 2, 3]) 下单击第 0 行 → 锚定 tri 0
+        painter.set_face_sort(FaceListSort::IndexAsc);
+        painter.list_click_row(0, false, false);
+        assert_eq!(painter.list_anchor_tri, Some(0));
+
+        // 2. 切换为 AreaDesc ([3, 2, 1, 0]) → tri 0 现在位于第 3 行！
+        //    Shift+Click 第 1 行 (tri 2) 应选中 [1..=3] = {tri 2, tri 1, tri 0}，而不是旧位置 [0..=1] = {tri 3, tri 2}！
+        painter.set_face_sort(FaceListSort::AreaDesc);
+        painter.list_click_row(1, false, true);
+        assert_eq!(
+            painter.selection,
+            vec![0, 1, 2],
+            "排序后 Shift+Click 必须以原锚点三角形 tri 0 的新位置为起点"
+        );
+
+        // 3. 给 tri 0 赋材质并过滤为 Unassigned ([3, 2, 1]) → 原锚点 tri 0 已不在过滤列表内
+        //    此时 Shift+Click 第 0 行 (tri 3) 应干净退化为单选 tri 3 并更新锚点为 Some(3)
+        painter.apply_selection(vec![0], SelectionOp::Replace);
+        painter.brush_material = FaceMaterial::from_preset(AcousticPreset::Concrete);
+        painter.assign_to_selection();
+        painter.set_face_filter(FaceListFilter::Unassigned);
+        painter.list_click_row(0, false, true);
+        assert_eq!(painter.selection, vec![3]);
+        assert_eq!(painter.list_anchor_tri, Some(3));
     }
 }

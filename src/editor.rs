@@ -109,7 +109,24 @@ pub struct AssemblyEditorState {
     pub project_error: Option<String>,
     /// M2-project：加载工程时被容错加载器跳过的畸形条目告警（HUD 必须显示，不得静默丢弃）。
     pub project_warnings: Vec<String>,
+    /// Baker 导入模型对应的扬声器装配就绪版本号：仅当显式为当前 `BakerImported(rev)` 适配过音箱时
+    /// 才显示音箱视觉与装配 Gizmo，杜绝未烘焙导入模型继承 Renderer（如 CR4）的悬空音箱。
+    pub baker_rigs_ready_for_rev: Option<u64>,
     pub gizmo: TgGizmo,
+}
+
+impl AssemblyEditorState {
+    /// 判断当前 3D 场景是否允许显示/交互与 `AudioBridge` 关联的音箱道具及装配 Gizmo。
+    #[inline]
+    pub fn speakers_allowed_in_world(&self, world: Option<&crate::ActiveWorldKind>) -> bool {
+        match world.map(|w| w.source) {
+            None | Some(crate::ActiveSceneSource::RendererBundle(_)) => true,
+            Some(crate::ActiveSceneSource::BakerEmpty) => false,
+            Some(crate::ActiveSceneSource::BakerImported(rev)) => {
+                self.baker_rigs_ready_for_rev == Some(rev)
+            }
+        }
+    }
 }
 
 impl Default for AssemblyEditorState {
@@ -131,6 +148,7 @@ impl Default for AssemblyEditorState {
             project_status: None,
             project_error: None,
             project_warnings: Vec::new(),
+            baker_rigs_ready_for_rev: None,
             gizmo: TgGizmo::default(),
         }
     }
@@ -303,12 +321,13 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn assembly_gizmo_ui_system(
     mut contexts: EguiContexts,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     mut editor: ResMut<AssemblyEditorState>,
     mut audio: NonSendMut<AudioBridge>,
     spatial_query: SpatialQuery,
     q_cams: Query<(&Camera, &GlobalTransform), With<Scene3dCamera>>,
 ) {
-    if !editor.enabled {
+    if !editor.enabled || !editor.speakers_allowed_in_world(active_world.as_deref()) {
         editor.gizmo_pointer_captured = false;
         editor.gizmo_dragging = false;
         editor.drag_start_acoustic_bevy = None;
@@ -862,19 +881,27 @@ pub fn assembly_picking_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
     mut contexts: EguiContexts,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     mut editor: ResMut<AssemblyEditorState>,
     mut audio: NonSendMut<AudioBridge>,
     spatial_query: SpatialQuery,
     q_win: Query<&Window, With<PrimaryWindow>>,
     q_cams: Query<(&Camera, &GlobalTransform), With<Scene3dCamera>>,
 ) {
-    if !editor.enabled {
+    if !editor.enabled || !editor.speakers_allowed_in_world(active_world.as_deref()) {
         return;
     }
 
     let (hud_over, egui_wants_kb) = contexts
         .ctx_mut()
-        .map(|ctx| (is_pointer_over_hud_layer(ctx), ctx.egui_wants_keyboard_input()))
+        .map(|ctx| {
+            (
+                ctx.is_pointer_over_egui()
+                    || ctx.egui_wants_pointer_input()
+                    || is_pointer_over_hud_layer(ctx),
+                ctx.egui_wants_keyboard_input(),
+            )
+        })
         .unwrap_or((false, false));
 
     if !egui_wants_kb {
@@ -987,9 +1014,10 @@ pub fn assembly_picking_system(
 pub fn draw_assembly_gizmos_system(
     mut gizmos: Gizmos,
     editor: Res<AssemblyEditorState>,
+    active_world: Option<Res<crate::ActiveWorldKind>>,
     audio: NonSend<AudioBridge>,
 ) {
-    if !editor.enabled {
+    if !editor.enabled || !editor.speakers_allowed_in_world(active_world.as_deref()) {
         return;
     }
 
